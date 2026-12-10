@@ -1,0 +1,569 @@
+//! Verschlüsselter Datei-Container.
+//!
+//! - Index (Verzeichnisbaum) liegt verschlüsselt in `index.bin`.
+//! - Jede Datei ist ein Blob in `data/<id>`, eigener Schlüssel per HKDF(Master, id).
+//! - Blob-Format: `RVB1` | nonce_prefix(19) | chunk_size(u32 LE) | Blöcke.
+//!   Jeder Block: XChaCha20-Poly1305, Nonce = prefix || Zähler(u32 BE) || Letzter-Block-Flag.
+//!   Damit sind Vertauschen, Abschneiden und Anhängen von Blöcken erkennbar.
+
+use crate::crypto::{open, open_with_nonce, random_array, seal, seal_with_nonce, SecretKey, NONCE_LEN, TAG_LEN};
+use crate::header::{Header, KdfParams, SlotKind};
+use crate::recovery::RecoveryCode;
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+pub const INDEX_FILE: &str = "index.bin";
+pub const DATA_DIR: &str = "data";
+pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+const BLOB_MAGIC: &[u8; 4] = b"RVB1";
+const PREFIX_LEN: usize = 19;
+const BLOB_HEADER_LEN: usize = 4 + PREFIX_LEN + 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    File,
+    Dir,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entry {
+    pub kind: EntryKind,
+    /// Klartextgröße in Byte (0 bei Ordnern)
+    pub size: u64,
+    /// Änderungszeit, Unix-Sekunden
+    pub modified: u64,
+    /// Blob-ID (nur Dateien)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Index {
+    /// Normalisierte Pfade (`/a/b.txt`) → Eintrag. Die Wurzel `/` ist implizit.
+    entries: BTreeMap<String, Entry>,
+}
+
+pub struct Vault {
+    dir: PathBuf,
+    header: Header,
+    master: SecretKey,
+    index: Index,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Schreibt eine Datei atomar (temporäre Datei + Umbenennen).
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Normalisiert einen Pfad im Tresor: `/` als Trenner, keine leeren, `.` oder `..` Teile.
+pub fn normalize(path: &str) -> Result<String> {
+    let mut parts = Vec::new();
+    for p in path.split(['/', '\\']) {
+        match p {
+            "" => continue,
+            "." | ".." => return Err(Error::InvalidPath(path.into())),
+            _ if p.chars().any(|c| c.is_control()) => return Err(Error::InvalidPath(path.into())),
+            _ => parts.push(p),
+        }
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+fn parent_of(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => &path[..i],
+    }
+}
+
+fn name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or("")
+}
+
+impl Vault {
+    // ---------- Anlegen / Öffnen ----------
+
+    /// Legt einen neuen, leeren Tresor in `dir` an. Der Header muss bereits
+    /// mindestens einen Slot für `master` enthalten.
+    pub fn create(dir: &Path, header: Header, master: SecretKey) -> Result<Vault> {
+        if header.slots.is_empty() {
+            return Err(Error::Format("Header ohne Schlüssel-Slot".into()));
+        }
+        if dir.join(crate::header::HEADER_FILE).exists() {
+            return Err(Error::AlreadyExists(dir.display().to_string()));
+        }
+        fs::create_dir_all(dir.join(DATA_DIR))?;
+        header.save(dir)?;
+        let v = Vault { dir: dir.to_path_buf(), header, master, index: Index::default() };
+        v.save_index()?;
+        Ok(v)
+    }
+
+    /// Bequemer Weg für Tests/CLI: neuer Tresor nur mit Notfall-Code.
+    pub fn create_with_recovery(dir: &Path, kdf: KdfParams) -> Result<(Vault, RecoveryCode)> {
+        let master = SecretKey::random();
+        let code = RecoveryCode::generate();
+        let mut h = Header::new();
+        h.set_slot(&master, SlotKind::Recovery, code.secret(), kdf)?;
+        Ok((Vault::create(dir, h, master)?, code))
+    }
+
+    /// Öffnet einen Tresor mit bereits entschlüsseltem Master-Key.
+    pub fn open(dir: &Path, header: Header, master: SecretKey) -> Result<Vault> {
+        let mut v = Vault { dir: dir.to_path_buf(), header, master, index: Index::default() };
+        v.index = v.load_index()?;
+        Ok(v)
+    }
+
+    pub fn open_with_recovery(dir: &Path, code: &RecoveryCode) -> Result<Vault> {
+        let h = Header::load(dir)?;
+        let master = h.unlock(SlotKind::Recovery, code.secret())?;
+        Vault::open(dir, h, master)
+    }
+
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// Ändert den Header (z. B. neues Rätsel) und speichert ihn.
+    pub fn update_header(&mut self, f: impl FnOnce(&mut Header, &SecretKey) -> Result<()>) -> Result<()> {
+        let mut h = self.header.clone();
+        f(&mut h, &self.master)?;
+        h.save(&self.dir)?;
+        self.header = h;
+        Ok(())
+    }
+
+    // ---------- Index ----------
+
+    fn index_key(&self) -> SecretKey {
+        self.master.derive(b"rv/index/v1")
+    }
+
+    fn load_index(&self) -> Result<Index> {
+        let data = fs::read(self.dir.join(INDEX_FILE))?;
+        let pt = open(&self.index_key(), &data, &self.header.vault_id)?;
+        Ok(serde_json::from_slice(&pt)?)
+    }
+
+    fn save_index(&self) -> Result<()> {
+        let pt = serde_json::to_vec(&self.index)?;
+        let ct = seal(&self.index_key(), &pt, &self.header.vault_id);
+        atomic_write(&self.dir.join(INDEX_FILE), &ct)
+    }
+
+    // ---------- Abfragen ----------
+
+    pub fn stat(&self, path: &str) -> Result<Entry> {
+        let p = normalize(path)?;
+        if p == "/" {
+            return Ok(Entry { kind: EntryKind::Dir, size: 0, modified: 0, blob: None });
+        }
+        self.index.entries.get(&p).cloned().ok_or(Error::NotFound(p))
+    }
+
+    pub fn exists(&self, path: &str) -> bool {
+        self.stat(path).is_ok()
+    }
+
+    /// Direkte Kinder eines Ordners: (Name, Eintrag), Ordner zuerst, dann alphabetisch.
+    pub fn list(&self, dir: &str) -> Result<Vec<(String, Entry)>> {
+        let d = normalize(dir)?;
+        if self.stat(&d)?.kind != EntryKind::Dir {
+            return Err(Error::InvalidPath(d));
+        }
+        let mut out: Vec<(String, Entry)> = self
+            .index
+            .entries
+            .iter()
+            .filter(|(p, _)| parent_of(p) == d)
+            .map(|(p, e)| (name_of(p).to_string(), e.clone()))
+            .collect();
+        out.sort_by(|a, b| {
+            (a.1.kind != EntryKind::Dir, a.0.to_lowercase()).cmp(&(b.1.kind != EntryKind::Dir, b.0.to_lowercase()))
+        });
+        Ok(out)
+    }
+
+    /// Gesamtgröße aller Dateien in Byte.
+    pub fn total_size(&self) -> u64 {
+        self.index.entries.values().map(|e| e.size).sum()
+    }
+
+    // ---------- Ändern ----------
+
+    fn ensure_parent_dir(&self, p: &str) -> Result<()> {
+        let parent = parent_of(p);
+        match self.stat(parent) {
+            Ok(e) if e.kind == EntryKind::Dir => Ok(()),
+            Ok(_) => Err(Error::InvalidPath(parent.into())),
+            Err(_) => Err(Error::NotFound(parent.into())),
+        }
+    }
+
+    /// Legt einen Ordner an (inkl. fehlender Elternordner).
+    pub fn mkdir(&mut self, path: &str) -> Result<()> {
+        let p = normalize(path)?;
+        if p == "/" {
+            return Ok(());
+        }
+        let mut cur = String::new();
+        let mut changed = false;
+        for part in p[1..].split('/') {
+            cur.push('/');
+            cur.push_str(part);
+            match self.index.entries.get(&cur) {
+                Some(e) if e.kind == EntryKind::Dir => {}
+                Some(_) => return Err(Error::AlreadyExists(cur)),
+                None => {
+                    self.index.entries.insert(
+                        cur.clone(),
+                        Entry { kind: EntryKind::Dir, size: 0, modified: now(), blob: None },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save_index()?;
+        }
+        Ok(())
+    }
+
+    fn blob_key(&self, id: &str) -> SecretKey {
+        self.master.derive(format!("rv/blob/v1/{id}").as_bytes())
+    }
+
+    fn blob_path(&self, id: &str) -> PathBuf {
+        self.dir.join(DATA_DIR).join(id)
+    }
+
+    /// Schreibt Daten aus `reader` als Datei `path`. Eine vorhandene Datei wird ersetzt.
+    /// `progress` erhält die bisher geschriebenen Klartext-Bytes.
+    pub fn write_from(
+        &mut self,
+        path: &str,
+        reader: &mut dyn Read,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        let p = normalize(path)?;
+        if p == "/" {
+            return Err(Error::InvalidPath(p));
+        }
+        self.ensure_parent_dir(&p)?;
+        let old_blob = match self.index.entries.get(&p) {
+            Some(e) if e.kind == EntryKind::Dir => return Err(Error::AlreadyExists(p)),
+            Some(e) => e.blob.clone(),
+            None => None,
+        };
+
+        let id = hex::encode(random_array::<16>());
+        let key = self.blob_key(&id);
+        let prefix: [u8; PREFIX_LEN] = random_array();
+        let final_path = self.blob_path(&id);
+        let tmp_path = final_path.with_extension("tmp");
+        let size = (|| -> Result<u64> {
+            let mut out = std::io::BufWriter::new(File::create(&tmp_path)?);
+            out.write_all(BLOB_MAGIC)?;
+            out.write_all(&prefix)?;
+            out.write_all(&(CHUNK_SIZE as u32).to_le_bytes())?;
+
+            let mut cur = vec![0u8; CHUNK_SIZE];
+            let mut cur_len = read_full(reader, &mut cur)?;
+            let mut counter: u32 = 0;
+            let mut total: u64 = 0;
+            loop {
+                // Vorauslesen, um den letzten Block zu erkennen.
+                let mut next = vec![0u8; CHUNK_SIZE];
+                let next_len = if cur_len == CHUNK_SIZE { read_full(reader, &mut next)? } else { 0 };
+                let last = next_len == 0;
+                let nonce = chunk_nonce(&prefix, counter, last);
+                let ct = seal_with_nonce(&key, &nonce, &cur[..cur_len], &id_aad(&id));
+                out.write_all(&ct)?;
+                total += cur_len as u64;
+                progress(total);
+                if last {
+                    break;
+                }
+                counter = counter.checked_add(1).ok_or(Error::Format("Datei zu groß".into()))?;
+                cur = next;
+                cur_len = next_len;
+            }
+            let f = out.into_inner().map_err(|e| Error::Io(e.into_error()))?;
+            f.sync_all()?;
+            Ok(total)
+        })();
+        let size = match size {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+        fs::rename(&tmp_path, &final_path)?;
+
+        self.index.entries.insert(
+            p,
+            Entry { kind: EntryKind::File, size, modified: now(), blob: Some(id) },
+        );
+        self.save_index()?;
+        if let Some(old) = old_blob {
+            let _ = fs::remove_file(self.blob_path(&old));
+        }
+        Ok(())
+    }
+
+    pub fn write_bytes(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.write_from(path, &mut &data[..], &mut |_| {})
+    }
+
+    /// Fügt eine Datei vom PC hinzu.
+    pub fn add_file(&mut self, src: &Path, dest: &str, progress: &mut dyn FnMut(u64)) -> Result<()> {
+        let mut f = File::open(src)?;
+        self.write_from(dest, &mut f, progress)
+    }
+
+    /// Fügt einen Ordner vom PC rekursiv hinzu. `progress` erhält die Summe aller bisher
+    /// geschriebenen Bytes.
+    pub fn add_dir(&mut self, src: &Path, dest: &str, progress: &mut dyn FnMut(u64)) -> Result<()> {
+        let mut done = 0u64;
+        self.add_dir_inner(src, dest, &mut done, progress)
+    }
+
+    fn add_dir_inner(&mut self, src: &Path, dest: &str, done: &mut u64, progress: &mut dyn FnMut(u64)) -> Result<()> {
+        let dest = normalize(dest)?;
+        self.mkdir(&dest)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let child = if dest == "/" { format!("/{name}") } else { format!("{dest}/{name}") };
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                self.add_dir_inner(&entry.path(), &child, done, progress)?;
+            } else if ft.is_file() {
+                let base = *done;
+                let mut written = 0;
+                self.add_file(&entry.path(), &child, &mut |n| {
+                    written = n;
+                    progress(base + n)
+                })?;
+                *done += written;
+            }
+        }
+        Ok(())
+    }
+
+    /// Entschlüsselt die Datei `path` in `writer`.
+    pub fn read_to(&self, path: &str, writer: &mut dyn Write, progress: &mut dyn FnMut(u64)) -> Result<u64> {
+        let e = self.stat(path)?;
+        let id = match (e.kind, e.blob) {
+            (EntryKind::File, Some(id)) => id,
+            _ => return Err(Error::InvalidPath(path.into())),
+        };
+        let key = self.blob_key(&id);
+        let mut f = std::io::BufReader::new(File::open(self.blob_path(&id))?);
+        let mut hdr = [0u8; BLOB_HEADER_LEN];
+        f.read_exact(&mut hdr).map_err(|_| Error::Decrypt)?;
+        if &hdr[..4] != BLOB_MAGIC {
+            return Err(Error::Format("Blob-Kennung".into()));
+        }
+        let prefix: [u8; PREFIX_LEN] = hdr[4..4 + PREFIX_LEN].try_into().unwrap();
+        let chunk = u32::from_le_bytes(hdr[4 + PREFIX_LEN..].try_into().unwrap()) as usize;
+        if chunk == 0 || chunk > 64 * 1024 * 1024 {
+            return Err(Error::Format("Blockgröße".into()));
+        }
+        let ct_chunk = chunk + TAG_LEN;
+        let mut cur = vec![0u8; ct_chunk];
+        let mut cur_len = read_full(&mut f, &mut cur)?;
+        let mut counter: u32 = 0;
+        let mut total = 0u64;
+        loop {
+            let mut next = vec![0u8; ct_chunk];
+            let next_len = if cur_len == ct_chunk { read_full(&mut f, &mut next)? } else { 0 };
+            let last = next_len == 0;
+            let nonce = chunk_nonce(&prefix, counter, last);
+            let pt = open_with_nonce(&key, &nonce, &cur[..cur_len], &id_aad(&id))?;
+            writer.write_all(&pt)?;
+            total += pt.len() as u64;
+            progress(total);
+            if last {
+                break;
+            }
+            counter = counter.checked_add(1).ok_or(Error::Decrypt)?;
+            cur = next;
+            cur_len = next_len;
+        }
+        if total != e.size {
+            return Err(Error::Decrypt);
+        }
+        Ok(total)
+    }
+
+    pub fn read_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let mut v = Vec::new();
+        self.read_to(path, &mut v, &mut |_| {})?;
+        Ok(v)
+    }
+
+    /// Exportiert eine Datei auf den PC.
+    pub fn export_file(&self, path: &str, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<()> {
+        let tmp = dest.with_extension("rv-partial");
+        let res = (|| {
+            let mut out = std::io::BufWriter::new(File::create(&tmp)?);
+            self.read_to(path, &mut out, progress)?;
+            out.flush()?;
+            Ok::<_, Error>(())
+        })();
+        match res {
+            Ok(()) => {
+                fs::rename(&tmp, dest)?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+
+    /// Exportiert einen Ordner rekursiv auf den PC.
+    pub fn export_dir(&self, path: &str, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<()> {
+        fs::create_dir_all(dest)?;
+        for (name, e) in self.list(path)? {
+            let src = format!("{}/{}", normalize(path)?.trim_end_matches('/'), name);
+            let target = dest.join(sanitize_os_name(&name));
+            match e.kind {
+                EntryKind::Dir => self.export_dir(&src, &target, progress)?,
+                EntryKind::File => self.export_file(&src, &target, progress)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Löscht eine Datei oder einen Ordner samt Inhalt.
+    pub fn remove(&mut self, path: &str) -> Result<()> {
+        let p = normalize(path)?;
+        if p == "/" {
+            return Err(Error::InvalidPath(p));
+        }
+        self.stat(&p)?;
+        let prefix = format!("{p}/");
+        let doomed: Vec<String> = self
+            .index
+            .entries
+            .keys()
+            .filter(|k| **k == p || k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let mut blobs = Vec::new();
+        for k in doomed {
+            if let Some(b) = self.index.entries.remove(&k).and_then(|e| e.blob) {
+                blobs.push(b);
+            }
+        }
+        self.save_index()?;
+        for b in blobs {
+            let _ = fs::remove_file(self.blob_path(&b));
+        }
+        Ok(())
+    }
+
+    /// Benennt um / verschiebt eine Datei oder einen Ordner.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let f = normalize(from)?;
+        let t = normalize(to)?;
+        if f == "/" || t == "/" {
+            return Err(Error::InvalidPath(f));
+        }
+        self.stat(&f)?;
+        if self.exists(&t) {
+            return Err(Error::AlreadyExists(t));
+        }
+        if t.starts_with(&format!("{f}/")) {
+            return Err(Error::InvalidPath(t));
+        }
+        self.ensure_parent_dir(&t)?;
+        let prefix = format!("{f}/");
+        let moving: Vec<String> = self
+            .index
+            .entries
+            .keys()
+            .filter(|k| **k == f || k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for k in moving {
+            let e = self.index.entries.remove(&k).unwrap();
+            let nk = format!("{t}{}", &k[f.len()..]);
+            self.index.entries.insert(nk, e);
+        }
+        self.save_index()
+    }
+
+    /// Entfernt Blobs, die im Index nicht (mehr) vorkommen, z. B. nach Abbruch.
+    pub fn collect_garbage(&self) -> Result<usize> {
+        let live: std::collections::HashSet<&str> =
+            self.index.entries.values().filter_map(|e| e.blob.as_deref()).collect();
+        let mut removed = 0;
+        for entry in fs::read_dir(self.dir.join(DATA_DIR))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !live.contains(name.as_str()) {
+                fs::remove_file(entry.path())?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+fn id_aad(id: &str) -> Vec<u8> {
+    format!("rv-blob:{id}").into_bytes()
+}
+
+fn chunk_nonce(prefix: &[u8; PREFIX_LEN], counter: u32, last: bool) -> [u8; NONCE_LEN] {
+    let mut n = [0u8; NONCE_LEN];
+    n[..PREFIX_LEN].copy_from_slice(prefix);
+    n[PREFIX_LEN..PREFIX_LEN + 4].copy_from_slice(&counter.to_be_bytes());
+    n[NONCE_LEN - 1] = last as u8;
+    n
+}
+
+/// Liest so viel wie möglich in `buf` (bis voll oder EOF).
+fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(n)
+}
+
+/// Ersetzt unter Windows verbotene Zeichen in Dateinamen.
+fn sanitize_os_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if "<>:\"|?*".contains(c) || c.is_control() { '_' } else { c })
+        .collect()
+}
