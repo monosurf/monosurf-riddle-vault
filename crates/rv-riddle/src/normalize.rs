@@ -16,38 +16,231 @@ fn stemmer() -> &'static Stemmer {
 /// Häufige deutsche Füllwörter. Bewusst ohne Wörter, die selbst Antworten sein könnten
 /// (z. B. Zahlen, Farben, "Meer").
 const STOPWORDS: &[&str] = &[
-    "aber", "alle", "allem", "allen", "aller", "alles", "also", "am", "an", "ander", "andere", "anderen", "als",
-    "auch", "auf", "aus", "bei", "beim", "bin", "bis", "bist", "da", "dabei", "damals", "damit", "dann", "das",
-    "dass", "dein", "deine", "deinem", "deinen", "deiner", "dem", "den", "denn", "der", "des", "dich", "die",
-    "dies", "diese", "diesem", "diesen", "dieser", "dieses", "dir", "doch", "dort", "du", "durch", "ein",
-    "eine", "einem", "einen", "einer", "eines", "einfach", "er", "es", "etwa", "etwas", "euch", "euer", "eure",
-    "für", "gab", "gibt", "ganz", "gewesen", "glaub", "glaube", "glaubst", "hab", "habe", "haben", "hat",
-    "hatte", "hatten", "heißt", "hieß", "hier", "hin", "ich", "ihm", "ihn", "ihnen", "ihr", "ihre", "ihrem",
-    "ihren", "ihrer", "im", "immer", "in", "ins", "ist", "ja", "jetzt", "kann", "kein", "keine", "man",
-    "mal", "mein", "meine", "meinem", "meinen", "meiner", "meines", "mich", "mir", "mit", "na", "nach",
-    "nein", "nicht", "noch", "nun", "nur", "ob", "oder", "ohne", "sehr", "sein", "seine", "seinem", "seinen",
-    "seiner", "sich", "sie", "sind", "so", "sowas", "über", "um", "und", "uns", "unser", "unsere", "unserem",
-    "unseren", "unserer", "unter", "vielleicht", "vom", "von", "vor", "war", "waren", "warst", "was", "weil",
-    "weiß", "wenn", "wer", "werden", "wie", "wieder", "wir", "wird", "wo", "wohl", "würde", "zu", "zum",
-    "zur", "zwar", "genau", "eigentlich", "irgendwie", "irgendwo", "natürlich", "klar", "denke", "denk",
-    "meinst", "meint", "heißen", "hießen", "genannt", "namens", "name", "lautet", "lautete",
+    "aber",
+    "alle",
+    "allem",
+    "allen",
+    "aller",
+    "alles",
+    "also",
+    "am",
+    "an",
+    "ander",
+    "andere",
+    "anderen",
+    "als",
+    "auch",
+    "auf",
+    "aus",
+    "bei",
+    "beim",
+    "bin",
+    "bis",
+    "bist",
+    "da",
+    "dabei",
+    "damals",
+    "damit",
+    "dann",
+    "das",
+    "dass",
+    "dein",
+    "deine",
+    "deinem",
+    "deinen",
+    "deiner",
+    "dem",
+    "den",
+    "denn",
+    "der",
+    "des",
+    "dich",
+    "die",
+    "dies",
+    "diese",
+    "diesem",
+    "diesen",
+    "dieser",
+    "dieses",
+    "dir",
+    "doch",
+    "dort",
+    "du",
+    "durch",
+    "ein",
+    "eine",
+    "einem",
+    "einen",
+    "einer",
+    "eines",
+    "einfach",
+    "er",
+    "es",
+    "etwa",
+    "etwas",
+    "euch",
+    "euer",
+    "eure",
+    "für",
+    "gab",
+    "gibt",
+    "ganz",
+    "gewesen",
+    "glaub",
+    "glaube",
+    "glaubst",
+    "hab",
+    "habe",
+    "haben",
+    "hat",
+    "hatte",
+    "hatten",
+    "heißt",
+    "hieß",
+    "hier",
+    "hin",
+    "ich",
+    "ihm",
+    "ihn",
+    "ihnen",
+    "ihr",
+    "ihre",
+    "ihrem",
+    "ihren",
+    "ihrer",
+    "im",
+    "immer",
+    "in",
+    "ins",
+    "ist",
+    "ja",
+    "jetzt",
+    "kann",
+    "kein",
+    "keine",
+    "man",
+    "mal",
+    "mein",
+    "meine",
+    "meinem",
+    "meinen",
+    "meiner",
+    "meines",
+    "mich",
+    "mir",
+    "mit",
+    "na",
+    "nach",
+    "nein",
+    "nicht",
+    "noch",
+    "nun",
+    "nur",
+    "ob",
+    "oder",
+    "ohne",
+    "sehr",
+    "sein",
+    "seine",
+    "seinem",
+    "seinen",
+    "seiner",
+    "sich",
+    "sie",
+    "sind",
+    "so",
+    "sowas",
+    "über",
+    "um",
+    "und",
+    "uns",
+    "unser",
+    "unsere",
+    "unserem",
+    "unseren",
+    "unserer",
+    "unter",
+    "vielleicht",
+    "vom",
+    "von",
+    "vor",
+    "war",
+    "waren",
+    "warst",
+    "was",
+    "weil",
+    "weiß",
+    "wenn",
+    "wer",
+    "werden",
+    "wie",
+    "wieder",
+    "wir",
+    "wird",
+    "wo",
+    "wohl",
+    "würde",
+    "zu",
+    "zum",
+    "zur",
+    "zwar",
+    "genau",
+    "eigentlich",
+    "irgendwie",
+    "irgendwo",
+    "natürlich",
+    "klar",
+    "denke",
+    "denk",
+    "meinst",
+    "meint",
+    "heißen",
+    "hießen",
+    "genannt",
+    "namens",
+    "name",
+    "lautet",
+    "lautete",
 ];
 
 /// Zahlwörter → Ziffern, damit "drei" und "3" gleich sind.
 const NUMBERS: &[(&str, &str)] = &[
-    ("null", "0"), ("eins", "1"), ("einen", "1"), ("zwei", "2"), ("drei", "3"), ("vier", "4"), ("fünf", "5"),
-    ("sechs", "6"), ("sieben", "7"), ("acht", "8"), ("neun", "9"), ("zehn", "10"), ("elf", "11"),
-    ("zwölf", "12"), ("zwanzig", "20"), ("dreißig", "30"), ("hundert", "100"), ("tausend", "1000"),
+    ("null", "0"),
+    ("eins", "1"),
+    ("einen", "1"),
+    ("zwei", "2"),
+    ("drei", "3"),
+    ("vier", "4"),
+    ("fünf", "5"),
+    ("sechs", "6"),
+    ("sieben", "7"),
+    ("acht", "8"),
+    ("neun", "9"),
+    ("zehn", "10"),
+    ("elf", "11"),
+    ("zwölf", "12"),
+    ("zwanzig", "20"),
+    ("dreißig", "30"),
+    ("hundert", "100"),
+    ("tausend", "1000"),
 ];
 
 /// Kleinschreibung, Unicode-NFC, ß→ss; Umlaute bleiben vorerst erhalten (der Stemmer kennt sie).
 fn fold(word: &str) -> String {
-    word.nfc().collect::<String>().to_lowercase().replace('ß', "ss")
+    word.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .replace('ß', "ss")
 }
 
 /// Umlaute ersetzen (für Eingaben ohne Umlaut-Tastatur: "Muenchen" == "München").
 fn ascii_umlauts(s: &str) -> String {
-    s.replace("ae", "a").replace("oe", "o").replace("ue", "u").replace('ä', "a").replace('ö', "o").replace('ü', "u")
+    s.replace("ae", "a")
+        .replace("oe", "o")
+        .replace("ue", "u")
+        .replace('ä', "a")
+        .replace('ö', "o")
+        .replace('ü', "u")
 }
 
 fn is_stopword(w: &str) -> bool {
@@ -71,7 +264,11 @@ pub fn canonical(word: &str) -> String {
     }
     if f.chars().all(|c| c.is_ascii_digit()) {
         let t = f.trim_start_matches('0');
-        return if t.is_empty() { "0".into() } else { t.to_string() };
+        return if t.is_empty() {
+            "0".into()
+        } else {
+            t.to_string()
+        };
     }
     let mut stem = ascii_umlauts(&stemmer().stem(&f));
     // Ergänzungen zum Snowball-Stemmer: Plural-s ("Autos") und "-seen" ("Seen").
@@ -152,7 +349,9 @@ mod tests {
 
     #[test]
     fn phrase_order_free() {
-        assert_eq!(canonical_phrase("Max Mustermann"), canonical_phrase("mustermann, max"));
+        assert_eq!(
+            canonical_phrase("Max Mustermann"),
+            canonical_phrase("mustermann, max")
+        );
     }
 }
-

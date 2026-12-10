@@ -1,5 +1,8 @@
 // Unter Windows im Release kein Konsolenfenster öffnen.
-#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 mod common;
 mod creator;
@@ -40,6 +43,7 @@ fn main() {
             stick::stick_unlock_recovery,
             stick::stick_lock,
             stick::stick_attempts,
+            stick::stick_levels,
             stick::fs_list,
             stick::fs_stats,
             stick::fs_mkdir,

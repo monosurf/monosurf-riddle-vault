@@ -31,7 +31,10 @@ pub enum AttemptState {
 }
 
 fn read(dir: &Path) -> Counter {
-    std::fs::read(dir.join(ATTEMPTS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    std::fs::read(dir.join(ATTEMPTS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 fn write(dir: &Path, c: &Counter) -> std::io::Result<()> {
@@ -55,7 +58,10 @@ pub fn state(dir: &Path, header: &Header) -> AttemptState {
             if used >= p.max {
                 AttemptState::Locked
             } else {
-                AttemptState::Remaining { left: p.max - used, max: p.max }
+                AttemptState::Remaining {
+                    left: p.max - used,
+                    max: p.max,
+                }
             }
         }
     }

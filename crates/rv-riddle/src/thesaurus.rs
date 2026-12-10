@@ -100,7 +100,11 @@ impl Thesaurus {
 
     /// Schlüssel aller Gruppen eines kanonischen Begriffs (ohne Duplikate).
     pub fn keys_for_canonical(&self, canonical: &str) -> Vec<String> {
-        let mut keys: Vec<String> = self.synsets_for_canonical(canonical).into_iter().map(|s| s.key.clone()).collect();
+        let mut keys: Vec<String> = self
+            .synsets_for_canonical(canonical)
+            .into_iter()
+            .map(|s| s.key.clone())
+            .collect();
         keys.dedup();
         keys
     }
@@ -118,8 +122,15 @@ mod tests {
         assert_eq!(t.len(), 4);
         assert_eq!(t.synsets_for("Ozean").len(), 1);
         assert_eq!(t.synsets_for("See").len(), 2);
-        assert_eq!(t.synsets_for("Ozeane").len(), 1, "Pluralform findet dieselbe Gruppe");
+        assert_eq!(
+            t.synsets_for("Ozeane").len(),
+            1,
+            "Pluralform findet dieselbe Gruppe"
+        );
         assert_eq!(t.synsets_for("Pkw")[0].key, t.synsets_for("Autos")[0].key);
-        assert_eq!(t.synsets_for("baltisches Meer")[0].key, t.synsets_for("Ostsee")[0].key);
+        assert_eq!(
+            t.synsets_for("baltisches Meer")[0].key,
+            t.synsets_for("Ostsee")[0].key
+        );
     }
 }

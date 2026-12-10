@@ -33,12 +33,20 @@ pub enum AnswerMode {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StationKind {
     /// Aus `images` genau `pick` Bilder anklicken, optional in der richtigen Reihenfolge.
-    ImageSequence { images: Vec<String>, pick: usize, ordered: bool },
+    ImageSequence {
+        images: Vec<String>,
+        pick: usize,
+        ordered: bool,
+    },
     /// Eine Stelle in einem Bild antippen. Das Bild wird in `cols` × `rows` Felder geteilt.
     ImagePoint { image: String, cols: u32, rows: u32 },
     /// Frage in normalen Worten beantworten. `words`: höchste Anzahl Schlüsselwörter
     /// einer richtigen Antwort (1–3).
-    Question { text: String, mode: AnswerMode, words: u8 },
+    Question {
+        text: String,
+        mode: AnswerMode,
+        words: u8,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +73,21 @@ pub struct RiddlePublic {
     /// Optionales Versuchslimit für das ganze Rätsel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<AttemptPolicy>,
+    /// Ebenen: Ende (exklusiv) der Stationen jeder Ebene, aufsteigend; letzte = Anzahl Stationen.
+    /// Leer = eine einzige Ebene.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<usize>,
+}
+
+impl RiddlePublic {
+    /// Stationsende je Ebene (mindestens eine Ebene).
+    pub fn level_ends(&self) -> Vec<usize> {
+        if self.levels.is_empty() {
+            vec![self.stations.len()]
+        } else {
+            self.levels.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +121,10 @@ pub enum Solution {
 #[derive(Debug, Clone)]
 pub enum Input {
     ImageSequence(Vec<usize>),
-    ImagePoint { x: f32, y: f32 },
+    ImagePoint {
+        x: f32,
+        y: f32,
+    },
     /// Freier Text.
     Question(String),
 }
@@ -124,7 +150,11 @@ pub struct BuildOptions {
 impl Default for BuildOptions {
     fn default() -> Self {
         BuildOptions {
-            station_kdf: KdfParams { m_kib: 32 * 1024, t: 2, p: 1 },
+            station_kdf: KdfParams {
+                m_kib: 32 * 1024,
+                t: 2,
+                p: 1,
+            },
             riddle_kdf: KdfParams::RIDDLE_DEFAULT,
             tag_bits_question: 4,
             tag_bits_point: 3,
@@ -136,7 +166,11 @@ impl Default for BuildOptions {
 
 impl BuildOptions {
     pub fn for_tests() -> Self {
-        BuildOptions { station_kdf: KdfParams::TEST, riddle_kdf: KdfParams::TEST, ..Default::default() }
+        BuildOptions {
+            station_kdf: KdfParams::TEST,
+            riddle_kdf: KdfParams::TEST,
+            ..Default::default()
+        }
     }
 }
 
@@ -181,7 +215,14 @@ fn cell_of(v: f32, n: u32) -> u32 {
 /// Kandidaten-Material einer Station für eine Eingabe, wahrscheinlichste zuerst.
 pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> Vec<String> {
     match (kind, input) {
-        (StationKind::ImageSequence { images, pick, ordered }, Input::ImageSequence(sel)) => {
+        (
+            StationKind::ImageSequence {
+                images,
+                pick,
+                ordered,
+            },
+            Input::ImageSequence(sel),
+        ) => {
             if sel.len() != *pick || sel.iter().any(|&i| i >= images.len()) {
                 return vec![];
             }
@@ -195,7 +236,10 @@ pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> V
         (StationKind::ImagePoint { cols, rows, .. }, Input::ImagePoint { x, y }) => {
             // Getroffenes Feld zuerst, dann Nachbarn, wenn der Punkt nahe am Rand liegt.
             const MARGIN: f32 = 0.3;
-            let (fx, fy) = (x.clamp(0.0, 1.0) * *cols as f32, y.clamp(0.0, 1.0) * *rows as f32);
+            let (fx, fy) = (
+                x.clamp(0.0, 1.0) * *cols as f32,
+                y.clamp(0.0, 1.0) * *rows as f32,
+            );
             let (cx, cy) = (cell_of(*x, *cols), cell_of(*y, *rows));
             let near = |f: f32, c: u32, n: u32| -> Vec<u32> {
                 let frac = f - c as f32;
@@ -255,8 +299,15 @@ pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> V
 
 /// Prüft ohne Kryptografie, ob ein Beispielsatz zur hinterlegten Lösung passen würde
 /// (für den Ersteller-Assistenten: „Antwort testen“).
-pub fn answer_would_match(kind: &StationKind, keys: &[String], text: &str, thesaurus: &Thesaurus) -> bool {
-    candidates(kind, &Input::Question(text.to_string()), thesaurus).iter().any(|c| keys.contains(c))
+pub fn answer_would_match(
+    kind: &StationKind,
+    keys: &[String],
+    text: &str,
+    thesaurus: &Thesaurus,
+) -> bool {
+    candidates(kind, &Input::Question(text.to_string()), thesaurus)
+        .iter()
+        .any(|c| keys.contains(c))
 }
 
 fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
@@ -279,7 +330,8 @@ fn tag_of(secret: &SecretKey, bits: u8) -> u32 {
     u32::from_le_bytes([h[0], h[1], h[2], h[3]]) & ((1u32 << bits) - 1)
 }
 
-fn combine(secrets: &[&SecretKey]) -> [u8; 32] {
+/// Kombiniertes Geheimnis für den Rätsel-Slot aus Stationsgeheimnissen (öffentlich für Ebenen).
+pub fn combine(secrets: &[&SecretKey]) -> [u8; 32] {
     let parts: Vec<&[u8]> = secrets.iter().map(|s| s.as_bytes().as_slice()).collect();
     let mut all: Vec<&[u8]> = vec![b"rv/riddle-combine/v1"];
     all.extend(parts);
@@ -289,7 +341,14 @@ fn combine(secrets: &[&SecretKey]) -> [u8; 32] {
 fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
     let bad = |s: &str| Err(RiddleError::Invalid(s.into()));
     match (&spec.kind, &spec.solution) {
-        (StationKind::ImageSequence { images, pick, ordered }, Solution::ImageSequence(sel)) => {
+        (
+            StationKind::ImageSequence {
+                images,
+                pick,
+                ordered,
+            },
+            Solution::ImageSequence(sel),
+        ) => {
             if *pick == 0 || *pick > images.len() || sel.len() != *pick {
                 return bad("Anzahl der Bilder passt nicht");
             }
@@ -314,7 +373,10 @@ fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
                 return bad("Frage ungültig");
             }
             for key in keys {
-                let n = key.split_once(':').map(|(_, k)| k.split(' ').count()).unwrap_or(0);
+                let n = key
+                    .split_once(':')
+                    .map(|(_, k)| k.split(' ').count())
+                    .unwrap_or(0);
                 if n == 0 || n > *words as usize {
                     return bad("Anzahl der Schlüsselwörter passt nicht zur Antwort");
                 }
@@ -325,15 +387,43 @@ fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
     Ok(())
 }
 
-/// Erstellt das öffentliche Rätsel und setzt den Rätsel-Slot im Header.
+/// Erstellt das öffentliche Rätsel und setzt den Rätsel-Slot im Header (eine Ebene).
 pub fn build(
     header: &mut Header,
     master: &SecretKey,
     specs: &[StationSpec],
     opts: BuildOptions,
 ) -> Result<(), RiddleError> {
+    build_levels(
+        std::slice::from_mut(header),
+        std::slice::from_ref(master),
+        specs,
+        &[specs.len()],
+        opts,
+    )
+}
+
+/// Wie [`build`], aber mit Ebenen: `headers[k]`/`masters[k]` gehören zu Ebene k, deren
+/// Stationen `0..level_ends[k]` sind. Jede Ebene bekommt einen eigenen Rätsel-Slot, der
+/// alle Stationen bis einschließlich ihrer eigenen braucht.
+pub fn build_levels(
+    headers: &mut [Header],
+    masters: &[SecretKey],
+    specs: &[StationSpec],
+    level_ends: &[usize],
+    opts: BuildOptions,
+) -> Result<(), RiddleError> {
     if specs.is_empty() {
         return Err(RiddleError::Invalid("keine Stationen".into()));
+    }
+    if level_ends.is_empty()
+        || headers.len() != level_ends.len()
+        || masters.len() != level_ends.len()
+        || level_ends.windows(2).any(|w| w[0] >= w[1])
+        || level_ends[0] == 0
+        || *level_ends.last().unwrap() != specs.len()
+    {
+        return Err(RiddleError::Invalid("Ebenen-Einteilung ungültig".into()));
     }
     let mut stations = Vec::new();
     let mut secrets = Vec::new();
@@ -341,7 +431,9 @@ pub fn build(
         validate(spec)?;
         let materials: Vec<String> = match &spec.solution {
             Solution::ImageSequence(sel) => {
-                let StationKind::ImageSequence { ordered, .. } = &spec.kind else { unreachable!() };
+                let StationKind::ImageSequence { ordered, .. } = &spec.kind else {
+                    unreachable!()
+                };
                 let mut s = sel.clone();
                 if !ordered {
                     s.sort_unstable();
@@ -350,7 +442,9 @@ pub fn build(
                 vec![format!("img:{}", joined.join(","))]
             }
             Solution::ImagePoint { x, y } => {
-                let StationKind::ImagePoint { cols, rows, .. } = &spec.kind else { unreachable!() };
+                let StationKind::ImagePoint { cols, rows, .. } = &spec.kind else {
+                    unreachable!()
+                };
                 vec![format!("pt:{},{}", cell_of(*x, *cols), cell_of(*y, *rows))]
             }
             Solution::Question(keys) => {
@@ -397,16 +491,24 @@ pub fn build(
         stations,
         max_combinations: opts.max_combinations,
         attempts: opts.attempts,
+        levels: if level_ends.len() > 1 {
+            level_ends.to_vec()
+        } else {
+            vec![]
+        },
     };
-    header.riddle = serde_json::to_value(&public).map_err(|e| RiddleError::Invalid(e.to_string()))?;
-    let refs: Vec<&SecretKey> = secrets.iter().collect();
-    header.set_slot(master, SlotKind::Riddle, &combine(&refs), opts.riddle_kdf)?;
+    let json = serde_json::to_value(&public).map_err(|e| RiddleError::Invalid(e.to_string()))?;
+    for ((header, master), &end) in headers.iter_mut().zip(masters).zip(level_ends) {
+        header.riddle = json.clone();
+        let refs: Vec<&SecretKey> = secrets[..end].iter().collect();
+        header.set_slot(master, SlotKind::Riddle, &combine(&refs), opts.riddle_kdf)?;
+    }
     Ok(())
 }
 
 pub fn public_of(header: &Header) -> Result<RiddlePublic, RiddleError> {
-    let p: RiddlePublic =
-        serde_json::from_value(header.riddle.clone()).map_err(|e| RiddleError::Invalid(e.to_string()))?;
+    let p: RiddlePublic = serde_json::from_value(header.riddle.clone())
+        .map_err(|e| RiddleError::Invalid(e.to_string()))?;
     if p.version != RIDDLE_VERSION {
         return Err(RiddleError::Invalid(format!("Version {}", p.version)));
     }
@@ -422,8 +524,21 @@ pub fn filtered_candidates(
     if inputs.len() != public.stations.len() {
         return Err(RiddleError::Invalid("Anzahl der Eingaben".into()));
     }
+    filtered_candidates_from(public, 0, inputs, thesaurus)
+}
+
+/// Kandidaten für die Stationen `first..first+inputs.len()`.
+pub fn filtered_candidates_from(
+    public: &RiddlePublic,
+    first: usize,
+    inputs: &[Input],
+    thesaurus: &Thesaurus,
+) -> Result<Vec<Vec<SecretKey>>, RiddleError> {
+    if first + inputs.len() > public.stations.len() {
+        return Err(RiddleError::Invalid("Anzahl der Eingaben".into()));
+    }
     let mut per_station = Vec::new();
-    for (st, inp) in public.stations.iter().zip(inputs) {
+    for (st, inp) in public.stations[first..].iter().zip(inputs) {
         let salt = hex::decode(&st.salt).map_err(|e| RiddleError::Invalid(e.to_string()))?;
         let slots: Vec<[u8; 32]> = st
             .slots
@@ -436,7 +551,9 @@ pub fn filtered_candidates(
             let k = station_secret(&m, &salt, public.station_kdf)?;
             for slot in &slots {
                 let s = SecretKey(xor32(slot, k.as_bytes()));
-                if tag_of(&s, st.tag_bits) == st.tag && !keep.iter().any(|x| x.as_bytes() == s.as_bytes()) {
+                if tag_of(&s, st.tag_bits) == st.tag
+                    && !keep.iter().any(|x| x.as_bytes() == s.as_bytes())
+                {
                     keep.push(s);
                 }
             }
@@ -450,9 +567,13 @@ pub fn filtered_candidates(
 pub enum UnlockResult {
     Unlocked(SecretKey),
     /// Rätsel nicht gelöst. `tried` Kombinationen wurden geprüft.
-    Failed { tried: usize },
+    Failed {
+        tried: usize,
+    },
     /// Zu viele Kombinationen – der Nutzer soll Antworten kürzer fassen. Zählt nicht als Versuch.
-    TooManyCombinations { combinations: usize },
+    TooManyCombinations {
+        combinations: usize,
+    },
     /// `before_attempt` hat den Versuch abgelehnt (z. B. Versuchslimit erreicht).
     Refused,
 }
@@ -479,30 +600,102 @@ pub fn unlock_with(
     before_attempt: &mut dyn FnMut() -> bool,
 ) -> Result<UnlockResult, RiddleError> {
     let public = public_of(header)?;
-    let per_station = filtered_candidates(&public, inputs, thesaurus)?;
+    if inputs.len() != public.stations.len() {
+        return Err(RiddleError::Invalid("Anzahl der Eingaben".into()));
+    }
+    let last = public.level_ends().len() - 1;
+    Ok(
+        match unlock_level(
+            header,
+            last,
+            &[],
+            inputs,
+            thesaurus,
+            progress,
+            before_attempt,
+        )? {
+            LevelResult::Unlocked { master, .. } => UnlockResult::Unlocked(master),
+            LevelResult::Failed { tried } => UnlockResult::Failed { tried },
+            LevelResult::TooManyCombinations { combinations } => {
+                UnlockResult::TooManyCombinations { combinations }
+            }
+            LevelResult::Refused => UnlockResult::Refused,
+        },
+    )
+}
+
+/// Ergebnis beim Entsperren einer Ebene.
+pub enum LevelResult {
+    /// `secrets`: Stationsgeheimnisse aller Stationen bis zum Ende dieser Ebene – damit
+    /// lässt sich die nächste Ebene öffnen, ohne die bisherigen Stationen erneut zu prüfen.
+    Unlocked {
+        master: SecretKey,
+        secrets: Vec<SecretKey>,
+    },
+    Failed {
+        tried: usize,
+    },
+    TooManyCombinations {
+        combinations: usize,
+    },
+    Refused,
+}
+
+/// Entsperrt Ebene `level` (Header dieser Ebene). `known` sind die Stationsgeheimnisse der
+/// bereits gelösten Stationen `0..known.len()`; `inputs` die Eingaben für die übrigen
+/// Stationen bis zum Ende der Ebene.
+pub fn unlock_level(
+    header: &Header,
+    level: usize,
+    known: &[SecretKey],
+    inputs: &[Input],
+    thesaurus: &Thesaurus,
+    progress: &mut dyn FnMut(usize, usize),
+    before_attempt: &mut dyn FnMut() -> bool,
+) -> Result<LevelResult, RiddleError> {
+    let public = public_of(header)?;
+    let ends = public.level_ends();
+    let end = *ends
+        .get(level)
+        .ok_or_else(|| RiddleError::Invalid("Ebene".into()))?;
+    if known.len() + inputs.len() != end {
+        return Err(RiddleError::Invalid("Anzahl der Eingaben".into()));
+    }
+    let per_station = filtered_candidates_from(&public, known.len(), inputs, thesaurus)?;
     if per_station.iter().any(|c| c.is_empty()) {
         if !before_attempt() {
-            return Ok(UnlockResult::Refused);
+            return Ok(LevelResult::Refused);
         }
         // Mindestens eine Station hat sicher keinen passenden Kandidaten. Wir verraten nicht,
         // welche – trotzdem eine harte Berechnung, damit die Antwortzeit nichts verrät.
         let _ = header.unlock(SlotKind::Riddle, &[0u8; 32]);
-        return Ok(UnlockResult::Failed { tried: 0 });
+        return Ok(LevelResult::Failed { tried: 0 });
     }
-    let total = per_station.iter().map(|c| c.len()).try_fold(1usize, |a, n| a.checked_mul(n));
+    let total = per_station
+        .iter()
+        .map(|c| c.len())
+        .try_fold(1usize, |a, n| a.checked_mul(n));
     let total = match total {
         Some(t) if t <= public.max_combinations => t,
-        Some(t) => return Ok(UnlockResult::TooManyCombinations { combinations: t }),
-        None => return Ok(UnlockResult::TooManyCombinations { combinations: usize::MAX }),
+        Some(t) => return Ok(LevelResult::TooManyCombinations { combinations: t }),
+        None => {
+            return Ok(LevelResult::TooManyCombinations {
+                combinations: usize::MAX,
+            })
+        }
     };
     if !before_attempt() {
-        return Ok(UnlockResult::Refused);
+        return Ok(LevelResult::Refused);
     }
     let mut idx = vec![0usize; per_station.len()];
     for n in 0..total {
-        let combo: Vec<&SecretKey> = idx.iter().zip(&per_station).map(|(&i, c)| &c[i]).collect();
+        let mut combo: Vec<&SecretKey> = known.iter().collect();
+        combo.extend(idx.iter().zip(&per_station).map(|(&i, c)| &c[i]));
         match header.unlock(SlotKind::Riddle, &combine(&combo)) {
-            Ok(master) => return Ok(UnlockResult::Unlocked(master)),
+            Ok(master) => {
+                let secrets = combo.into_iter().cloned().collect();
+                return Ok(LevelResult::Unlocked { master, secrets });
+            }
             Err(Error::WrongKey) => {}
             Err(e) => return Err(e.into()),
         }
@@ -516,7 +709,7 @@ pub fn unlock_with(
             idx[k] = 0;
         }
     }
-    Ok(UnlockResult::Failed { tried: total })
+    Ok(LevelResult::Failed { tried: total })
 }
 
 /// Grobe Stärke-Schätzung in Bit (gegen einen Angreifer, der die Fragen kennt).
@@ -530,16 +723,25 @@ pub struct Strength {
 /// `question_bits`: angenommene Ratbarkeit einer Antwort (Fremder ~14, Bekannter ~8).
 /// `answers[i]`: Anzahl richtiger Antworten der Station i (bei Bildern 1).
 pub fn estimate_strength(kinds: &[StationKind], answers: &[usize], question_bits: f64) -> Strength {
-    let log2_fact_ratio = |n: usize, k: usize| -> f64 { ((n - k + 1)..=n).map(|x| (x as f64).log2()).sum() };
+    let log2_fact_ratio =
+        |n: usize, k: usize| -> f64 { ((n - k + 1)..=n).map(|x| (x as f64).log2()).sum() };
     let per: Vec<f64> = kinds
         .iter()
         .enumerate()
         .map(|(i, k)| match k {
-            StationKind::ImageSequence { images, pick, ordered } => {
+            StationKind::ImageSequence {
+                images,
+                pick,
+                ordered,
+            } => {
                 let n = images.len();
                 let k = (*pick).min(n);
                 let perm = log2_fact_ratio(n, k);
-                if *ordered { perm } else { perm - (1..=k).map(|x| (x as f64).log2()).sum::<f64>() }
+                if *ordered {
+                    perm
+                } else {
+                    perm - (1..=k).map(|x| (x as f64).log2()).sum::<f64>()
+                }
             }
             // Toleranz kostet ca. 1 Bit; der Prüfwert verrät 3 Bit, aber erst nach Argon2.
             StationKind::ImagePoint { cols, rows, .. } => ((*cols * *rows) as f64).log2() - 1.0,
@@ -547,7 +749,11 @@ pub fn estimate_strength(kinds: &[StationKind], answers: &[usize], question_bits
             StationKind::Question { .. } if answers.get(i).copied().unwrap_or(1) > 1 => 1.0,
             StationKind::Question { words, mode, .. } => {
                 let base = question_bits * *words as f64;
-                if *mode == AnswerMode::Synonyms { base - 1.5 } else { base }
+                if *mode == AnswerMode::Synonyms {
+                    base - 1.5
+                } else {
+                    base
+                }
             }
         })
         .map(|b| b.max(0.0))
@@ -559,5 +765,40 @@ pub fn estimate_strength(kinds: &[StationKind], answers: &[usize], question_bits
         60..=79 => "stark",
         _ => "sehr stark",
     };
-    Strength { per_station: per, total_bits: total, rating }
+    Strength {
+        per_station: per,
+        total_bits: total,
+        rating,
+    }
+}
+
+/// Stärke je Ebene: Weil eine geöffnete Ebene bestätigt, dass ihre Stationen stimmen,
+/// zählt für jede Ebene nur die Stärke ihrer *eigenen* Stationen.
+pub fn estimate_levels(
+    kinds: &[StationKind],
+    answers: &[usize],
+    level_ends: &[usize],
+    question_bits: f64,
+) -> Vec<Strength> {
+    let all = estimate_strength(kinds, answers, question_bits);
+    let mut out = Vec::new();
+    let mut start = 0;
+    for &end in level_ends {
+        let per: Vec<f64> =
+            all.per_station[start.min(end)..end.min(all.per_station.len())].to_vec();
+        let total: f64 = per.iter().sum();
+        let rating = match total as u32 {
+            0..=39 => "schwach",
+            40..=59 => "mittel",
+            60..=79 => "stark",
+            _ => "sehr stark",
+        };
+        out.push(Strength {
+            per_station: per,
+            total_bits: total,
+            rating,
+        });
+        start = end;
+    }
+    out
 }

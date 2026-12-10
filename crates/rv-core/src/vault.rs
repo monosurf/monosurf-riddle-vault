@@ -6,7 +6,9 @@
 //!   Jeder Block: XChaCha20-Poly1305, Nonce = prefix || Zähler(u32 BE) || Letzter-Block-Flag.
 //!   Damit sind Vertauschen, Abschneiden und Anhängen von Blöcken erkennbar.
 
-use crate::crypto::{open, open_with_nonce, random_array, seal, seal_with_nonce, SecretKey, NONCE_LEN, TAG_LEN};
+use crate::crypto::{
+    NONCE_LEN, SecretKey, TAG_LEN, open, open_with_nonce, random_array, seal, seal_with_nonce,
+};
 use crate::header::{Header, KdfParams, SlotKind};
 use crate::recovery::RecoveryCode;
 use crate::{Error, Result};
@@ -113,7 +115,12 @@ impl Vault {
         }
         fs::create_dir_all(dir.join(DATA_DIR))?;
         header.save(dir)?;
-        let v = Vault { dir: dir.to_path_buf(), header, master, index: Index::default() };
+        let v = Vault {
+            dir: dir.to_path_buf(),
+            header,
+            master,
+            index: Index::default(),
+        };
         v.save_index()?;
         Ok(v)
     }
@@ -129,7 +136,12 @@ impl Vault {
 
     /// Öffnet einen Tresor mit bereits entschlüsseltem Master-Key.
     pub fn open(dir: &Path, header: Header, master: SecretKey) -> Result<Vault> {
-        let mut v = Vault { dir: dir.to_path_buf(), header, master, index: Index::default() };
+        let mut v = Vault {
+            dir: dir.to_path_buf(),
+            header,
+            master,
+            index: Index::default(),
+        };
         v.index = v.load_index()?;
         Ok(v)
     }
@@ -145,7 +157,10 @@ impl Vault {
     }
 
     /// Ändert den Header (z. B. neues Rätsel) und speichert ihn.
-    pub fn update_header(&mut self, f: impl FnOnce(&mut Header, &SecretKey) -> Result<()>) -> Result<()> {
+    pub fn update_header(
+        &mut self,
+        f: impl FnOnce(&mut Header, &SecretKey) -> Result<()>,
+    ) -> Result<()> {
         let mut h = self.header.clone();
         f(&mut h, &self.master)?;
         h.save(&self.dir)?;
@@ -176,9 +191,18 @@ impl Vault {
     pub fn stat(&self, path: &str) -> Result<Entry> {
         let p = normalize(path)?;
         if p == "/" {
-            return Ok(Entry { kind: EntryKind::Dir, size: 0, modified: 0, blob: None });
+            return Ok(Entry {
+                kind: EntryKind::Dir,
+                size: 0,
+                modified: 0,
+                blob: None,
+            });
         }
-        self.index.entries.get(&p).cloned().ok_or(Error::NotFound(p))
+        self.index
+            .entries
+            .get(&p)
+            .cloned()
+            .ok_or(Error::NotFound(p))
     }
 
     pub fn exists(&self, path: &str) -> bool {
@@ -199,7 +223,8 @@ impl Vault {
             .map(|(p, e)| (name_of(p).to_string(), e.clone()))
             .collect();
         out.sort_by(|a, b| {
-            (a.1.kind != EntryKind::Dir, a.0.to_lowercase()).cmp(&(b.1.kind != EntryKind::Dir, b.0.to_lowercase()))
+            (a.1.kind != EntryKind::Dir, a.0.to_lowercase())
+                .cmp(&(b.1.kind != EntryKind::Dir, b.0.to_lowercase()))
         });
         Ok(out)
     }
@@ -237,7 +262,12 @@ impl Vault {
                 None => {
                     self.index.entries.insert(
                         cur.clone(),
-                        Entry { kind: EntryKind::Dir, size: 0, modified: now(), blob: None },
+                        Entry {
+                            kind: EntryKind::Dir,
+                            size: 0,
+                            modified: now(),
+                            blob: None,
+                        },
                     );
                     changed = true;
                 }
@@ -294,7 +324,11 @@ impl Vault {
             loop {
                 // Vorauslesen, um den letzten Block zu erkennen.
                 let mut next = vec![0u8; CHUNK_SIZE];
-                let next_len = if cur_len == CHUNK_SIZE { read_full(reader, &mut next)? } else { 0 };
+                let next_len = if cur_len == CHUNK_SIZE {
+                    read_full(reader, &mut next)?
+                } else {
+                    0
+                };
                 let last = next_len == 0;
                 let nonce = chunk_nonce(&prefix, counter, last);
                 let ct = seal_with_nonce(&key, &nonce, &cur[..cur_len], &id_aad(&id));
@@ -304,7 +338,9 @@ impl Vault {
                 if last {
                     break;
                 }
-                counter = counter.checked_add(1).ok_or(Error::Format("Datei zu groß".into()))?;
+                counter = counter
+                    .checked_add(1)
+                    .ok_or(Error::Format("Datei zu groß".into()))?;
                 cur = next;
                 cur_len = next_len;
             }
@@ -323,7 +359,12 @@ impl Vault {
 
         self.index.entries.insert(
             p,
-            Entry { kind: EntryKind::File, size, modified: now(), blob: Some(id) },
+            Entry {
+                kind: EntryKind::File,
+                size,
+                modified: now(),
+                blob: Some(id),
+            },
         );
         self.save_index()?;
         if let Some(old) = old_blob {
@@ -337,7 +378,12 @@ impl Vault {
     }
 
     /// Fügt eine Datei vom PC hinzu.
-    pub fn add_file(&mut self, src: &Path, dest: &str, progress: &mut dyn FnMut(u64)) -> Result<()> {
+    pub fn add_file(
+        &mut self,
+        src: &Path,
+        dest: &str,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<()> {
         let mut f = File::open(src)?;
         self.write_from(dest, &mut f, progress)
     }
@@ -349,13 +395,23 @@ impl Vault {
         self.add_dir_inner(src, dest, &mut done, progress)
     }
 
-    fn add_dir_inner(&mut self, src: &Path, dest: &str, done: &mut u64, progress: &mut dyn FnMut(u64)) -> Result<()> {
+    fn add_dir_inner(
+        &mut self,
+        src: &Path,
+        dest: &str,
+        done: &mut u64,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<()> {
         let dest = normalize(dest)?;
         self.mkdir(&dest)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
-            let child = if dest == "/" { format!("/{name}") } else { format!("{dest}/{name}") };
+            let child = if dest == "/" {
+                format!("/{name}")
+            } else {
+                format!("{dest}/{name}")
+            };
             let ft = entry.file_type()?;
             if ft.is_dir() {
                 self.add_dir_inner(&entry.path(), &child, done, progress)?;
@@ -373,7 +429,12 @@ impl Vault {
     }
 
     /// Entschlüsselt die Datei `path` in `writer`.
-    pub fn read_to(&self, path: &str, writer: &mut dyn Write, progress: &mut dyn FnMut(u64)) -> Result<u64> {
+    pub fn read_to(
+        &self,
+        path: &str,
+        writer: &mut dyn Write,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64> {
         let e = self.stat(path)?;
         let id = match (e.kind, e.blob) {
             (EntryKind::File, Some(id)) => id,
@@ -398,7 +459,11 @@ impl Vault {
         let mut total = 0u64;
         loop {
             let mut next = vec![0u8; ct_chunk];
-            let next_len = if cur_len == ct_chunk { read_full(&mut f, &mut next)? } else { 0 };
+            let next_len = if cur_len == ct_chunk {
+                read_full(&mut f, &mut next)?
+            } else {
+                0
+            };
             let last = next_len == 0;
             let nonce = chunk_nonce(&prefix, counter, last);
             let pt = open_with_nonce(&key, &nonce, &cur[..cur_len], &id_aad(&id))?;
@@ -425,7 +490,12 @@ impl Vault {
     }
 
     /// Exportiert eine Datei auf den PC.
-    pub fn export_file(&self, path: &str, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<()> {
+    pub fn export_file(
+        &self,
+        path: &str,
+        dest: &Path,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<()> {
         let tmp = dest.with_extension("rv-partial");
         let res = (|| {
             let mut out = std::io::BufWriter::new(File::create(&tmp)?);
@@ -520,8 +590,12 @@ impl Vault {
 
     /// Entfernt Blobs, die im Index nicht (mehr) vorkommen, z. B. nach Abbruch.
     pub fn collect_garbage(&self) -> Result<usize> {
-        let live: std::collections::HashSet<&str> =
-            self.index.entries.values().filter_map(|e| e.blob.as_deref()).collect();
+        let live: std::collections::HashSet<&str> = self
+            .index
+            .entries
+            .values()
+            .filter_map(|e| e.blob.as_deref())
+            .collect();
         let mut removed = 0;
         for entry in fs::read_dir(self.dir.join(DATA_DIR))? {
             let entry = entry?;
@@ -564,6 +638,12 @@ fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> Result<usize> {
 /// Ersetzt unter Windows verbotene Zeichen in Dateinamen.
 fn sanitize_os_name(name: &str) -> String {
     name.chars()
-        .map(|c| if "<>:\"|?*".contains(c) || c.is_control() { '_' } else { c })
+        .map(|c| {
+            if "<>:\"|?*".contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect()
 }

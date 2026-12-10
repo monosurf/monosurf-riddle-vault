@@ -12,12 +12,17 @@ pub async fn pick_files(app: AppHandle, kind: String, multiple: bool) -> Vec<Str
         _ => d,
     };
     let to_strings = |v: Vec<tauri_plugin_dialog::FilePath>| -> Vec<String> {
-        v.into_iter().filter_map(|p| p.into_path().ok()).map(|p| p.display().to_string()).collect()
+        v.into_iter()
+            .filter_map(|p| p.into_path().ok())
+            .map(|p| p.display().to_string())
+            .collect()
     };
     if multiple {
         d.blocking_pick_files().map(to_strings).unwrap_or_default()
     } else {
-        d.blocking_pick_file().map(|p| to_strings(vec![p])).unwrap_or_default()
+        d.blocking_pick_file()
+            .map(|p| to_strings(vec![p]))
+            .unwrap_or_default()
     }
 }
 

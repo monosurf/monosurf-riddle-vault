@@ -27,7 +27,11 @@ impl RecoveryCode {
     fn check_chars(data: &[u8; SECRET_LEN]) -> [u8; CHECK_CHARS] {
         let h = sha256(&[b"rv/recovery-check", data]);
         let v = u16::from_be_bytes([h[0], h[1]]) as usize; // 15 Bit genügen
-        [ALPHABET[(v >> 10) & 31], ALPHABET[(v >> 5) & 31], ALPHABET[v & 31]]
+        [
+            ALPHABET[(v >> 10) & 31],
+            ALPHABET[(v >> 5) & 31],
+            ALPHABET[v & 31],
+        ]
     }
 
     /// Formatiert als `XXXXX-XXXXX-...` (35 Zeichen in 7 Gruppen).
@@ -91,7 +95,10 @@ impl RecoveryCode {
             }
         }
         let expected = Self::check_chars(&out);
-        let got: Vec<u8> = vals[DATA_CHARS..].iter().map(|&v| ALPHABET[v as usize]).collect();
+        let got: Vec<u8> = vals[DATA_CHARS..]
+            .iter()
+            .map(|&v| ALPHABET[v as usize])
+            .collect();
         if got != expected {
             return Err(Error::InvalidRecoveryCode);
         }
@@ -122,7 +129,12 @@ mod tests {
     #[test]
     fn tolerant_input() {
         let c = RecoveryCode::generate();
-        let s = c.to_display().to_lowercase().replace('-', " ").replace('0', "o").replace('1', "l");
+        let s = c
+            .to_display()
+            .to_lowercase()
+            .replace('-', " ")
+            .replace('0', "o")
+            .replace('1', "l");
         assert_eq!(RecoveryCode::parse(&s).unwrap().secret(), c.secret());
     }
 

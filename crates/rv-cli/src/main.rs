@@ -3,7 +3,7 @@
 //!
 //! Der Notfall-Code wird aus der Umgebungsvariable `RV_CODE` gelesen.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use rv_core::{EntryKind, KdfParams, RecoveryCode, Vault};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -43,20 +43,29 @@ fn human(n: u64) -> String {
         v /= 1024.0;
         u += 1;
     }
-    if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", units[u]) }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", units[u])
+    }
 }
 
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a = |i: usize| -> Result<&str> {
-        args.get(i).map(|s| s.as_str()).with_context(|| format!("Argument fehlt\n\n{USAGE}"))
+        args.get(i)
+            .map(|s| s.as_str())
+            .with_context(|| format!("Argument fehlt\n\n{USAGE}"))
     };
     match args.first().map(|s| s.as_str()) {
         Some("init") => {
             let dir = PathBuf::from(a(1)?);
             let (_v, code) = Vault::create_with_recovery(&dir, KdfParams::RECOVERY)?;
             println!("Tresor angelegt: {}", dir.display());
-            println!("Notfall-Code (aufschreiben, wird nicht gespeichert):\n\n    {}\n", code.to_display());
+            println!(
+                "Notfall-Code (aufschreiben, wird nicht gespeichert):\n\n    {}\n",
+                code.to_display()
+            );
         }
         Some("ls") => {
             let v = open(Path::new(a(1)?))?;
@@ -72,7 +81,11 @@ fn run() -> Result<()> {
         Some("add") => {
             let mut v = open(Path::new(a(1)?))?;
             let src = PathBuf::from(a(2)?);
-            let name = src.file_name().context("Quelle ohne Namen")?.to_string_lossy().to_string();
+            let name = src
+                .file_name()
+                .context("Quelle ohne Namen")?
+                .to_string_lossy()
+                .to_string();
             let dest = args.get(3).cloned().unwrap_or(format!("/{name}"));
             let t = Instant::now();
             let mut last = 0;
@@ -81,7 +94,11 @@ fn run() -> Result<()> {
             } else {
                 v.add_file(&src, &dest, &mut |n| last = n)?;
             }
-            println!("{} hinzugefügt nach {dest} ({:.1?})", human(last), t.elapsed());
+            println!(
+                "{} hinzugefügt nach {dest} ({:.1?})",
+                human(last),
+                t.elapsed()
+            );
         }
         Some("get") => {
             let v = open(Path::new(a(1)?))?;

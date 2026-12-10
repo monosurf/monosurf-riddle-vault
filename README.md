@@ -39,15 +39,17 @@ cd crates/rv-app && npx @tauri-apps/cli@2 build
 ```
 Unter Linux werden `libwebkit2gtk-4.1-dev` und `libgtk-3-dev` benötigt.
 
-## Geplante Eckpunkte (vorläufig)
-- Krypto: Argon2id (speicherhart) zur Schlüsselableitung, XChaCha20-Poly1305 für die Daten, Shamir für k-von-n.
-- Stick-Layout: kleine unverschlüsselte Partition (Launcher für Win+Linux, Video, Text) + verschlüsselter Container.
-- Alles offline, keine Cloud, keine Telemetrie.
+## Funktionen
+- Stationen: Fragen (Antwort in normalen Worten, Wortformen und Synonyme werden erkannt), Bilder in Reihenfolge anklicken, Stelle im Bild antippen.
+- Mehrere richtige Antworten und eigene Synonyme pro Frage; Info-Bubbles zeigen, was die Sicherheit erhöht oder senkt.
+- Optionales Versuchslimit für das ganze Rätsel; danach gesperrt bis zum Notfall-Code.
+- Optionale **Ebenen**: Je mehr Stationen gelöst sind, desto mehr Daten öffnen sich. Jede Ebene ist ein eigener Tresor.
+- Krypto: Argon2id, XChaCha20-Poly1305, eigener Container. Alles offline, keine Cloud, keine Telemetrie.
 
 ## Sicherheitsgrenzen
 Wissensfragen und Bildauswahl haben wenig Entropie. Wer den Stick kopiert, kann offline beliebig oft raten;
-Fehlversuchssperren oder Selbstzerstörung sind daher wirkungslos. Für hohe Sicherheit ist ein optionaler
-Zusatzfaktor (Passphrase oder Hardware-Token) vorgesehen.
+das Versuchslimit hilft nur gegen Leute, die am Original herumprobieren. Bei Ebenen ist jede Ebene nur so
+stark wie ihre eigenen Stationen.
 
 ## Lizenzen
 Code: MIT. Der mitgelieferte Thesaurus stammt von [OpenThesaurus](https://www.openthesaurus.de)

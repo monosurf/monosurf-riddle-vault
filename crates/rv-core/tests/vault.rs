@@ -8,14 +8,19 @@ fn new_vault() -> (tempfile::TempDir, Vault, RecoveryCode) {
 }
 
 fn pseudo_random(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[1] ^ seed).collect()
+    (0..len)
+        .map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[1] ^ seed)
+        .collect()
 }
 
 #[test]
 fn write_read_various_sizes() {
     let (_d, mut v, _) = new_vault();
     let cs = vault::CHUNK_SIZE;
-    for (i, len) in [0, 1, 1000, cs - 1, cs, cs + 1, 2 * cs, 2 * cs + 7].into_iter().enumerate() {
+    for (i, len) in [0, 1, 1000, cs - 1, cs, cs + 1, 2 * cs, 2 * cs + 7]
+        .into_iter()
+        .enumerate()
+    {
         let data = pseudo_random(len, i as u8);
         let p = format!("/f{i}.bin");
         v.write_bytes(&p, &data).unwrap();
@@ -41,7 +46,8 @@ fn no_plaintext_on_disk() {
     let (d, mut v, _) = new_vault();
     let secret = b"STRENG-GEHEIMER-INHALT-1234567890";
     v.mkdir("/Geheimer Ordner").unwrap();
-    v.write_bytes("/Geheimer Ordner/tagebuch.txt", secret).unwrap();
+    v.write_bytes("/Geheimer Ordner/tagebuch.txt", secret)
+        .unwrap();
     for entry in walk(&d.path().join("vault")) {
         let bytes = fs::read(&entry).unwrap();
         for needle in [&secret[..], b"tagebuch", b"Geheimer"] {
@@ -145,7 +151,10 @@ fn dirs_list_rename_remove() {
     let names: Vec<_> = v.list("/").unwrap().into_iter().map(|(n, _)| n).collect();
     assert_eq!(names, ["a-ordner", "B-Ordner", "c.txt", "z.txt"]);
 
-    assert!(v.write_bytes("/fehlt/x", b"").is_err(), "Elternordner muss existieren");
+    assert!(
+        v.write_bytes("/fehlt/x", b"").is_err(),
+        "Elternordner muss existieren"
+    );
     assert!(v.write_bytes("/../x", b"").is_err());
 
     v.rename("/a-ordner", "/B-Ordner/neu").unwrap();
@@ -172,7 +181,10 @@ fn add_and_export_dir_tree() {
     let out = d.path().join("out");
     v.export_dir("/import", &out, &mut |_| {}).unwrap();
     assert_eq!(fs::read(out.join("eins.txt")).unwrap(), b"1");
-    assert_eq!(fs::read(out.join("sub").join("zwei.bin")).unwrap(), pseudo_random(5000, 3));
+    assert_eq!(
+        fs::read(out.join("sub").join("zwei.bin")).unwrap(),
+        pseudo_random(5000, 3)
+    );
 }
 
 #[test]
@@ -190,7 +202,12 @@ fn riddle_slot_can_be_added_later() {
     v.write_bytes("/x", b"x").unwrap();
     v.update_header(|h, master| {
         h.riddle = serde_json::json!({"stations": []});
-        h.set_slot(master, SlotKind::Riddle, b"raetsel-geheimnis", KdfParams::TEST)
+        h.set_slot(
+            master,
+            SlotKind::Riddle,
+            b"raetsel-geheimnis",
+            KdfParams::TEST,
+        )
     })
     .unwrap();
     drop(v);

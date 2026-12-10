@@ -64,20 +64,5 @@ Eine freie KI-Bewertung („klingt richtig“) gibt es bewusst nicht, weil die A
 - Wortformen: Snowball-Stemmer plus Ergänzungen (Plural-s, Umlaut-Schreibweisen, Zahlwörter). Bei zwei Schlüsselwörtern ist die Reihenfolge egal.
 - **Mehrere richtige Antworten / eigene Synonyme** (auf Andres Wunsch, Stand nach erstem Test): Pro Frage beliebig viele Antworten mit je 1–3 Schlüsselwörtern. Jede Antwort ist ein Slot (Stationsgeheimnis XOR Argon2(Antwort)). Ab zwei Antworten lässt sich die Station einzeln prüfen (Meet-in-the-Middle über die Slots), sie zählt in der Stärkeanzeige deshalb nur ~1 Bit. Der Assistent zeigt das mit Info-Bubbles (▲ erhöht / ▼ senkt die Sicherheit).
 - **Versuchslimit** (optional, für das ganze Rätsel, nie pro Frage): Zähler in `vault/attempts.json`. Ein Versuch zählt, bevor die harte Prüfung startet. Sind alle verbraucht, ist das Rätsel gesperrt, bis der Notfall-Code eingegeben wird; danach zählen die Versuche neu. Wirkt nur gegen Gelegenheits-Rater, eine vorher angelegte Kopie umgeht es.
-
-## Grenzen
-- Wer den Stick kopiert, kann offline unbegrenzt raten. Sperren nach Fehlversuchen und Selbstzerstörung sind daher wirkungslos und werden nicht eingebaut.
-- Die Stärke hängt an den Fragen. Fragen, deren Antworten auf Social Media oder im Bekanntenkreis bekannt sind, sind schwach.
-- Öffnet man eine Datei direkt aus der App, entsteht kurz eine temporäre Klartext-Kopie auf dem PC. Sie wird beim Schließen gelöscht, sicherer ist aber „Exportieren“.
-
-## Technik
-- Rust-Kern (Krypto, Container, Rätsel-Engine) + Tauri-2-Oberfläche (HTML5-Video).
-- Ein Programm mit zwei Modi: **Erstellen** (am PC: Stick auswählen, Stationen anlegen, Notfall-PDF) und **Öffnen** (vom Stick).
-- Windows 10/11 bringt WebView2 mit. Linux braucht WebKitGTK und GStreamer für das Video.
-
-## Meilensteine
-1. Krypto-Kern und Container als Kommandozeilen-Werkzeug, mit Tests
-2. Rätsel-Engine: Normalisierung, Thesaurus, Stationen, Kombinationssuche
-3. Ersteller-Assistent inkl. Stärkeanzeige, Notfall-PDF und Stick-Schreiben
-4. Stick-Oberfläche: Intro, Rätsel, Datei-Browser
-5. Weitergebbare Builds (portable EXE, Installer, AppImage) über GitHub Releases, Kurzanleitung, Test auf echtem Stick
+- **Ebenen** (optional, Stand 2026-12-10): Die Stationen werden der Reihe nach in Ebenen aufgeteilt. Jede Ebene ist ein eigener Tresor (`vault/`, `vault-2/`, …) mit eigenem Hauptschlüssel. Der Rätsel-Slot von Ebene k ist mit der Kombination der Stationsgeheimnisse **aller** Stationen bis zum Ende von Ebene k verschlossen. Wer Ebene 1 gelöst hat, kennt deren Stationsgeheimnisse und muss für Ebene 2 nur noch deren Stationen eingeben. Eine höhere Ebene öffnet alle darunter mit. Der Notfall-Code öffnet alle Ebenen (gleicher Code in jedem Header). Versuchslimit gilt für den ganzen Stick (Zähler in `vault/`).
+  Folge für die Sicherheit: Wer Ebene 1 kennt, muss für Ebene k nur deren eigene Stationen knacken. Die Stärkeanzeige zeigt deshalb je Ebene nur deren eigene Stationen; Ebene 1 ist für sich allein so stark wie ihre Stationen.

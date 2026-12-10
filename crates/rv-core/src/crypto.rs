@@ -28,7 +28,8 @@ impl SecretKey {
     pub fn derive(&self, info: &[u8]) -> SecretKey {
         let hk = Hkdf::<Sha256>::new(None, &self.0);
         let mut out = [0u8; KEY_LEN];
-        hk.expand(info, &mut out).expect("32 Byte sind gültige HKDF-Länge");
+        hk.expand(info, &mut out)
+            .expect("32 Byte sind gültige HKDF-Länge");
         SecretKey(out)
     }
 }
@@ -52,7 +53,8 @@ pub fn random_array<const N: usize>() -> [u8; N] {
 /// Argon2id: speicherharte Schlüsselableitung.
 pub fn argon2id(secret: &[u8], salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<SecretKey> {
     use argon2::{Algorithm, Argon2, Params, Version};
-    let params = Params::new(m_kib, t, p, Some(KEY_LEN)).map_err(|e| Error::Params(e.to_string()))?;
+    let params =
+        Params::new(m_kib, t, p, Some(KEY_LEN)).map_err(|e| Error::Params(e.to_string()))?;
     let a = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = [0u8; KEY_LEN];
     a.hash_password_into(secret, salt, &mut out)
@@ -83,7 +85,12 @@ pub fn seal_with_nonce(key: &SecretKey, nonce: &[u8; NONCE_LEN], pt: &[u8], aad:
         .expect("Verschlüsselung schlägt bei gültiger Länge nicht fehl")
 }
 
-pub fn open_with_nonce(key: &SecretKey, nonce: &[u8; NONCE_LEN], ct: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+pub fn open_with_nonce(
+    key: &SecretKey,
+    nonce: &[u8; NONCE_LEN],
+    ct: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
     let c = XChaCha20Poly1305::new(key.as_bytes().into());
     c.decrypt(&XNonce::from(*nonce), Payload { msg: ct, aad })
         .map_err(|_| Error::Decrypt)

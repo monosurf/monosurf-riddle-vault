@@ -102,7 +102,18 @@ const C = {
   stations: [],     // {type, ...}
   previews: {},     // Pfad -> Data-URL
   result: null, creating: false, progress: { step: "", pct: 0 }, error: null, limitOn: false, limitMax: 5,
+  levelsOn: false, // Stationen in Ebenen aufteilen; st.newLevel markiert den Beginn einer Ebene
 };
+
+// Ende (exklusiv) der Stationen je Ebene; leer = eine Ebene.
+function levelEnds() {
+  if (!C.levelsOn) return [];
+  const ends = [];
+  C.stations.forEach((st, i) => { if (i > 0 && st.newLevel) ends.push(i); });
+  ends.push(C.stations.length);
+  return ends.length > 1 ? ends : [];
+}
+function levelOf(idx) { return levelEnds().filter((e) => e <= idx).length; }
 const STEPS = ["Stick", "Intro", "Stationen", "Stärke", "Schreiben"];
 
 async function preview(path) {
@@ -185,7 +196,8 @@ async function stationEditor(st, idx) {
   const rerender = () => renderCreator();
   const remove = h("button", { class: "danger", onclick: () => { C.stations.splice(idx, 1); rerender(); } }, "Station löschen");
   const move = (d) => { const j = idx + d; if (j < 0 || j >= C.stations.length) return; [C.stations[idx], C.stations[j]] = [C.stations[j], C.stations[idx]]; rerender(); };
-  const head = (title) => h("div", { class: "head" }, h("h3", {}, `Station ${idx + 1}: ${title}`),
+  const lvl = levelEnds().length ? ` · Ebene ${levelOf(idx) + 1}` : "";
+  const head = (title) => h("div", { class: "head" }, h("h3", {}, `Station ${idx + 1}: ${title}`, h("span", { class: "muted small" }, lvl)),
     h("div", { class: "row" }, h("button", { onclick: () => move(-1), title: "nach oben" }, "↑"), h("button", { onclick: () => move(1), title: "nach unten" }, "↓"), remove));
   const hint = [h("label", {}, "Hinweis (optional, wird angezeigt)"),
     h("input", { type: "text", value: st.hint, oninput: (e) => st.hint = e.target.value })];
@@ -315,7 +327,14 @@ function stationValid(st) {
 
 async function viewStations() {
   const editors = [];
-  for (let i = 0; i < C.stations.length; i++) editors.push(await stationEditor(C.stations[i], i));
+  for (let i = 0; i < C.stations.length; i++) {
+    const st = C.stations[i];
+    if (C.levelsOn && i > 0) editors.push(h("label", { class: "check level-mark" + (st.newLevel ? " on" : "") },
+      h("input", { type: "checkbox", checked: st.newLevel, onchange: (e) => { st.newLevel = e.target.checked; renderCreator(); } }),
+      st.newLevel ? `Hier beginnt Ebene ${levelOf(i) + 1}` : "Hier eine neue Ebene beginnen"));
+    editors.push(await stationEditor(st, i));
+  }
+  const ends = levelEnds();
   const add = (st) => { C.stations.push(Object.assign({ hint: "" }, st)); renderCreator(); };
   const allValid = C.stations.length > 0 && C.stations.every(stationValid);
   return h("div", {},
@@ -325,7 +344,15 @@ async function viewStations() {
       h("div", { class: "row" },
         h("button", { onclick: () => add({ type: "question", text: "", answers: [], mode: "exact", words: 0 }) }, "+ Frage"),
         h("button", { onclick: () => add({ type: "image_sequence", images: [], solution: [], ordered: true }) }, "+ Bilder anklicken"),
-        h("button", { onclick: () => add({ type: "image_point", image: null, point: null, grid: "mittel" }) }, "+ Stelle im Bild"))),
+        h("button", { onclick: () => add({ type: "image_point", image: null, point: null, grid: "mittel" }) }, "+ Stelle im Bild")),
+      h("label", { class: "check", style: "margin-top:12px" },
+        h("input", { type: "checkbox", checked: C.levelsOn, onchange: (e) => { C.levelsOn = e.target.checked; renderCreator(); } }),
+        "Ebenen verwenden (je mehr Stationen gelöst, desto mehr Daten öffnen sich)"),
+      C.levelsOn ? h("p", { class: "muted small" }, ends.length
+        ? `${ends.length} Ebenen. Jede Ebene ist ein eigener Tresor. Wer Ebene 1 löst, sieht nur deren Dateien; eine höhere Ebene öffnet alle darunter mit. Der Notfall-Code öffnet alles.`
+        : "Setze zwischen den Stationen einen Haken bei „Hier eine neue Ebene beginnen“.") : null,
+      C.levelsOn ? bubbles([["-", "Jede Ebene ist nur so stark wie ihre eigenen Stationen. Eine Ebene mit einer einzigen Frage ist schnell geknackt."],
+        ["+", "Die wichtigsten Daten gehören in die oberste Ebene: Dort zählen alle Stationen zusammen."]]) : null),
     editors,
     !allValid && C.stations.length ? msg("warn", "Mindestens eine Station ist noch unvollständig.") : null,
     navButtons(allValid));
@@ -350,14 +377,23 @@ function meter(bits, rating) {
 }
 
 async function viewStrength() {
-  const s = await invoke("strength", { stations: C.stations.map(toReq) });
+  const ends = levelEnds();
+  const s = await invoke("strength", { stations: C.stations.map(toReq), levels: ends.length ? ends : null });
   const labels = C.stations.map((st, i) => `Station ${i + 1}: ${st.type === "question" ? "Frage" : st.type === "image_point" ? "Stelle im Bild" : "Bilder"}`);
   return h("div", { class: "panel" },
     h("h2", {}, "Wie sicher ist das Rätsel?"),
     h("p", { class: "muted" }, "Grobe Schätzung. Wer den Stick kopiert, kann am PC beliebig oft raten. Jeder Versuch kostet etwa eine Sekunde; 60 Bit entsprechen Milliarden Jahren Rechenzeit."),
+    ends.length ? h("p", { class: "small" }, "Ganzes Rätsel (oberste Ebene):") : null,
     h("h3", {}, "Gegen Fremde"), meter(s.strangers_bits, s.strangers_rating),
     h("h3", { style: "margin-top:14px" }, "Gegen Leute, die dich gut kennen"), meter(s.acquaintances_bits, s.acquaintances_rating),
     s.acquaintances_bits < 50 ? msg("warn", "Gegen Bekannte ist das Rätsel eher schwach. Mehr Stationen oder Bild-Stationen mit vielen Bildern helfen am meisten.") : null,
+    ends.length ? h("div", { style: "margin-top:16px" }, h("h3", {}, "Je Ebene"),
+      h("p", { class: "muted small" }, "Jede Ebene zählt nur ihre eigenen Stationen – wer die Ebenen darunter schon gelöst hat, muss nur noch diese knacken."),
+      s.levels.map((l, k) => h("div", { class: "panel", style: "background:var(--panel2);padding:10px 14px" },
+        h("b", {}, `Ebene ${k + 1}`, h("span", { class: "muted small" }, (ends[k] - (k ? ends[k - 1] : 0) === 1 ? ` (Station ${ends[k]})` : ` (Stationen ${(k ? ends[k - 1] : 0) + 1}–${ends[k]})`))),
+        h("div", { class: "small muted" }, "Gegen Fremde"), meter(l.strangers_bits, l.strangers_rating),
+        h("div", { class: "small muted" }, "Gegen Bekannte"), meter(l.acquaintances_bits, l.acquaintances_rating),
+        l.acquaintances_bits < 30 ? bubbles([["-", "Diese Ebene ist für sich allein schwach. Hier nur weniger wichtige Daten ablegen oder Stationen ergänzen."]]) : null))) : null,
     h("details", { style: "margin-top:12px" }, h("summary", { class: "muted" }, "Einzelwerte"),
       h("ul", {}, s.per_station.map((b, i) => h("li", {}, `${labels[i]}: ~${b.toFixed(1)} Bit`)))),
     h("p", { class: "small muted", style: "margin-top:12px" }, "Tipp: Fragen, deren Antworten in sozialen Netzwerken stehen, zählen praktisch nichts."),
@@ -398,7 +434,7 @@ function viewWrite() {
     h("h2", {}, "Alles bereit"),
     h("ul", {},
       h("li", {}, "Ziel: ", h("code", {}, C.target)),
-      h("li", {}, `${C.stations.length} Stationen`),
+      h("li", {}, `${C.stations.length} Stationen` + (levelEnds().length ? `, ${levelEnds().length} Ebenen` : "")),
       h("li", {}, C.video ? "Intro mit Video" : "Intro ohne Video")),
     h("div", { class: "panel", style: "background:var(--panel2)" },
       h("h3", {}, "Versuche"),
@@ -418,7 +454,7 @@ function viewWrite() {
         try {
           C.result = await invoke("create_stick", { req: {
             target: C.target, title: C.title, intro_text: C.introText, video: C.video, stations: C.stations.map(toReq),
-            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null } });
+            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds() } });
         } catch (e) { C.error = errText(e); }
         C.creating = false; renderCreator();
       } }, "Stick jetzt schreiben")));
@@ -437,15 +473,28 @@ listen("create-progress", (p) => {
 //                               STICK
 // =====================================================================
 
-const S = { phase: "intro", intro: null, stations: null, inputs: [], cur: 0, busy: false, error: null,
-  cwd: "/", files: [], sel: new Set(), fsProgress: null, total: 0 };
+const S = { phase: "intro", intro: null, stations: null, levels: [], open: [], level: 0, fsLevel: 0,
+  inputs: [], cur: 0, busy: false, error: null, cwd: "/", files: [], sel: new Set(), fsProgress: null, total: 0 };
+
+// Stationen der Ebene, die gerade gelöst wird: von Ende der höchsten offenen Ebene bis Ende von S.level.
+function levelRange() {
+  let hi = -1; S.open.forEach((o, k) => { if (o) hi = k; });
+  return [hi >= 0 ? S.levels[hi] : 0, S.levels[S.level]];
+}
+const firstClosed = () => S.open.findIndex((o) => !o);
+async function refreshLevels() { S.open = await invoke("stick_levels").catch(() => S.levels.map(() => false)); }
+function startLevel(k) { S.level = k; S.cur = levelRange()[0]; S.unlockMsg = null; S.phase = "riddle"; renderStick(); }
 
 async function startStick() {
   S.phase = "intro"; S.error = null;
   S.intro = await invoke("stick_intro");
   S.attempts = await invoke("stick_attempts").catch(() => null);
   renderStick();
-  S.stations = await invoke("stick_riddle").catch((e) => { S.error = errText(e); return []; });
+  const view = await invoke("stick_riddle").catch((e) => { S.error = errText(e); return { stations: [], levels: [0] }; });
+  S.stations = view.stations; S.levels = view.levels;
+  await refreshLevels();
+  const note = document.getElementById("levelnote");
+  if (note) note.replaceChildren(...levelNote());
   S.inputs = S.stations.map((st) =>
     st.type === "image_sequence" ? { type: st.type, selection: [] } :
     st.type === "image_point" ? { type: st.type, point: null } : { type: "question", text: "" });
@@ -465,9 +514,14 @@ function viewIntroScreen() {
     i.video_path ? h("video", { src: T.core.convertFileSrc(i.video_path), controls: true, autoplay: true, playsinline: true }) : null,
     i.text ? h("div", { class: "text" }, i.text) : null,
     attemptsNote(),
+    h("div", { id: "levelnote" }, levelNote()),
     h("div", { class: "row", style: "justify-content:center" },
-      h("button", { class: "primary", style: "font-size:17px;padding:12px 26px", disabled: S.attempts && (S.attempts.state === "locked" || S.attempts.state === "wiped"), onclick: () => { S.phase = "riddle"; S.cur = 0; renderStick(); } }, "Rätsel starten")),
+      h("button", { class: "primary", style: "font-size:17px;padding:12px 26px", disabled: S.attempts && (S.attempts.state === "locked" || S.attempts.state === "wiped"), onclick: () => startLevel(Math.max(0, firstClosed())) }, "Rätsel starten")),
     h("p", { style: "margin-top:30px" }, h("button", { class: "link small", onclick: () => { S.phase = "recovery"; renderStick(); } }, "Notfall-Code verwenden")));
+}
+
+function levelNote() {
+  return S.levels.length > 1 ? [h("p", { class: "muted" }, `Dieser Stick hat ${S.levels.length} Ebenen. Jede gelöste Ebene öffnet weitere Daten.`)] : [];
 }
 
 function attemptsNote() {
@@ -488,7 +542,9 @@ async function viewRiddle() {
   if (!S.stations) return h("div", { class: "center muted" }, "Lade Rätsel …");
   if (S.error) return h("div", { class: "wrap" }, msg("err", S.error));
   const st = S.stations[S.cur], inp = S.inputs[S.cur];
-  const last = S.cur === S.stations.length - 1;
+  const [from, to] = levelRange();
+  const last = S.cur === to - 1;
+  const multi = S.levels.length > 1;
   let body;
   if (st.type === "image_sequence") {
     body = h("div", {},
@@ -513,33 +569,34 @@ async function viewRiddle() {
       h("p", { class: "muted small", style: "margin-top:8px" }, "Kurze Antworten funktionieren am besten."));
   }
   const nextBtn = h("button", { class: "primary", disabled: !answered(st, inp) || S.busy, onclick: () => last ? doUnlock() : (S.cur++, renderStick()) },
-    last ? "Entsperren" : "Weiter →");
+    last ? (multi ? `Ebene ${S.level + 1} entsperren` : "Entsperren") : "Weiter →");
   return h("div", { class: "wrap" },
-    h("div", { class: "dots" }, S.stations.map((_, i) => h("i", { class: i <= S.cur ? "on" : "" }))),
+    h("div", { class: "dots" }, S.stations.slice(from, to).map((_, i) => h("i", { class: from + i <= S.cur ? "on" : "" }))),
     h("div", { class: "panel" },
-      h("div", { class: "muted small" }, `Station ${S.cur + 1} von ${S.stations.length}`),
+      h("div", { class: "muted small" }, (multi ? `Ebene ${S.level + 1} von ${S.levels.length} · ` : "") + `Station ${S.cur - from + 1} von ${to - from}`),
       st.hint ? h("p", { class: "muted" }, "Hinweis: " + st.hint) : null,
       body),
     S.busy ? h("div", { class: "panel" }, h("p", { id: "ustep" }, "Prüfe das Rätsel …"), h("div", { class: "progress" }, h("div", { id: "ubar", style: "width:5%" }))) : null,
     S.unlockMsg ? S.unlockMsg : null,
     h("div", { class: "row spread" },
-      h("button", { disabled: S.busy, onclick: () => { if (S.cur > 0) S.cur--; else S.phase = "intro"; S.unlockMsg = null; renderStick(); } }, "← Zurück"),
+      h("button", { disabled: S.busy, onclick: () => { if (S.cur > from) S.cur--; else S.phase = S.open.some(Boolean) ? "files" : "intro"; S.unlockMsg = null; renderStick(); } }, "← Zurück"),
       nextBtn));
 }
 
 async function doUnlock() {
   S.busy = true; S.unlockMsg = null; renderStick();
   try {
-    const inputs = S.inputs.map((i) => i.type === "image_point" ? { type: i.type, x: i.point.x, y: i.point.y } : i);
-    const r = await invoke("stick_unlock", { inputs });
+    const [from, to] = levelRange();
+    const inputs = S.inputs.slice(from, to).map((i) => i.type === "image_point" ? { type: i.type, x: i.point.x, y: i.point.y } : i);
+    const r = await invoke("stick_unlock", { level: S.level, inputs });
     S.busy = false;
-    if (r.result === "unlocked") { S.phase = "files"; S.cwd = "/"; }
+    if (r.result === "unlocked") { await refreshLevels(); S.fsLevel = S.level; S.phase = "files"; S.cwd = "/"; S.sel.clear(); }
     else if (r.result === "too_many") S.unlockMsg = msg("warn", "Deine Antworten enthalten zu viele Wörter. Bitte die Antworten kürzer fassen und erneut versuchen.");
     else {
       S.attempts = r.attempts;
       if (r.result === "no_attempts_left" || (r.attempts && r.attempts.state !== "remaining" && r.attempts.state !== "unlimited")) { S.phase = "intro"; return renderStick(); }
       const left = r.attempts && r.attempts.state === "remaining" ? ` Noch ${r.attempts.left} Versuch(e).` : "";
-      S.unlockMsg = msg("err", "Das Rätsel ist nicht gelöst. Welche Station falsch ist, verrät der Stick nicht – prüfe deine Antworten." + left); S.cur = 0;
+      S.unlockMsg = msg("err", "Das Rätsel ist nicht gelöst. Welche Station falsch ist, verrät der Stick nicht – prüfe deine Antworten." + left); S.cur = levelRange()[0];
     }
   } catch (e) { S.busy = false; S.unlockMsg = msg("err", errText(e)); }
   renderStick();
@@ -557,7 +614,7 @@ function viewRecovery() {
     go.disabled = true; out.replaceChildren(h("p", { class: "muted" }, "Prüfe …"));
     try {
       const ok = await invoke("stick_unlock_recovery", { code: inp.value });
-      if (ok) { S.phase = "files"; S.cwd = "/"; return renderStick(); }
+      if (ok) { await refreshLevels(); S.fsLevel = S.open.length - 1; S.attempts = await invoke("stick_attempts").catch(() => null); S.phase = "files"; S.cwd = "/"; return renderStick(); }
       out.replaceChildren(msg("err", "Dieser Code passt nicht zu diesem Stick."));
     } catch (e) { out.replaceChildren(msg("err", errText(e))); }
     go.disabled = false;
@@ -570,8 +627,8 @@ function viewRecovery() {
 
 // --- Datei-Browser ---
 async function refreshFiles() {
-  S.files = await invoke("fs_list", { dir: S.cwd });
-  S.total = (await invoke("fs_stats")).total_size;
+  S.files = await invoke("fs_list", { level: S.fsLevel, dir: S.cwd });
+  S.total = (await invoke("fs_stats", { level: S.fsLevel })).total_size;
   S.sel = new Set([...S.sel].filter((p) => S.files.some((f) => f.path === p)));
 }
 const childPath = (name) => (S.cwd === "/" ? "" : S.cwd) + "/" + name;
@@ -589,46 +646,51 @@ async function viewFiles() {
   const one = selected.length === 1 ? S.files.find((f) => f.path === selected[0]) : null;
   const parts = S.cwd.split("/").filter(Boolean);
   const crumbs = h("div", { class: "row crumbs" },
-    h("button", { onclick: () => { S.cwd = "/"; S.sel.clear(); renderStick(); } }, "Tresor"),
+    h("button", { onclick: () => { S.cwd = "/"; S.sel.clear(); renderStick(); } }, S.levels.length > 1 ? `Ebene ${S.fsLevel + 1}` : "Tresor"),
     parts.map((p, i) => [h("span", { class: "muted" }, "›"),
       h("button", { onclick: () => { S.cwd = "/" + parts.slice(0, i + 1).join("/"); S.sel.clear(); renderStick(); } }, p)]));
   const rows = S.files.map((f) => h("tr", {
       class: S.sel.has(f.path) ? "sel" : "",
       onclick: (e) => { if (!(e.ctrlKey || e.metaKey)) S.sel.clear(); S.sel.has(f.path) ? S.sel.delete(f.path) : S.sel.add(f.path); renderStick(); },
-      ondblclick: () => { if (f.is_dir) { S.cwd = f.path; S.sel.clear(); renderStick(); } else fsAction(() => invoke("fs_open", { path: f.path })); } },
+      ondblclick: () => { if (f.is_dir) { S.cwd = f.path; S.sel.clear(); renderStick(); } else fsAction(() => invoke("fs_open", { level: S.fsLevel, path: f.path })); } },
     h("td", {}, (f.is_dir ? "📁 " : "📄 ") + f.name), h("td", {}, f.is_dir ? "" : fmtSize(f.size)), h("td", { class: "muted small" }, fmtDate(f.modified))));
   return h("div", { class: "wrap" },
     h("div", { class: "row spread" }, h("h1", {}, (S.intro && S.intro.title) || "Tresor"),
-      h("button", { onclick: async () => { await invoke("stick_lock"); S.attempts = await invoke("stick_attempts").catch(() => null); S.phase = "intro"; S.sel.clear(); renderStick(); } }, "🔒 Sperren")),
+      h("button", { onclick: async () => { await invoke("stick_lock"); await refreshLevels(); S.attempts = await invoke("stick_attempts").catch(() => null); S.phase = "intro"; S.sel.clear(); renderStick(); } }, "🔒 Sperren")),
+    S.levels.length > 1 ? h("div", { class: "row tabs" },
+      S.levels.map((_, k) => h("button", { class: k === S.fsLevel ? "primary" : "", disabled: !S.open[k],
+        onclick: () => { S.fsLevel = k; S.cwd = "/"; S.sel.clear(); renderStick(); } }, (S.open[k] ? "" : "🔒 ") + `Ebene ${k + 1}`)),
+      h("span", { class: "grow" }),
+      firstClosed() >= 0 ? h("button", { onclick: () => startLevel(firstClosed()) }, `Ebene ${firstClosed() + 1} freischalten →`) : null) : null,
     h("div", { class: "panel" },
       h("div", { class: "row", style: "margin-bottom:12px" },
         h("button", { class: "primary", onclick: () => fsAction(async () => {
           const ps = await invoke("pick_files", { kind: "any", multiple: true });
-          if (ps.length) { S.fsProgress = { label: "Verschlüssele …", done: 0, total: 1 }; renderStick(); await invoke("fs_add", { sources: ps, destDir: S.cwd }); }
+          if (ps.length) { S.fsProgress = { label: "Verschlüssele …", done: 0, total: 1 }; renderStick(); await invoke("fs_add", { level: S.fsLevel, sources: ps, destDir: S.cwd }); }
         }) }, "+ Dateien"),
         h("button", { onclick: () => fsAction(async () => {
           const p = await invoke("pick_folder");
-          if (p) { S.fsProgress = { label: "Verschlüssele …", done: 0, total: 1 }; renderStick(); await invoke("fs_add", { sources: [p], destDir: S.cwd }); }
+          if (p) { S.fsProgress = { label: "Verschlüssele …", done: 0, total: 1 }; renderStick(); await invoke("fs_add", { level: S.fsLevel, sources: [p], destDir: S.cwd }); }
         }) }, "+ Ordner hinzufügen"),
         h("button", { onclick: () => fsAction(async () => {
-          const n = await askText("Neuer Ordner", "Name"); if (n) await invoke("fs_mkdir", { path: childPath(n) });
+          const n = await askText("Neuer Ordner", "Name"); if (n) await invoke("fs_mkdir", { level: S.fsLevel, path: childPath(n) });
         }) }, "Neuer Ordner"),
         h("span", { class: "grow" }),
-        h("button", { disabled: !one || one.is_dir, onclick: () => fsAction(() => invoke("fs_open", { path: one.path })) }, "Öffnen"),
+        h("button", { disabled: !one || one.is_dir, onclick: () => fsAction(() => invoke("fs_open", { level: S.fsLevel, path: one.path })) }, "Öffnen"),
         h("button", { disabled: !selected.length, onclick: () => fsAction(async () => {
-          const d = await invoke("pick_folder"); if (d) { S.fsProgress = { label: "Entschlüssele …", done: 0, total: 0 }; renderStick(); await invoke("fs_export", { paths: selected, destDir: d }); }
+          const d = await invoke("pick_folder"); if (d) { S.fsProgress = { label: "Entschlüssele …", done: 0, total: 0 }; renderStick(); await invoke("fs_export", { level: S.fsLevel, paths: selected, destDir: d }); }
         }) }, "Exportieren"),
         h("button", { disabled: !one, onclick: () => fsAction(async () => {
-          const n = await askText("Umbenennen", "Neuer Name", one.name); if (n && n !== one.name) await invoke("fs_rename", { from: one.path, to: childPath(n) });
+          const n = await askText("Umbenennen", "Neuer Name", one.name); if (n && n !== one.name) await invoke("fs_rename", { level: S.fsLevel, from: one.path, to: childPath(n) });
         }) }, "Umbenennen"),
         h("button", { class: "danger", disabled: !selected.length, onclick: () => fsAction(async () => {
-          if (await confirmBox("Löschen", `${selected.length} Element(e) endgültig aus dem Tresor löschen?`, "Löschen", true)) await invoke("fs_remove", { paths: selected });
+          if (await confirmBox("Löschen", `${selected.length} Element(e) endgültig aus dem Tresor löschen?`, "Löschen", true)) await invoke("fs_remove", { level: S.fsLevel, paths: selected });
         }) }, "Löschen")),
       crumbs,
       S.fsProgress ? h("div", { style: "margin:10px 0" }, h("div", { id: "fslabel", class: "small" }, S.fsProgress.label), h("div", { class: "progress" }, h("div", { id: "fsbar", style: "width:3%" }))) : null,
       S.files.length ? h("table", { class: "files" }, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Größe"), h("th", {}, "Geändert"))), h("tbody", {}, rows))
         : h("p", { class: "muted", style: "margin-top:16px" }, "Dieser Ordner ist leer. Füge Dateien mit „+ Dateien“ hinzu."),
-      h("p", { class: "muted small", style: "margin-top:12px" }, `Gesamt im Tresor: ${fmtSize(S.total)} · Doppelklick öffnet. „Öffnen“ legt eine temporäre Kopie an, die beim Sperren gelöscht wird; „Exportieren“ ist sicherer.`)));
+      h("p", { class: "muted small", style: "margin-top:12px" }, `${S.levels.length > 1 ? `Gesamt in Ebene ${S.fsLevel + 1}` : "Gesamt im Tresor"}: ${fmtSize(S.total)} · Doppelklick öffnet. „Öffnen“ legt eine temporäre Kopie an, die beim Sperren gelöscht wird; „Exportieren“ ist sicherer.`)));
 }
 listen("fs-progress", (p) => {
   const l = document.getElementById("fslabel"), b = document.getElementById("fsbar");
