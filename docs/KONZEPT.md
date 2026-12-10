@@ -57,6 +57,13 @@ Empfehlung: mindestens 6 bis 8 Stationen, davon 2 mit Bildern. Beim Erstellen ze
 
 Eine freie KI-Bewertung („klingt richtig“) gibt es bewusst nicht, weil die Antwort dafür auf dem Stick stehen müsste. Ein KI-Modell wird nicht benötigt. Ein optionales lokales Embedding-Modell für bessere Vorschläge wäre eine spätere Erweiterung, nicht Teil von v1.
 
+## Technische Details der Rätsel-Engine (Stand M2)
+- Jede Station liefert aus der Eingabe wenige **Kandidaten** (Inhaltswörter, Wortpaare, Nachbarfelder beim Bildpunkt).
+- Jeder Kandidat → leichtes Argon2id (32 MiB) → Stationsgeheimnis. Ein **Prüfwert von wenigen Bit** (Fragen 4, Bildpunkt 3, Bildauswahl 0) sortiert die meisten falschen Kandidaten aus. Er kann eine Station nie bestätigen, nur grob filtern. Das kostet pro Frage etwa 4 Bit Stärke, macht das Entsperren aber erst praktikabel.
+- Die verbleibenden Kombinationen werden mit dem harten Argon2id (256 MiB) gegen den Rätsel-Slot probiert. Obergrenze: 64 Kombinationen. Darüber bittet die App, die Antwort kürzer zu fassen.
+- Wortformen: Snowball-Stemmer plus Ergänzungen (Plural-s, Umlaut-Schreibweisen, Zahlwörter). Bei zwei Schlüsselwörtern ist die Reihenfolge egal.
+- **Bewusst nicht in v1:** mehrere unabhängige richtige Antworten pro Frage (z. B. „Ostsee“ ODER „Rügen“). Jede solche Variante erlaubt einem Angreifer, die Station einzeln zu prüfen. Stattdessen gelten Synonyme aus dem Thesaurus (öffentlich, verrät nichts).
+
 ## Grenzen
 - Wer den Stick kopiert, kann offline unbegrenzt raten. Sperren nach Fehlversuchen und Selbstzerstörung sind daher wirkungslos und werden nicht eingebaut.
 - Die Stärke hängt an den Fragen. Fragen, deren Antworten auf Social Media oder im Bekanntenkreis bekannt sind, sind schwach.

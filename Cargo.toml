@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rv-core", "crates/rv-cli"]
+members = ["crates/rv-core", "crates/rv-cli", "crates/rv-riddle"]
 
 [workspace.package]
 version = "0.1.0"
