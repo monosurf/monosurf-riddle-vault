@@ -203,3 +203,22 @@ fn answer_test_helper() {
     assert!(answer_would_match(&kind, &key, "mit dem Wagen", &t));
     assert!(!answer_would_match(&kind, &key, "mit dem Zug", &t));
 }
+
+/// Prüft den echten OpenThesaurus, falls vorhanden.
+#[test]
+fn real_thesaurus_if_present() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../rv-app/resources/thesaurus.txt");
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let start = std::time::Instant::now();
+    let t = Thesaurus::from_text(&text);
+    eprintln!("{} Gruppen in {:.0?}", t.len(), start.elapsed());
+    let kind = StationKind::Question { text: "?".into(), mode: AnswerMode::Synonyms, words: 1 };
+    let auto = t.synsets_for("Auto");
+    assert!(!auto.is_empty());
+    let key = &auto[0].key;
+    assert!(answer_would_match(&kind, key, "mit dem Automobil", &t));
+    assert!(answer_would_match(&kind, key, "mit dem Kraftwagen", &t));
+    for w in ["Meer", "Hund", "Hochzeit", "Urlaub"] {
+        eprintln!("{w}: {:?}", t.synsets_for(w).iter().map(|s| s.members.iter().take(5).cloned().collect::<Vec<_>>()).collect::<Vec<_>>());
+    }
+}

@@ -107,6 +107,24 @@ pub fn content_words(text: &str) -> Vec<String> {
     out
 }
 
+/// Inhaltswörter in ihrer ursprünglichen Schreibweise (für die Anzeige als Chips).
+pub fn content_tokens(text: &str) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for t in tokenize(text) {
+        if is_stopword(&fold(&t)) {
+            continue;
+        }
+        let c = canonical(&t);
+        if c.is_empty() || seen.contains(&c) {
+            continue;
+        }
+        seen.push(c);
+        out.push(t);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

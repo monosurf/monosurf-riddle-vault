@@ -15,6 +15,10 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .setup(|app| {
+            // Thesaurus im Hintergrund laden (~1 s), damit die Oberfläche sofort erscheint.
+            std::thread::spawn(|| {
+                common::thesaurus();
+            });
             // Liegt neben der Programmdatei ein Tresor, startet der Stick-Modus.
             let root = std::env::var("RV_STICK_ROOT")
                 .ok()

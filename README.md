@@ -12,7 +12,32 @@ Beim Einstecken zeigt der Stick einen **Startbildschirm** mit Video und Text (ü
 da Windows kein Autorun mehr erlaubt).
 
 ## Status
-Planungsphase. Architektur und offene Fragen siehe Projekt-Thread.
+In Entwicklung. Konzept: [docs/KONZEPT.md](docs/KONZEPT.md)
+
+| Teil | Stand |
+|---|---|
+| Krypto-Kern und Container (`crates/rv-core`) | fertig, getestet |
+| Rätsel-Engine (`crates/rv-riddle`) | fertig, getestet |
+| App: Ersteller-Assistent + Stick-Modus (`crates/rv-app`) | erste Version |
+| Builds Windows (portable `.exe`) / Linux (AppImage) | GitHub Actions, Ordner *Actions → Build → Artifacts* |
+
+## Benutzung
+1. `riddle-vault.exe` (Windows) bzw. `riddle-vault.AppImage` (Linux) starten.
+2. Im Assistenten Stick wählen, Intro festlegen, Stationen anlegen, Stärke prüfen, schreiben.
+3. Notfall-Code ausdrucken.
+4. Auf dem Stick liegt danach `Start.exe`. Wer ihn startet, sieht das Intro und löst das Rätsel.
+
+Liegen beim Erstellen beide Versionen (`riddle-vault.exe` und `riddle-vault.AppImage`) im selben Ordner,
+kommen beide als Startprogramm auf den Stick.
+
+Linux braucht für das Intro-Video GStreamer-Plugins (`gstreamer1.0-libav`, `gstreamer1.0-plugins-good`).
+
+## Entwickeln
+```
+cargo test --workspace
+cd crates/rv-app && npx @tauri-apps/cli@2 build
+```
+Unter Linux werden `libwebkit2gtk-4.1-dev` und `libgtk-3-dev` benötigt.
 
 ## Geplante Eckpunkte (vorläufig)
 - Krypto: Argon2id (speicherhart) zur Schlüsselableitung, XChaCha20-Poly1305 für die Daten, Shamir für k-von-n.
@@ -23,3 +48,7 @@ Planungsphase. Architektur und offene Fragen siehe Projekt-Thread.
 Wissensfragen und Bildauswahl haben wenig Entropie. Wer den Stick kopiert, kann offline beliebig oft raten;
 Fehlversuchssperren oder Selbstzerstörung sind daher wirkungslos. Für hohe Sicherheit ist ein optionaler
 Zusatzfaktor (Passphrase oder Hardware-Token) vorgesehen.
+
+## Lizenzen
+Code: MIT. Der mitgelieferte Thesaurus stammt von [OpenThesaurus](https://www.openthesaurus.de)
+(Daniel Naber, LGPL 2.1, siehe `crates/rv-app/resources/thesaurus-LICENSE.txt`).

@@ -9,7 +9,7 @@ use rv_riddle::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Runtime};
 
 #[derive(Serialize)]
 pub struct SynsetInfo {
@@ -29,7 +29,7 @@ pub struct ConceptInfo {
 #[tauri::command]
 pub fn lookup_concept(concept: String) -> ConceptInfo {
     let t = thesaurus();
-    let words = rv_riddle::normalize::content_words(&concept);
+    let words = rv_riddle::normalize::content_tokens(&concept);
     let exact_key = question_keys(&concept, AnswerMode::Exact, t).into_iter().next();
     let synsets = t
         .synsets_for(&concept)
@@ -49,7 +49,7 @@ pub fn test_answer(mode: AnswerMode, words: u8, key: String, text: String) -> bo
 /// Inhaltswörter eines Satzes (für die Chip-Anzeige).
 #[tauri::command]
 pub fn analyze_answer(text: String) -> Vec<String> {
-    rv_riddle::normalize::content_words(&text)
+    rv_riddle::normalize::content_tokens(&text)
 }
 
 #[tauri::command]
@@ -107,11 +107,11 @@ pub fn strength(stations: Vec<StationReq>) -> StrengthInfo {
 
 #[derive(Deserialize)]
 pub struct CreateReq {
-    target: String,
-    title: String,
-    intro_text: String,
-    video: Option<String>,
-    stations: Vec<StationReq>,
+    pub target: String,
+    pub title: String,
+    pub intro_text: String,
+    pub video: Option<String>,
+    pub stations: Vec<StationReq>,
 }
 
 #[derive(Serialize, Clone)]
@@ -120,7 +120,7 @@ struct Progress {
     pct: f64,
 }
 
-fn emit(app: &AppHandle, step: &str, pct: f64) {
+fn emit<R: Runtime>(app: &AppHandle<R>, step: &str, pct: f64) {
     let _ = app.emit("create-progress", Progress { step: step.into(), pct });
 }
 
@@ -141,7 +141,7 @@ pub fn inspect_target(path: String) -> CmdResult<TargetInfo> {
     Ok(TargetInfo { free_bytes: None, has_vault: is_stick_root(&p), entries })
 }
 
-fn copy_with_progress(src: &Path, dest: &Path, app: &AppHandle, step: &str, from: f64, to: f64) -> CmdResult<()> {
+fn copy_with_progress<R: Runtime>(src: &Path, dest: &Path, app: &AppHandle<R>, step: &str, from: f64, to: f64) -> CmdResult<()> {
     use std::io::{Read, Write};
     let total = std::fs::metadata(src).map_err(err)?.len().max(1);
     let mut r = std::fs::File::open(src).map_err(err)?;
@@ -166,7 +166,7 @@ fn ext_of(p: &Path) -> String {
 }
 
 /// Kopiert die Startprogramme (Windows/Linux) auf den Stick, soweit vorhanden.
-fn copy_launchers(target: &Path, app: &AppHandle) -> CmdResult<Vec<String>> {
+fn copy_launchers<R: Runtime>(target: &Path, app: &AppHandle<R>) -> CmdResult<Vec<String>> {
     let mut copied = Vec::new();
     let me = std::env::var("APPIMAGE").map(PathBuf::from).or_else(|_| std::env::current_exe()).map_err(err)?;
     let mut candidates = vec![me];
@@ -205,11 +205,11 @@ fn copy_launchers(target: &Path, app: &AppHandle) -> CmdResult<Vec<String>> {
 
 #[derive(Serialize)]
 pub struct CreateResult {
-    recovery_code: String,
-    launchers: Vec<String>,
+    pub recovery_code: String,
+    pub launchers: Vec<String>,
 }
 
-fn build_specs(stations: &[StationReq], riddle_dir: &Path, app: &AppHandle) -> CmdResult<Vec<StationSpec>> {
+fn build_specs<R: Runtime>(stations: &[StationReq], riddle_dir: &Path, app: &AppHandle<R>) -> CmdResult<Vec<StationSpec>> {
     let total_images: usize = stations
         .iter()
         .map(|s| match s {
@@ -259,7 +259,7 @@ pub async fn create_stick(app: AppHandle, req: CreateReq) -> CmdResult<CreateRes
     tauri::async_runtime::spawn_blocking(move || create_stick_blocking(&app, req)).await.map_err(err)?
 }
 
-fn create_stick_blocking(app: &AppHandle, req: CreateReq) -> CmdResult<CreateResult> {
+pub fn create_stick_blocking<R: Runtime>(app: &AppHandle<R>, req: CreateReq) -> CmdResult<CreateResult> {
     let target = PathBuf::from(&req.target);
     if !target.is_dir() {
         return Err("Ziel-Ordner nicht gefunden".into());
@@ -311,4 +311,79 @@ fn readme_text(title: &str) -> String {
          Linux:   Start-Linux.AppImage ausführen (ggf. vorher ausführbar machen).\r\n\r\n\
          Ordner vault/ und riddle/ bitte nicht verändern.\r\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rv_core::Header;
+    use rv_riddle::{unlock, Input, UnlockResult};
+
+    fn make_image(path: &Path, shade: u8) {
+        let img = image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([shade, (x * 4) as u8, (y * 5) as u8]));
+        img.save(path).unwrap();
+    }
+
+    /// Ganzer Ablauf wie in der App: Stick schreiben, dann mit Rätsel und Notfall-Code öffnen.
+    #[test]
+    fn create_stick_end_to_end() {
+        let app = tauri::test::mock_app();
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let stick = tmp.path().join("stick");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&stick).unwrap();
+        let mut imgs = Vec::new();
+        for i in 0..10 {
+            let p = src.join(format!("bild{i}.png"));
+            make_image(&p, i * 20);
+            imgs.push(p.display().to_string());
+        }
+        std::fs::write(src.join("intro.mp4"), b"kein echtes video").unwrap();
+        let key = question_keys("Ostsee", AnswerMode::Exact, thesaurus())[0].clone();
+        let req = CreateReq {
+            target: stick.display().to_string(),
+            title: "Test".into(),
+            intro_text: "Hallo".into(),
+            video: Some(src.join("intro.mp4").display().to_string()),
+            stations: vec![
+                StationReq::ImageSequence { images: imgs.clone(), pick: 3, ordered: true, solution: vec![4, 1, 7], hint: String::new() },
+                StationReq::Question { text: "Wo?".into(), mode: AnswerMode::Exact, words: 1, key, hint: String::new() },
+                StationReq::ImagePoint { image: imgs[0].clone(), cols: 12, rows: 8, x: 0.4, y: 0.6, hint: String::new() },
+            ],
+        };
+        let res = create_stick_blocking(app.handle(), req).unwrap();
+        assert!(!res.launchers.is_empty());
+        assert!(stick.join("intro").join("intro.json").is_file());
+        assert!(stick.join("intro").join("intro.mp4").is_file());
+        assert_eq!(std::fs::read_dir(stick.join("riddle")).unwrap().count(), 11);
+        assert!(is_stick_root(&stick));
+
+        // Metadaten der Bilder: neu kodiert als JPEG
+        for e in std::fs::read_dir(stick.join("riddle")).unwrap() {
+            let b = std::fs::read(e.unwrap().path()).unwrap();
+            assert_eq!(&b[..2], &[0xFF, 0xD8]);
+        }
+
+        let vault_dir = stick.join("vault");
+        let h = Header::load(&vault_dir).unwrap();
+        let inputs = vec![
+            Input::ImageSequence(vec![4, 1, 7]),
+            Input::Question("an der Ostsee war das".into()),
+            Input::ImagePoint { x: 0.41, y: 0.59 },
+        ];
+        let r = unlock(&h, &inputs, thesaurus(), &mut |_, _| {}).unwrap();
+        let UnlockResult::Unlocked(master) = r else { panic!("Rätsel sollte aufgehen") };
+        let mut v = Vault::open(&vault_dir, h, master).unwrap();
+        v.write_bytes("/notiz.txt", b"geheim").unwrap();
+
+        let code = RecoveryCode::parse(&res.recovery_code).unwrap();
+        let v2 = Vault::open_with_recovery(&vault_dir, &code).unwrap();
+        assert_eq!(v2.read_bytes("/notiz.txt").unwrap(), b"geheim");
+
+        // Zweites Schreiben auf denselben Stick wird abgelehnt
+        let again = CreateReq { target: stick.display().to_string(), title: String::new(), intro_text: String::new(), video: None,
+            stations: vec![StationReq::Question { text: "?".into(), mode: AnswerMode::Exact, words: 1, key: "stem:x".into(), hint: String::new() }] };
+        assert!(create_stick_blocking(app.handle(), again).is_err());
+    }
 }
