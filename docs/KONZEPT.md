@@ -1,6 +1,13 @@
-# riddle-vault – Konzept v1
+# riddle-vault – Konzept v1.1
 
 Stand: 2026-12-10, nach Klärung mit Andre. Noch nicht implementiert.
+
+## Grundidee
+riddle-vault ist eine **eigenständige, weitergebbare Anwendung**. Jeder kann damit ohne KI und ohne Internet selbst einen Rätsel-Stick bauen:
+- **Ersteller-App** für Windows (portable `riddle-vault.exe`, optional Installer) und Linux (AppImage). Ein Assistent führt in Schritten durch: Stick wählen, Intro-Video und Text, Bilder, Fragen und Kernbegriffe, Stärkecheck, Notfall-Code drucken, Stick schreiben.
+- Die App kopiert sich selbst als `Start.exe` bzw. AppImage auf den Stick. Der Empfänger braucht also nichts zu installieren.
+- Alles läuft **komplett offline**, ohne KI-Dienst und ohne Konto. Die Synonymvorschläge kommen aus einem mitgelieferten Thesaurus.
+- Der Quellcode ist offen (Lizenz-Vorschlag: MIT). Die Sicherheit beruht auf den Rätsel-Antworten, nicht auf Geheimhaltung des Verfahrens.
 
 ## Entscheidungen
 | Thema | Entscheidung |
@@ -48,7 +55,7 @@ Empfehlung: mindestens 6 bis 8 Stationen, davon 2 mit Bildern. Beim Erstellen ze
 3. Die erkannten Begriffe erscheinen als Chips. Unpassende kann man wegtippen, muss aber nicht.
 4. Die App probiert die möglichen Begriff-Kombinationen kryptografisch durch. Das Entsperren dauert deshalb **10 bis 60 Sekunden**. Das ist Absicht: Jeder Rateversuch eines Angreifers kostet genauso viel Zeit.
 
-Eine freie KI-Bewertung („klingt richtig“) gibt es bewusst nicht, weil die Antwort dafür auf dem Stick stehen müsste. Ein lokales Embedding-Modell kann optional später beim **Erstellen** helfen, Varianten vorzuschlagen.
+Eine freie KI-Bewertung („klingt richtig“) gibt es bewusst nicht, weil die Antwort dafür auf dem Stick stehen müsste. Ein KI-Modell wird nicht benötigt. Ein optionales lokales Embedding-Modell für bessere Vorschläge wäre eine spätere Erweiterung, nicht Teil von v1.
 
 ## Grenzen
 - Wer den Stick kopiert, kann offline unbegrenzt raten. Sperren nach Fehlversuchen und Selbstzerstörung sind daher wirkungslos und werden nicht eingebaut.
@@ -63,6 +70,6 @@ Eine freie KI-Bewertung („klingt richtig“) gibt es bewusst nicht, weil die A
 ## Meilensteine
 1. Krypto-Kern und Container als Kommandozeilen-Werkzeug, mit Tests
 2. Rätsel-Engine: Normalisierung, Thesaurus, Stationen, Kombinationssuche
-3. Erstellen-Oberfläche inkl. Stärkeanzeige und Notfall-PDF
+3. Ersteller-Assistent inkl. Stärkeanzeige, Notfall-PDF und Stick-Schreiben
 4. Stick-Oberfläche: Intro, Rätsel, Datei-Browser
-5. Builds für Windows und Linux, Test auf echtem Stick
+5. Weitergebbare Builds (portable EXE, Installer, AppImage) über GitHub Releases, Kurzanleitung, Test auf echtem Stick
