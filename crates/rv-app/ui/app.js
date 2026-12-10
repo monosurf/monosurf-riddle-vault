@@ -125,10 +125,15 @@ function stepsBar() {
   return h("div", { class: "steps" }, STEPS.map((s, i) =>
     h("span", { class: i === C.step ? "on" : i < C.step ? "done" : "" }, `${i + 1}. ${s}`)));
 }
+// Weiter-Knopf nach Eingaben aktualisieren, ohne die Ansicht neu zu zeichnen (Fokus bleibt).
+function setNext(ok) {
+  const b = document.getElementById("nav-next");
+  if (b) b.disabled = !ok;
+}
 function navButtons(canNext, nextLabel) {
   return h("div", { class: "row spread", style: "margin-top:12px" },
     C.step > 0 ? h("button", { onclick: () => { C.step--; renderCreator(); } }, "← Zurück") : h("span"),
-    h("button", { class: "primary", disabled: !canNext, onclick: () => { C.step++; renderCreator(); } }, nextLabel || "Weiter →"));
+    h("button", { id: "nav-next", class: "primary", disabled: !canNext, onclick: () => { C.step++; renderCreator(); } }, nextLabel || "Weiter →"));
 }
 
 function renderCreator() {
@@ -177,7 +182,7 @@ function viewIntro() {
     h("h2", {}, "Startbildschirm"),
     h("p", { class: "muted" }, "Das sieht jeder, der den Stick startet, noch vor dem Rätsel. Nichts davon ist verschlüsselt."),
     h("label", {}, "Titel"),
-    h("input", { type: "text", value: C.title, placeholder: "z. B. Für Lisa", oninput: (e) => C.title = e.target.value }),
+    h("input", { type: "text", value: C.title, placeholder: "z. B. Für Lisa", oninput: (e) => { C.title = e.target.value; setNext(C.title.trim().length > 0); } }),
     h("label", {}, "Text"),
     h("textarea", { oninput: (e) => C.introText = e.target.value, placeholder: "Begrüßung, Anleitung oder ein erster Hinweis …" }, C.introText),
     h("label", {}, "Video (optional, am besten MP4 mit H.264)"),
@@ -296,7 +301,7 @@ async function stationEditor(st, idx) {
   const multi = st.answers.length > 1;
   box.append(
     h("label", {}, "Frage"),
-    h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => st.text = e.target.value }),
+    h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => { st.text = e.target.value; setNext(C.stations.length > 0 && C.stations.every(stationValid)); } }),
     h("label", {}, "Richtige Antworten (je 1–3 Schlüsselwörter; weitere Antworten = eigene Synonyme)"),
     ...answerRows,
     h("div", { class: "row", style: "margin-top:6px" }, h("div", { class: "grow" }, addInput), h("button", { onclick: addAnswer }, "Hinzufügen")),
