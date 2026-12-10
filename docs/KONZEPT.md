@@ -62,7 +62,8 @@ Eine freie KI-Bewertung („klingt richtig“) gibt es bewusst nicht, weil die A
 - Jeder Kandidat → leichtes Argon2id (32 MiB) → Stationsgeheimnis. Ein **Prüfwert von wenigen Bit** (Fragen 4, Bildpunkt 3, Bildauswahl 0) sortiert die meisten falschen Kandidaten aus. Er kann eine Station nie bestätigen, nur grob filtern. Das kostet pro Frage etwa 4 Bit Stärke, macht das Entsperren aber erst praktikabel.
 - Die verbleibenden Kombinationen werden mit dem harten Argon2id (256 MiB) gegen den Rätsel-Slot probiert. Obergrenze: 64 Kombinationen. Darüber bittet die App, die Antwort kürzer zu fassen.
 - Wortformen: Snowball-Stemmer plus Ergänzungen (Plural-s, Umlaut-Schreibweisen, Zahlwörter). Bei zwei Schlüsselwörtern ist die Reihenfolge egal.
-- **Bewusst nicht in v1:** mehrere unabhängige richtige Antworten pro Frage (z. B. „Ostsee“ ODER „Rügen“). Jede solche Variante erlaubt einem Angreifer, die Station einzeln zu prüfen. Stattdessen gelten Synonyme aus dem Thesaurus (öffentlich, verrät nichts).
+- **Mehrere richtige Antworten / eigene Synonyme** (auf Andres Wunsch, Stand nach erstem Test): Pro Frage beliebig viele Antworten mit je 1–3 Schlüsselwörtern. Jede Antwort ist ein Slot (Stationsgeheimnis XOR Argon2(Antwort)). Ab zwei Antworten lässt sich die Station einzeln prüfen (Meet-in-the-Middle über die Slots), sie zählt in der Stärkeanzeige deshalb nur ~1 Bit. Der Assistent zeigt das mit Info-Bubbles (▲ erhöht / ▼ senkt die Sicherheit).
+- **Versuchslimit** (optional, für das ganze Rätsel, nie pro Frage): Zähler in `vault/attempts.json`. Ein Versuch zählt, bevor die harte Prüfung startet. Sind alle verbraucht, ist das Rätsel gesperrt, bis der Notfall-Code eingegeben wird; danach zählen die Versuche neu. Wirkt nur gegen Gelegenheits-Rater, eine vorher angelegte Kopie umgeht es.
 
 ## Grenzen
 - Wer den Stick kopiert, kann offline unbegrenzt raten. Sperren nach Fehlversuchen und Selbstzerstörung sind daher wirkungslos und werden nicht eingebaut.

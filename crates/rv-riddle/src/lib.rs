@@ -1,6 +1,7 @@
 //! Rätsel-Engine von riddle-vault: Normalisierung deutscher Antworten, Thesaurus,
 //! Stationen und Entsperren über den Rätsel-Slot von `rv-core`.
 
+pub mod attempts;
 pub mod normalize;
 pub mod riddle;
 pub mod thesaurus;

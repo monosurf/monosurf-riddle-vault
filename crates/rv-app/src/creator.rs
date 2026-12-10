@@ -41,9 +41,9 @@ pub fn lookup_concept(concept: String) -> ConceptInfo {
 
 /// Prüft, ob ein Beispielsatz akzeptiert würde.
 #[tauri::command]
-pub fn test_answer(mode: AnswerMode, words: u8, key: String, text: String) -> bool {
+pub fn test_answer(mode: AnswerMode, words: u8, keys: Vec<String>, text: String) -> bool {
     let kind = StationKind::Question { text: String::new(), mode, words };
-    answer_would_match(&kind, &key, &text, thesaurus())
+    answer_would_match(&kind, &keys, &text, thesaurus())
 }
 
 /// Inhaltswörter eines Satzes (für die Chip-Anzeige).
@@ -62,7 +62,7 @@ pub fn image_preview(path: String, max: Option<u32>) -> CmdResult<String> {
 pub enum StationReq {
     ImageSequence { images: Vec<String>, pick: usize, ordered: bool, solution: Vec<usize>, hint: String },
     ImagePoint { image: String, cols: u32, rows: u32, x: f32, y: f32, hint: String },
-    Question { text: String, mode: AnswerMode, words: u8, key: String, hint: String },
+    Question { text: String, mode: AnswerMode, words: u8, keys: Vec<String>, hint: String },
 }
 
 impl StationReq {
@@ -94,8 +94,15 @@ pub struct StrengthInfo {
 #[tauri::command]
 pub fn strength(stations: Vec<StationReq>) -> StrengthInfo {
     let kinds: Vec<StationKind> = stations.iter().map(|s| s.kind_for_estimate()).collect();
-    let a = estimate_strength(&kinds, 14.0);
-    let b = estimate_strength(&kinds, 7.0);
+    let answers: Vec<usize> = stations
+        .iter()
+        .map(|s| match s {
+            StationReq::Question { keys, .. } => keys.len().max(1),
+            _ => 1,
+        })
+        .collect();
+    let a = estimate_strength(&kinds, &answers, 14.0);
+    let b = estimate_strength(&kinds, &answers, 7.0);
     StrengthInfo {
         strangers_bits: a.total_bits,
         strangers_rating: a.rating,
@@ -112,6 +119,8 @@ pub struct CreateReq {
     pub intro_text: String,
     pub video: Option<String>,
     pub stations: Vec<StationReq>,
+    #[serde(default)]
+    pub attempts: Option<rv_riddle::AttemptPolicy>,
 }
 
 #[derive(Serialize, Clone)]
@@ -243,10 +252,10 @@ fn build_specs<R: Runtime>(stations: &[StationReq], riddle_dir: &Path, app: &App
                 hint: hint.clone(),
                 solution: Solution::ImagePoint { x: *x, y: *y },
             },
-            StationReq::Question { text, mode, words, key, hint } => StationSpec {
+            StationReq::Question { text, mode, words, keys, hint } => StationSpec {
                 kind: StationKind::Question { text: text.clone(), mode: *mode, words: *words },
                 hint: hint.clone(),
-                solution: Solution::Question(key.clone()),
+                solution: Solution::Question(keys.clone()),
             },
         });
     }
@@ -294,7 +303,13 @@ pub fn create_stick_blocking<R: Runtime>(app: &AppHandle<R>, req: CreateReq) -> 
     let code = RecoveryCode::generate();
     let mut header = Header::new();
     header.set_slot(&master, SlotKind::Recovery, code.secret(), KdfParams::RECOVERY).map_err(err)?;
-    build(&mut header, &master, &specs, BuildOptions::default()).map_err(err)?;
+    if let Some(a) = req.attempts {
+        if a.max == 0 || a.max > 999 {
+            return Err("Versuchsanzahl muss zwischen 1 und 999 liegen.".into());
+        }
+    }
+    let opts = BuildOptions { attempts: req.attempts, ..BuildOptions::default() };
+    build(&mut header, &master, &specs, opts).map_err(err)?;
     emit(app, "Tresor anlegen", 0.85);
     Vault::create(&target.join(VAULT_DIR), header, master).map_err(err)?;
 
@@ -348,9 +363,10 @@ mod tests {
             video: Some(src.join("intro.mp4").display().to_string()),
             stations: vec![
                 StationReq::ImageSequence { images: imgs.clone(), pick: 3, ordered: true, solution: vec![4, 1, 7], hint: String::new() },
-                StationReq::Question { text: "Wo?".into(), mode: AnswerMode::Exact, words: 1, key, hint: String::new() },
+                StationReq::Question { text: "Wo?".into(), mode: AnswerMode::Exact, words: 1, keys: vec![key], hint: String::new() },
                 StationReq::ImagePoint { image: imgs[0].clone(), cols: 12, rows: 8, x: 0.4, y: 0.6, hint: String::new() },
             ],
+            attempts: None,
         };
         let res = create_stick_blocking(app.handle(), req).unwrap();
         assert!(!res.launchers.is_empty());
@@ -383,7 +399,7 @@ mod tests {
 
         // Zweites Schreiben auf denselben Stick wird abgelehnt
         let again = CreateReq { target: stick.display().to_string(), title: String::new(), intro_text: String::new(), video: None,
-            stations: vec![StationReq::Question { text: "?".into(), mode: AnswerMode::Exact, words: 1, key: "stem:x".into(), hint: String::new() }] };
+            stations: vec![StationReq::Question { text: "?".into(), mode: AnswerMode::Exact, words: 1, keys: vec!["stem:x".into()], hint: String::new() }], attempts: None };
         assert!(create_stick_blocking(app.handle(), again).is_err());
     }
 }

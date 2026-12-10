@@ -19,17 +19,17 @@ fn specs(t: &Thesaurus) -> Vec<StationSpec> {
         StationSpec {
             kind: StationKind::Question { text: "Wo waren wir 2019?".into(), mode: AnswerMode::Exact, words: 1 },
             hint: String::new(),
-            solution: Solution::Question(question_keys("Ostsee", AnswerMode::Exact, t)[0].clone()),
+            solution: Solution::Question(vec![question_keys("Ostsee", AnswerMode::Exact, t)[0].clone()]),
         },
         StationSpec {
             kind: StationKind::Question { text: "Womit sind wir gefahren?".into(), mode: AnswerMode::Synonyms, words: 1 },
             hint: String::new(),
-            solution: Solution::Question(syn("Auto")),
+            solution: Solution::Question(vec![syn("Auto")]),
         },
         StationSpec {
             kind: StationKind::Question { text: "Wie hieß Opa?".into(), mode: AnswerMode::Exact, words: 2 },
             hint: String::new(),
-            solution: Solution::Question(question_keys("Karl Weber", AnswerMode::Exact, t)[0].clone()),
+            solution: Solution::Question(vec![question_keys("Karl Weber", AnswerMode::Exact, t)[0].clone()]),
         },
         StationSpec {
             kind: StationKind::ImagePoint { image: "karte.jpg".into(), cols: 12, rows: 8 },
@@ -138,7 +138,7 @@ fn too_many_combinations_reported() {
     let q = |c: &str| StationSpec {
         kind: StationKind::Question { text: "?".into(), mode: AnswerMode::Exact, words: 2 },
         hint: String::new(),
-        solution: Solution::Question(question_keys(c, AnswerMode::Exact, &t)[0].clone()),
+        solution: Solution::Question(vec![question_keys(c, AnswerMode::Exact, &t)[0].clone()]),
     };
     let opts = BuildOptions { tag_bits_question: 0, max_combinations: 50, ..BuildOptions::for_tests() };
     build(&mut h, &master, &[q("a b"), q("c d")], opts).unwrap();
@@ -173,7 +173,7 @@ fn full_vault_roundtrip_with_riddle_and_recovery() {
 fn strength_estimate_is_plausible() {
     let t = Thesaurus::from_text(THES);
     let kinds: Vec<StationKind> = specs(&t).into_iter().map(|s| s.kind).collect();
-    let s = estimate_strength(&kinds, 14.0);
+    let s = estimate_strength(&kinds, &[1; 5], 14.0);
     // 12*11*10 ≈ 10.4 Bit, 14 + 12.5 + 28 Bit Fragen, 12*8 Felder ≈ 5.6 Bit
     assert!(s.total_bits > 65.0 && s.total_bits < 75.0, "{}", s.total_bits);
 }
@@ -200,8 +200,8 @@ fn answer_test_helper() {
     let t = Thesaurus::from_text(THES);
     let kind = StationKind::Question { text: "?".into(), mode: AnswerMode::Synonyms, words: 1 };
     let key = question_keys("Auto", AnswerMode::Synonyms, &t)[0].clone();
-    assert!(answer_would_match(&kind, &key, "mit dem Wagen", &t));
-    assert!(!answer_would_match(&kind, &key, "mit dem Zug", &t));
+    assert!(answer_would_match(&kind, &[key.clone()], "mit dem Wagen", &t));
+    assert!(!answer_would_match(&kind, &[key], "mit dem Zug", &t));
 }
 
 /// Prüft den echten OpenThesaurus, falls vorhanden.
@@ -216,9 +216,107 @@ fn real_thesaurus_if_present() {
     let auto = t.synsets_for("Auto");
     assert!(!auto.is_empty());
     let key = &auto[0].key;
-    assert!(answer_would_match(&kind, key, "mit dem Automobil", &t));
-    assert!(answer_would_match(&kind, key, "mit dem Kraftwagen", &t));
+    assert!(answer_would_match(&kind, &[key.clone()], "mit dem Automobil", &t));
+    assert!(answer_would_match(&kind, &[key.clone()], "mit dem Kraftwagen", &t));
     for w in ["Meer", "Hund", "Hochzeit", "Urlaub"] {
         eprintln!("{w}: {:?}", t.synsets_for(w).iter().map(|s| s.members.iter().take(5).cloned().collect::<Vec<_>>()).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn multiple_answers_and_three_words() {
+    let t = Thesaurus::from_text(THES);
+    let ex = |c: &str| question_keys(c, AnswerMode::Exact, &t)[0].clone();
+    let master = SecretKey::random();
+    let mut h = Header::new();
+    let specs = vec![
+        StationSpec {
+            kind: StationKind::Question { text: "Wo waren wir?".into(), mode: AnswerMode::Exact, words: 1 },
+            hint: String::new(),
+            solution: Solution::Question(vec![ex("Ostsee"), ex("Rügen"), ex("Binz")]),
+        },
+        StationSpec {
+            kind: StationKind::Question { text: "Wer war dabei?".into(), mode: AnswerMode::Exact, words: 3 },
+            hint: String::new(),
+            solution: Solution::Question(vec![ex("Anna Karl Weber")]),
+        },
+    ];
+    build(&mut h, &master, &specs, BuildOptions::for_tests()).unwrap();
+    for ans in ["auf Rügen", "in Binz natürlich", "Ostsee"] {
+        let inp = [Input::Question(ans.into()), Input::Question("Karl, Anna und Weber".into())];
+        assert!(try_unlock(&h, &t, &inp).is_some(), "{ans}");
+    }
+    let inp = [Input::Question("Sylt".into()), Input::Question("Karl, Anna und Weber".into())];
+    assert!(try_unlock(&h, &t, &inp).is_none());
+    let inp = [Input::Question("Binz".into()), Input::Question("Karl und Anna".into())];
+    assert!(try_unlock(&h, &t, &inp).is_none());
+
+    let kinds: Vec<StationKind> = specs.iter().map(|s| s.kind.clone()).collect();
+    let st = estimate_strength(&kinds, &[3, 1], 14.0);
+    assert_eq!(st.per_station[0], 1.0);
+}
+
+fn limited(on: OnExhausted) -> (tempfile::TempDir, std::path::PathBuf, Thesaurus, RecoveryCode) {
+    let t = Thesaurus::from_text(THES);
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("vault");
+    let (mut v, code) = Vault::create_with_recovery(&dir, KdfParams::TEST).unwrap();
+    let opts = BuildOptions { attempts: Some(AttemptPolicy { max: 2, on_exhausted: on }), ..BuildOptions::for_tests() };
+    v.update_header(|h, m| build(h, m, &specs(&t), opts).map_err(|e| rv_core::Error::Format(e.to_string()))).unwrap();
+    (d, dir, t, code)
+}
+
+fn wrong_inputs() -> Vec<Input> {
+    let mut i = good_inputs();
+    i[1] = Input::Question("Nordsee".into());
+    i
+}
+
+use rv_core::RecoveryCode;
+use rv_riddle::attempts::{self, AttemptState};
+
+#[test]
+fn attempt_limit_wipe() {
+    let (_d, dir, t, code) = limited(OnExhausted::Wipe);
+    for expected_left in [2, 1] {
+        let mut h = Header::load(&dir).unwrap();
+        assert_eq!(attempts::state(&dir, &h), AttemptState::Remaining { left: expected_left, max: 2 });
+        assert!(attempts::begin(&dir, &h).unwrap());
+        assert!(try_unlock(&h, &t, &wrong_inputs()).is_none());
+        attempts::after_failure(&dir, &mut h).unwrap();
+    }
+    let h = Header::load(&dir).unwrap();
+    assert_eq!(attempts::state(&dir, &h), AttemptState::Wiped);
+    assert!(!h.has_slot(SlotKind::Riddle));
+    assert!(!attempts::begin(&dir, &h).unwrap());
+    // Auch die richtige Lösung hilft jetzt nicht mehr – nur der Notfall-Code.
+    assert!(unlock(&h, &good_inputs(), &t, &mut |_, _| {}).is_err() || try_unlock(&h, &t, &good_inputs()).is_none());
+    assert!(Vault::open_with_recovery(&dir, &code).is_ok());
+}
+
+#[test]
+fn attempt_limit_lock_and_reset() {
+    let (_d, dir, t, _code) = limited(OnExhausted::Lock);
+    let mut h = Header::load(&dir).unwrap();
+    for _ in 0..2 {
+        assert!(attempts::begin(&dir, &h).unwrap());
+        attempts::after_failure(&dir, &mut h).unwrap();
+    }
+    assert_eq!(attempts::state(&dir, &h), AttemptState::Locked);
+    assert!(!attempts::begin(&dir, &h).unwrap());
+    attempts::reset(&dir);
+    assert!(attempts::begin(&dir, &h).unwrap());
+    assert!(try_unlock(&h, &t, &good_inputs()).is_some());
+}
+
+#[test]
+fn success_resets_counter() {
+    let (_d, dir, t, _c) = limited(OnExhausted::Lock);
+    let mut h = Header::load(&dir).unwrap();
+    attempts::begin(&dir, &h).unwrap();
+    attempts::after_failure(&dir, &mut h).unwrap();
+    attempts::begin(&dir, &h).unwrap();
+    assert!(try_unlock(&h, &t, &good_inputs()).is_some());
+    attempts::reset(&dir);
+    assert_eq!(attempts::state(&dir, &h), AttemptState::Remaining { left: 2, max: 2 });
 }

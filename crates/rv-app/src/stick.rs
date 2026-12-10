@@ -2,7 +2,8 @@
 
 use crate::common::*;
 use rv_core::{EntryKind, Header, RecoveryCode, Vault};
-use rv_riddle::{public_of, unlock, Input, StationKind, UnlockResult};
+use rv_riddle::attempts::{self, AttemptState};
+use rv_riddle::{public_of, unlock_with, Input, StationKind, UnlockResult};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -139,8 +140,16 @@ pub enum InputReq {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum UnlockReply {
     Unlocked,
-    Failed,
+    Failed { attempts: AttemptState },
     TooMany { combinations: usize },
+    NoAttemptsLeft { attempts: AttemptState },
+}
+
+#[tauri::command]
+pub fn stick_attempts(state: State<AppState>) -> CmdResult<AttemptState> {
+    let dir = state.root()?.join(VAULT_DIR);
+    let header = Header::load(&dir).map_err(err)?;
+    Ok(attempts::state(&dir, &header))
 }
 
 #[derive(Serialize, Clone)]
@@ -154,7 +163,7 @@ pub async fn stick_unlock(app: AppHandle, inputs: Vec<InputReq>) -> CmdResult<Un
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let dir = state.root()?.join(VAULT_DIR);
-        let header = Header::load(&dir).map_err(err)?;
+        let mut header = Header::load(&dir).map_err(err)?;
         let inputs: Vec<Input> = inputs
             .into_iter()
             .map(|i| match i {
@@ -163,18 +172,32 @@ pub async fn stick_unlock(app: AppHandle, inputs: Vec<InputReq>) -> CmdResult<Un
                 InputReq::Question { text } => Input::Question(text),
             })
             .collect();
-        let res = unlock(&header, &inputs, thesaurus(), &mut |done, total| {
-            let _ = app.emit("unlock-progress", UnlockProgress { done, total });
-        })
+        if matches!(attempts::state(&dir, &header), AttemptState::Locked | AttemptState::Wiped) {
+            return Ok(UnlockReply::NoAttemptsLeft { attempts: attempts::state(&dir, &header) });
+        }
+        let res = unlock_with(
+            &header,
+            &inputs,
+            thesaurus(),
+            &mut |done, total| {
+                let _ = app.emit("unlock-progress", UnlockProgress { done, total });
+            },
+            // Der Versuch wird gezählt, bevor die harte Prüfung startet (auch bei Absturz).
+            &mut || attempts::begin(&dir, &header).unwrap_or(false),
+        )
         .map_err(err)?;
         Ok(match res {
             UnlockResult::Unlocked(master) => {
+                attempts::reset(&dir);
                 let v = Vault::open(&dir, header, master).map_err(err)?;
                 *state.vault.lock().unwrap() = Some(v);
                 UnlockReply::Unlocked
             }
-            UnlockResult::Failed { .. } => UnlockReply::Failed,
+            UnlockResult::Failed { .. } => {
+                UnlockReply::Failed { attempts: attempts::after_failure(&dir, &mut header).map_err(err)? }
+            }
             UnlockResult::TooManyCombinations { combinations } => UnlockReply::TooMany { combinations },
+            UnlockResult::Refused => UnlockReply::NoAttemptsLeft { attempts: attempts::state(&dir, &header) },
         })
     })
     .await
@@ -189,6 +212,7 @@ pub async fn stick_unlock_recovery(app: AppHandle, code: String) -> CmdResult<bo
         let code = RecoveryCode::parse(&code).map_err(|_| "Der Notfall-Code ist ungültig (Tippfehler?).".to_string())?;
         match Vault::open_with_recovery(&dir, &code) {
             Ok(v) => {
+                attempts::reset(&dir);
                 *state.vault.lock().unwrap() = Some(v);
                 Ok(true)
             }

@@ -80,3 +80,9 @@ table.files tr:hover td { background: var(--panel2); }
   #print-area { display: block !important; padding: 30px; font-family: system-ui, sans-serif; }
   #print-area .code { color: #000; border-color: #000; }
 }
+.bubbles { display: flex; flex-direction: column; gap: 4px; margin: 10px 0 4px; }
+.bubble { font-size: 13px; padding: 4px 10px; border-radius: 12px; align-self: flex-start; }
+.bubble.plus { background: rgba(79,192,141,.12); color: var(--ok); }
+.bubble.minus { background: rgba(228,100,100,.12); color: var(--bad); }
+.answer { margin: 4px 0; }
+.answer .x { padding: 2px 9px; }

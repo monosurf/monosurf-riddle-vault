@@ -39,6 +39,7 @@ fn main() {
             stick::stick_unlock,
             stick::stick_unlock_recovery,
             stick::stick_lock,
+            stick::stick_attempts,
             stick::fs_list,
             stick::fs_stats,
             stick::fs_mkdir,

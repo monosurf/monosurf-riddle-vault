@@ -101,7 +101,7 @@ const C = {
   title: "", introText: "", video: null,
   stations: [],     // {type, ...}
   previews: {},     // Pfad -> Data-URL
-  result: null, creating: false, progress: { step: "", pct: 0 }, error: null,
+  result: null, creating: false, progress: { step: "", pct: 0 }, error: null, limitOn: false, limitMax: 5,
 };
 const STEPS = ["Stick", "Intro", "Stationen", "Stärke", "Schreiben"];
 
@@ -207,7 +207,12 @@ async function stationEditor(st, idx) {
         onToggle: (i) => { const p = st.solution.indexOf(i); p >= 0 ? st.solution.splice(p, 1) : st.solution.push(i); rerender(); },
         onRemove: (i) => { st.images.splice(i, 1); st.solution = st.solution.filter((x) => x !== i).map((x) => x > i ? x - 1 : x); rerender(); },
       })),
-      st.images.length > 0 && st.images.length < 8 ? msg("warn", "Weniger als 8 Bilder sind leicht zu erraten.") : null,
+      bubbles([
+        st.images.length < 8 ? ["-", "Weniger als 8 Bilder sind leicht zu erraten."] : ["+", `${st.images.length} Bilder zur Auswahl.`],
+        st.images.length < 16 ? ["+", "Mehr Bilder (16 oder mehr) erhöhen die Sicherheit deutlich."] : null,
+        st.ordered ? ["+", "Reihenfolge zählt: viel mehr Möglichkeiten."] : ["-", "Ohne Reihenfolge gibt es weniger Möglichkeiten."],
+        st.solution.length < 3 ? ["-", "Mindestens 3 richtige Bilder empfohlen."] : ["+", `${st.solution.length} richtige Bilder.`],
+      ]),
       hint);
   }
 
@@ -223,53 +228,89 @@ async function stationEditor(st, idx) {
           Object.keys(GRIDS).map((g) => h("option", { value: g, selected: g === st.grid }, `${g} (${GRIDS[g][0]}×${GRIDS[g][1]})`)))),
       src ? h("div", { style: "margin-top:10px" }, pointPicker({ src, cols, rows, point: st.point, showGrid: true, onPick: (p) => { st.point = p; rerender(); } })) : null,
       st.image && !st.point ? msg("warn", "Noch keine Stelle gewählt.") : null,
+      bubbles([st.grid === "fein" ? ["+", "Feines Raster: schwerer zu treffen und zu raten."] : st.grid === "grob" ? ["-", "Grobes Raster: leicht zu raten."] : ["+", "Mittleres Raster: guter Kompromiss."],
+        ["-", "Eine Stelle im Bild allein ist eher schwach. Gut als Ergänzung."]]),
       hint);
   }
 
   // Frage
   const box = h("div", { class: "panel station" }, head("Frage"));
-  const info = st.concept ? await invoke("lookup_concept", { concept: st.concept }) : null;
-  const words = info ? info.words.length : 0;
-  st.words = words;
-  if (info && st.mode === "exact") st.key = info.exact_key;
-  if (info && st.mode === "synonyms" && !info.synsets.some((s) => s.key === st.key)) st.key = info.synsets[0] ? info.synsets[0].key : null;
-  const concept = h("input", { type: "text", value: st.concept, placeholder: "z. B. Ostsee" });
-  concept.addEventListener("change", (e) => { st.concept = e.target.value; rerender(); });
+  const infos = await Promise.all(st.answers.map((a) => invoke("lookup_concept", { concept: a.concept })));
+  st.answers.forEach((a, i) => {
+    const inf = infos[i];
+    a.words = inf.words.length;
+    if (st.mode === "synonyms" && inf.words.length === 1 && inf.synsets.length) {
+      if (!inf.synsets.some((x) => x.key === a.key)) a.key = inf.synsets[0].key;
+    } else a.key = inf.exact_key;
+  });
+  st.words = Math.max(0, ...st.answers.map((a) => a.words));
+  const keys = () => st.answers.map((a) => a.key).filter(Boolean);
+
+  const addInput = h("input", { type: "text", placeholder: st.answers.length ? "weitere Antwort oder eigenes Synonym, z. B. Rügen" : "z. B. Ostsee" });
+  const addAnswer = () => {
+    const v = addInput.value.trim();
+    if (!v || st.answers.some((a) => a.concept.toLowerCase() === v.toLowerCase())) return;
+    st.answers.push({ concept: v, key: null, words: 0 });
+    rerender();
+  };
+  addInput.addEventListener("keydown", (e) => { if (e.key === "Enter") addAnswer(); });
+
+  const answerRows = st.answers.map((a, i) => {
+    const inf = infos[i];
+    const bad = inf.words.length === 0 ? "kein Schlüsselwort erkannt" : inf.words.length > 3 ? "mehr als 3 Schlüsselwörter" : null;
+    return h("div", { class: "answer" },
+      h("div", { class: "row" },
+        h("span", { class: "chip" + (bad ? " bad" : " ok") }, a.concept),
+        bad ? h("span", { class: "small", style: "color:var(--bad)" }, bad) : h("span", { class: "muted small" }, "erkannt: " + inf.words.join(" + ")),
+        st.mode === "synonyms" && inf.words.length === 1 && inf.synsets.length > 0
+          ? h("select", { style: "width:auto;max-width:420px", onchange: (e) => { a.key = e.target.value; rerender(); } },
+              inf.synsets.map((sy) => h("option", { value: sy.key, selected: sy.key === a.key }, "Synonyme: " + sy.members.slice(0, 6).join(", "))))
+          : st.mode === "synonyms" && inf.words.length === 1 ? h("span", { class: "muted small" }, "(keine Thesaurus-Synonyme)") : null,
+        h("span", { class: "grow" }),
+        h("button", { class: "x", title: "entfernen", onclick: () => { st.answers.splice(i, 1); rerender(); } }, "×")));
+  });
+
   const testOut = h("div", { class: "chips" });
   const test = h("input", { type: "text", placeholder: "Testsatz, z. B. „Ich glaube, an der Ostsee“" });
   test.addEventListener("input", async () => {
-    if (!st.key || !test.value.trim()) { testOut.replaceChildren(); return; }
+    if (!keys().length || !test.value.trim()) { testOut.replaceChildren(); return; }
     const [ok, ws] = await Promise.all([
-      invoke("test_answer", { mode: st.mode, words: st.words, key: st.key, text: test.value }),
+      invoke("test_answer", { mode: st.mode, words: Math.max(1, st.words), keys: keys(), text: test.value }),
       invoke("analyze_answer", { text: test.value })]);
     testOut.replaceChildren(h("span", { class: "chip " + (ok ? "ok" : "bad") }, ok ? "würde akzeptiert" : "würde NICHT akzeptiert"),
       ...ws.map((w) => h("span", { class: "chip" }, w)));
   });
+
+  const multi = st.answers.length > 1;
   box.append(
     h("label", {}, "Frage"),
     h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => st.text = e.target.value }),
-    h("label", {}, "Richtige Antwort (ein oder zwei Schlüsselwörter, z. B. „Ostsee“ oder „Karl Weber“)"),
-    concept,
-    info && words === 0 ? msg("err", "Kein Schlüsselwort erkannt (nur Füllwörter?).") : null,
-    info && words > 2 ? msg("err", `Zu viele Schlüsselwörter (${words}). Bitte auf ein oder zwei reduzieren.`) : null,
-    info && words > 0 ? h("div", { class: "chips" }, h("span", { class: "muted small" }, "Erkannt:"), info.words.map((w) => h("span", { class: "chip" }, w))) : null,
+    h("label", {}, "Richtige Antworten (je 1–3 Schlüsselwörter; weitere Antworten = eigene Synonyme)"),
+    ...answerRows,
+    h("div", { class: "row", style: "margin-top:6px" }, h("div", { class: "grow" }, addInput), h("button", { onclick: addAnswer }, "Hinzufügen")),
     h("label", {}, "Wie streng?"),
-    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "exact", onchange: () => { st.mode = "exact"; rerender(); } }), "Wortformen genügen („Hunde“ = „Hund“, Groß/klein egal)"),
-    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, disabled: !info || words !== 1 || info.synsets.length === 0, checked: st.mode === "synonyms", onchange: () => { st.mode = "synonyms"; rerender(); } }),
-      "Auch Synonyme akzeptieren", info && words === 1 && info.synsets.length === 0 ? h("span", { class: "muted small" }, " (keine Synonyme bekannt)") : null),
-    st.mode === "synonyms" && info ? h("div", { style: "margin-left:26px" },
-      info.synsets.map((s) => h("label", { class: "check" },
-        h("input", { type: "radio", name: "s" + idx, checked: st.key === s.key, onchange: () => { st.key = s.key; rerender(); } }),
-        s.members.join(", ")))) : null,
+    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "exact", onchange: () => { st.mode = "exact"; rerender(); } }), "Nur Wortformen („Hunde“ = „Hund“, Groß/klein egal)"),
+    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "synonyms", onchange: () => { st.mode = "synonyms"; rerender(); } }), "Zusätzlich Synonyme aus dem Thesaurus"),
+    bubbles([
+      multi ? ["-", "Mehrere Antworten: Diese Frage kann für sich allein geknackt werden und zählt kaum zur Sicherheit."] : ["+", "Genau eine Antwort: Die Frage zählt voll."],
+      st.mode === "synonyms" ? ["-", "Synonyme machen das Raten etwas leichter."] : null,
+      st.words >= 2 && !multi ? ["+", "Mehrere Schlüsselwörter in einer Antwort machen das Raten viel schwerer."] : null,
+      ["+", "Am besten: Antworten, die nur wenige kennen und die nirgends im Internet stehen."],
+    ]),
     h("label", {}, "Antwort testen"), test, testOut,
-    hint);
+    ...hint);
   return box;
+}
+
+function bubbles(items) {
+  return h("div", { class: "bubbles" }, items.filter(Boolean).map(([sign, text]) =>
+    h("span", { class: "bubble " + (sign === "+" ? "plus" : "minus") }, (sign === "+" ? "▲ " : "▼ ") + text)));
 }
 
 function stationValid(st) {
   if (st.type === "image_sequence") return st.images.length >= 2 && st.solution.length >= 1;
   if (st.type === "image_point") return !!(st.image && st.point);
-  return st.text.trim() && st.key && st.words >= 1 && st.words <= 2;
+  return st.text.trim() && st.answers.length > 0 && st.answers.every((a) => a.key && a.words >= 1 && a.words <= 3);
 }
 
 async function viewStations() {
@@ -282,7 +323,7 @@ async function viewStations() {
       h("h2", {}, "Stationen"),
       h("p", { class: "muted" }, "Jede Station ist ein Teil des Rätsels. Erst am Ende zeigt sich, ob alles stimmt; einzelne Stationen werden nie bestätigt. Empfehlung: 6 bis 8 Stationen, davon mindestens 2 mit Bildern."),
       h("div", { class: "row" },
-        h("button", { onclick: () => add({ type: "question", text: "", concept: "", mode: "exact", key: null, words: 0 }) }, "+ Frage"),
+        h("button", { onclick: () => add({ type: "question", text: "", answers: [], mode: "exact", words: 0 }) }, "+ Frage"),
         h("button", { onclick: () => add({ type: "image_sequence", images: [], solution: [], ordered: true }) }, "+ Bilder anklicken"),
         h("button", { onclick: () => add({ type: "image_point", image: null, point: null, grid: "mittel" }) }, "+ Stelle im Bild"))),
     editors,
@@ -297,7 +338,7 @@ function toReq(st) {
     const [cols, rows] = GRIDS[st.grid];
     return { type: st.type, image: st.image, cols, rows, x: st.point.x, y: st.point.y, hint: st.hint };
   }
-  return { type: "question", text: st.text, mode: st.mode, words: st.words, key: st.key, hint: st.hint };
+  return { type: "question", text: st.text, mode: st.mode, words: st.words, keys: [...new Set(st.answers.map((a) => a.key))], hint: st.hint };
 }
 
 // --- Schritt 4: Stärke ---
@@ -359,15 +400,25 @@ function viewWrite() {
       h("li", {}, "Ziel: ", h("code", {}, C.target)),
       h("li", {}, `${C.stations.length} Stationen`),
       h("li", {}, C.video ? "Intro mit Video" : "Intro ohne Video")),
+    h("div", { class: "panel", style: "background:var(--panel2)" },
+      h("h3", {}, "Versuche"),
+      h("label", { class: "check" }, h("input", { type: "checkbox", checked: C.limitOn, onchange: (e) => { C.limitOn = e.target.checked; renderCreator(); } }), "Anzahl der Versuche begrenzen"),
+      C.limitOn ? h("div", { class: "row", style: "margin-top:6px" }, h("span", {}, "Erlaubte Versuche:"),
+        h("input", { type: "text", value: String(C.limitMax), style: "width:90px", oninput: (e) => C.limitMax = parseInt(e.target.value, 10) || 0 })) : null,
+      C.limitOn ? h("p", { class: "muted small", style: "margin-top:6px" }, "Sind alle Versuche verbraucht, ist das Rätsel gesperrt. Öffnen geht dann nur noch mit dem Notfall-Code, danach zählen die Versuche neu.") : null,
+      bubbles([C.limitOn ? ["+", "Hilft gegen Leute, die am Stick herumprobieren."] : ["-", "Unbegrenzte Versuche: Man kann beliebig oft raten."],
+        ["-", "Wer den Stick vorher kopiert, umgeht jedes Limit."]])),
     msg("warn", "Merke dir die Antworten gut. Ohne Rätsel-Lösung oder Notfall-Code sind die Daten nicht wiederherstellbar."),
     C.error ? msg("err", C.error) : null,
     h("div", { class: "row spread" },
       h("button", { onclick: () => { C.step--; renderCreator(); } }, "← Zurück"),
       h("button", { class: "primary", onclick: async () => {
+        if (C.limitOn && !(C.limitMax >= 1 && C.limitMax <= 999)) { C.error = "Bitte eine Versuchsanzahl zwischen 1 und 999 eintragen."; return renderCreator(); }
         C.creating = true; C.error = null; renderCreator();
         try {
           C.result = await invoke("create_stick", { req: {
-            target: C.target, title: C.title, intro_text: C.introText, video: C.video, stations: C.stations.map(toReq) } });
+            target: C.target, title: C.title, intro_text: C.introText, video: C.video, stations: C.stations.map(toReq),
+            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null } });
         } catch (e) { C.error = errText(e); }
         C.creating = false; renderCreator();
       } }, "Stick jetzt schreiben")));
@@ -392,6 +443,7 @@ const S = { phase: "intro", intro: null, stations: null, inputs: [], cur: 0, bus
 async function startStick() {
   S.phase = "intro"; S.error = null;
   S.intro = await invoke("stick_intro");
+  S.attempts = await invoke("stick_attempts").catch(() => null);
   renderStick();
   S.stations = await invoke("stick_riddle").catch((e) => { S.error = errText(e); return []; });
   S.inputs = S.stations.map((st) =>
@@ -412,9 +464,18 @@ function viewIntroScreen() {
     h("h1", { style: "font-size:32px;margin-top:20px" }, i.title || "riddle-vault"),
     i.video_path ? h("video", { src: T.core.convertFileSrc(i.video_path), controls: true, autoplay: true, playsinline: true }) : null,
     i.text ? h("div", { class: "text" }, i.text) : null,
+    attemptsNote(),
     h("div", { class: "row", style: "justify-content:center" },
-      h("button", { class: "primary", style: "font-size:17px;padding:12px 26px", onclick: () => { S.phase = "riddle"; S.cur = 0; renderStick(); } }, "Rätsel starten")),
+      h("button", { class: "primary", style: "font-size:17px;padding:12px 26px", disabled: S.attempts && (S.attempts.state === "locked" || S.attempts.state === "wiped"), onclick: () => { S.phase = "riddle"; S.cur = 0; renderStick(); } }, "Rätsel starten")),
     h("p", { style: "margin-top:30px" }, h("button", { class: "link small", onclick: () => { S.phase = "recovery"; renderStick(); } }, "Notfall-Code verwenden")));
+}
+
+function attemptsNote() {
+  const a = S.attempts;
+  if (!a || a.state === "unlimited") return null;
+  if (a.state === "remaining") return h("p", { class: "muted" }, `Noch ${a.left} von ${a.max} Versuchen.`);
+  if (a.state === "locked") return msg("err", "Alle Versuche sind verbraucht. Das Rätsel ist gesperrt – öffnen nur noch mit dem Notfall-Code.");
+  return msg("err", "Das Rätsel ist nicht mehr verfügbar – öffnen nur noch mit dem Notfall-Code.");
 }
 
 function answered(st, inp) {
@@ -474,7 +535,12 @@ async function doUnlock() {
     S.busy = false;
     if (r.result === "unlocked") { S.phase = "files"; S.cwd = "/"; }
     else if (r.result === "too_many") S.unlockMsg = msg("warn", "Deine Antworten enthalten zu viele Wörter. Bitte die Antworten kürzer fassen und erneut versuchen.");
-    else { S.unlockMsg = msg("err", "Das Rätsel ist nicht gelöst. Welche Station falsch ist, verrät der Stick nicht – prüfe deine Antworten."); S.cur = 0; }
+    else {
+      S.attempts = r.attempts;
+      if (r.result === "no_attempts_left" || (r.attempts && r.attempts.state !== "remaining" && r.attempts.state !== "unlimited")) { S.phase = "intro"; return renderStick(); }
+      const left = r.attempts && r.attempts.state === "remaining" ? ` Noch ${r.attempts.left} Versuch(e).` : "";
+      S.unlockMsg = msg("err", "Das Rätsel ist nicht gelöst. Welche Station falsch ist, verrät der Stick nicht – prüfe deine Antworten." + left); S.cur = 0;
+    }
   } catch (e) { S.busy = false; S.unlockMsg = msg("err", errText(e)); }
   renderStick();
 }
@@ -533,7 +599,7 @@ async function viewFiles() {
     h("td", {}, (f.is_dir ? "📁 " : "📄 ") + f.name), h("td", {}, f.is_dir ? "" : fmtSize(f.size)), h("td", { class: "muted small" }, fmtDate(f.modified))));
   return h("div", { class: "wrap" },
     h("div", { class: "row spread" }, h("h1", {}, (S.intro && S.intro.title) || "Tresor"),
-      h("button", { onclick: async () => { await invoke("stick_lock"); S.phase = "intro"; S.sel.clear(); renderStick(); } }, "🔒 Sperren")),
+      h("button", { onclick: async () => { await invoke("stick_lock"); S.attempts = await invoke("stick_attempts").catch(() => null); S.phase = "intro"; S.sel.clear(); renderStick(); } }, "🔒 Sperren")),
     h("div", { class: "panel" },
       h("div", { class: "row", style: "margin-bottom:12px" },
         h("button", { class: "primary", onclick: () => fsAction(async () => {
