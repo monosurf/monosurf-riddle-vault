@@ -5,6 +5,7 @@ const T = window.__TAURI__;
 const invoke = (cmd, args) => T.core.invoke(cmd, args);
 const listen = (ev, fn) => T.event.listen(ev, (e) => fn(e.payload));
 const $app = document.getElementById("app");
+const APP = { web: false }; // Browser-Version?
 
 // ---------- kleine DOM-Hilfen ----------
 function h(tag, attrs, ...children) {
@@ -695,7 +696,9 @@ async function viewFiles() {
       S.fsProgress ? h("div", { style: "margin:10px 0" }, h("div", { id: "fslabel", class: "small" }, S.fsProgress.label), h("div", { class: "progress" }, h("div", { id: "fsbar", style: "width:3%" }))) : null,
       S.files.length ? h("table", { class: "files" }, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Größe"), h("th", {}, "Geändert"))), h("tbody", {}, rows))
         : h("p", { class: "muted", style: "margin-top:16px" }, "Dieser Ordner ist leer. Füge Dateien mit „+ Dateien“ hinzu."),
-      h("p", { class: "muted small", style: "margin-top:12px" }, `${S.levels.length > 1 ? `Gesamt in Ebene ${S.fsLevel + 1}` : "Gesamt im Tresor"}: ${fmtSize(S.total)} · Doppelklick öffnet. „Öffnen“ legt eine temporäre Kopie an, die beim Sperren gelöscht wird; „Exportieren“ ist sicherer.`)));
+      h("p", { class: "muted small", style: "margin-top:12px" }, `${S.levels.length > 1 ? `Gesamt in Ebene ${S.fsLevel + 1}` : "Gesamt im Tresor"}: ${fmtSize(S.total)} · Doppelklick öffnet. ` + (APP.web
+        ? "„Öffnen“ zeigt die Datei in einem neuen Tab (nur im Arbeitsspeicher); „Exportieren“ speichert sie entschlüsselt in einen Ordner."
+        : "„Öffnen“ legt eine temporäre Kopie an, die beim Sperren gelöscht wird; „Exportieren“ ist sicherer."))));
 }
 listen("fs-progress", (p) => {
   const l = document.getElementById("fslabel"), b = document.getElementById("fsbar");
@@ -703,8 +706,24 @@ listen("fs-progress", (p) => {
   if (b && p.total) b.style.width = Math.max(3, p.done / p.total * 100) + "%";
 });
 
+// Browser-Version, gestartet über Start.html auf dem Stick: erst den Stick-Ordner wählen lassen.
+function renderLauncher(error) {
+  mount(h("div", { class: "wrap intro" },
+    h("h1", { style: "font-size:32px;margin-top:20px" }, "Rätsel-Stick"),
+    h("div", { class: "panel" },
+      h("p", {}, "Damit sich das Rätsel öffnen kann, braucht der Browser einmal Zugriff auf den Stick."),
+      h("p", { class: "muted" }, "Klicke auf „Stick öffnen“ und wähle den Stick bzw. den Ordner, in dem diese Datei (Start.html) liegt. Bestätige dann „Dateien bearbeiten“."),
+      error ? msg("err", error) : null,
+      h("button", { class: "primary", style: "font-size:17px;padding:12px 26px", onclick: async () => {
+        try { const p = await invoke("pick_folder"); if (!p) return; await invoke("open_stick", { path: p }); startStick(); }
+        catch (e) { renderLauncher(errText(e)); }
+      } }, "Stick öffnen")),
+    h("p", { style: "margin-top:24px" }, h("button", { class: "link small", onclick: () => renderCreator() }, "Stattdessen einen neuen Rätsel-Stick erstellen"))));
+}
+
 // ---------- Start ----------
 (async () => {
   const info = await invoke("app_info");
-  if (info.mode === "stick") startStick(); else renderCreator();
+  APP.web = !!info.web;
+  if (info.mode === "stick") startStick(); else if (info.mode === "launcher") renderLauncher(); else renderCreator();
 })();
