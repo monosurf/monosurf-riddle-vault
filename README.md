@@ -30,6 +30,8 @@ In Entwicklung. Konzept: [docs/KONZEPT.md](docs/KONZEPT.md)
 Liegen beim Erstellen beide Versionen (`riddle-vault.exe` und `riddle-vault.AppImage`) im selben Ordner,
 kommen beide als Startprogramm auf den Stick.
 
+Windows blockiert die EXE (Smart App Control)? Dann die Linux-Version über WSL starten: [docs/WINDOWS-WSL.md](docs/WINDOWS-WSL.md).
+
 Linux braucht für das Intro-Video GStreamer-Plugins (`gstreamer1.0-libav`, `gstreamer1.0-plugins-good`).
 
 ## Entwickeln
