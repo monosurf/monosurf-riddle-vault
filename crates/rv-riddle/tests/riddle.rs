@@ -194,3 +194,12 @@ fn timing_with_default_params() {
     assert!(matches!(r, UnlockResult::Unlocked(_)));
     eprintln!("Entsperren: {:.2?} ({combos} Kombinationen)", start.elapsed());
 }
+
+#[test]
+fn answer_test_helper() {
+    let t = Thesaurus::from_text(THES);
+    let kind = StationKind::Question { text: "?".into(), mode: AnswerMode::Synonyms, words: 1 };
+    let key = question_keys("Auto", AnswerMode::Synonyms, &t)[0].clone();
+    assert!(answer_would_match(&kind, &key, "mit dem Wagen", &t));
+    assert!(!answer_would_match(&kind, &key, "mit dem Zug", &t));
+}

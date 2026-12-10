@@ -155,7 +155,7 @@ fn cell_of(v: f32, n: u32) -> u32 {
 }
 
 /// Kandidaten-Material einer Station für eine Eingabe, wahrscheinlichste zuerst.
-fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> Vec<String> {
+pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> Vec<String> {
     match (kind, input) {
         (StationKind::ImageSequence { images, pick, ordered }, Input::ImageSequence(sel)) => {
             if sel.len() != *pick || sel.iter().any(|&i| i >= images.len()) {
@@ -223,6 +223,12 @@ fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> Vec<S
         }
         _ => vec![],
     }
+}
+
+/// Prüft ohne Kryptografie, ob ein Beispielsatz zur hinterlegten Lösung passen würde
+/// (für den Ersteller-Assistenten: „Antwort testen“).
+pub fn answer_would_match(kind: &StationKind, key: &str, text: &str, thesaurus: &Thesaurus) -> bool {
+    candidates(kind, &Input::Question(text.to_string()), thesaurus).iter().any(|c| c == key)
 }
 
 fn station_secret(material: &str, salt: &[u8], kdf: KdfParams) -> Result<SecretKey, Error> {

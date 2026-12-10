@@ -1,0 +1,63 @@
+# Platzhalter-Thesaurus (kleine Auswahl). Wird im Release durch die
+# OpenThesaurus-Textversion (https://www.openthesaurus.de, LGPL) ersetzt.
+Auto;Wagen;Pkw;Kraftfahrzeug;Karre (ugs.)
+Fahrrad;Rad;Drahtesel (ugs.);Velo
+Zug;Bahn;Eisenbahn
+Flugzeug;Flieger;Maschine
+Schiff;Dampfer;Boot
+Meer;Ozean;See
+See;Teich;Weiher
+Ostsee;Baltisches Meer
+Nordsee;Deutsches Meer
+Berg;Gipfel;Anhöhe
+Haus;Gebäude;Heim
+Wohnung;Bude (ugs.);Apartment
+Hund;Köter (ugs.);Vierbeiner;Fellnase (ugs.)
+Katze;Mieze (ugs.);Stubentiger (ugs.);Kater
+Pferd;Ross;Gaul (ugs.)
+Hochzeit;Trauung;Vermählung;Heirat
+Geburtstag;Wiegenfest;Burzeltag (ugs.)
+Urlaub;Ferien;Reise
+Weihnachten;Christfest;Heiligabend
+Ostern;Osterfest
+Essen;Mahlzeit;Speise;Gericht
+Kuchen;Torte
+Kneipe;Bar;Lokal;Wirtschaft
+Restaurant;Gaststätte;Lokal
+Arzt;Doktor;Mediziner
+Lehrer;Pädagoge;Lehrkraft
+Schule;Lehranstalt
+Kind;Nachwuchs;Sprössling
+Mutter;Mama;Mami
+Vater;Papa;Papi
+Großmutter;Oma;Omi
+Großvater;Opa;Opi
+Bruder;Brüderchen
+Schwester;Schwesterchen
+Freund;Kumpel;Kamerad
+Geld;Kohle (ugs.);Knete (ugs.);Moneten (ugs.)
+Musik;Klänge
+Gitarre;Klampfe (ugs.)
+Fernseher;Fernsehgerät;Glotze (ugs.)
+Handy;Mobiltelefon;Smartphone
+Computer;Rechner;PC
+Fußball;Kicken (ugs.)
+Strand;Ufer;Küste
+Wald;Forst;Gehölz
+Fluss;Strom
+Stadt;Metropole;Großstadt
+Dorf;Ortschaft;Kaff (ugs.)
+Kirche;Gotteshaus
+Rot;Rötlich
+Blau;Bläulich
+Grün;Grünlich
+Gelb;Gelblich
+Schwarz;Dunkel
+Weiß;Hell
+Pizza;Pizzen
+Bier;Pils;Gerstensaft (ugs.)
+Wein;Rebensaft
+Kaffee;Käffchen (ugs.)
+Zelt;Zeltlager;Camping
+Hotel;Herberge;Unterkunft
+Garten;Schrebergarten;Kleingarten
