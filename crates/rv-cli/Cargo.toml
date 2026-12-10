@@ -1,0 +1,8 @@
+[package]
+name = "rv"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+rv-core = { version = "0.1.0", path = "../rv-core" }

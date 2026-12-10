@@ -1,0 +1,29 @@
+[package]
+name = "riddle-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Verschlüsselter USB-Stick mit Rätsel-Entsperrung"
+
+[[bin]]
+name = "riddle-vault"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+base64 = "0.23.1"
+hex = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+rv-core = { version = "0.1.0", path = "../rv-core" }
+rv-riddle = { version = "0.1.0", path = "../rv-riddle" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+
+[dev-dependencies]
+tauri = { version = "2", features = ["protocol-asset", "test"] }
+tempfile = "3"
