@@ -7,6 +7,29 @@ on:
 permissions:
   contents: write
 jobs:
+  web:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: wasm-bindgen installieren
+        run: cargo install wasm-bindgen-cli --version 0.2.106 --locked
+      - name: Browser-Version bauen
+        run: crates/rv-web/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: riddle-vault-Web
+          path: crates/rv-web/dist/riddle-vault.html
+      - name: Release (nur bei Tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: crates/rv-web/dist/riddle-vault.html
   build:
     strategy:
       fail-fast: false

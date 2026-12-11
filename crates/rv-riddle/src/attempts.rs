@@ -12,9 +12,21 @@ use std::path::Path;
 
 pub const ATTEMPTS_FILE: &str = "attempts.json";
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Counter {
-    used: u32,
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Counter {
+    pub used: u32,
+}
+
+impl Counter {
+    /// Aus dem Inhalt von `attempts.json` (fehlend oder kaputt = 0).
+    pub fn from_bytes(b: Option<&[u8]>) -> Counter {
+        b.and_then(|b| serde_json::from_slice(b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -48,13 +60,18 @@ fn policy(header: &Header) -> Option<AttemptPolicy> {
 }
 
 pub fn state(dir: &Path, header: &Header) -> AttemptState {
+    state_of(&read(dir), header)
+}
+
+/// Zustand für einen bereits gelesenen Zähler (ohne Dateizugriff).
+pub fn state_of(counter: &Counter, header: &Header) -> AttemptState {
     if !header.has_slot(SlotKind::Riddle) {
         return AttemptState::Wiped;
     }
     match policy(header) {
         None => AttemptState::Unlimited,
         Some(p) => {
-            let used = read(dir).used;
+            let used = counter.used;
             if used >= p.max {
                 AttemptState::Locked
             } else {
@@ -85,14 +102,22 @@ pub fn begin(dir: &Path, header: &Header) -> std::io::Result<bool> {
 /// Nach einem Fehlversuch: bei erschöpftem Limit und Richtlinie `Wipe` den Rätsel-Slot löschen.
 /// Gibt den neuen Zustand zurück.
 pub fn after_failure(dir: &Path, header: &mut Header) -> rv_core::Result<AttemptState> {
-    if let (Some(p), AttemptState::Locked) = (policy(header), state(dir, header)) {
+    let (st, changed) = after_failure_of(&read(dir), header);
+    if changed {
+        header.save(dir)?;
+    }
+    Ok(st)
+}
+
+/// Wie [`after_failure`] ohne Dateizugriff. `true` = Header geändert, muss gespeichert werden.
+pub fn after_failure_of(counter: &Counter, header: &mut Header) -> (AttemptState, bool) {
+    if let (Some(p), AttemptState::Locked) = (policy(header), state_of(counter, header)) {
         if p.on_exhausted == OnExhausted::Wipe {
             header.slots.retain(|s| s.kind != SlotKind::Riddle);
-            header.save(dir)?;
-            return Ok(AttemptState::Wiped);
+            return (AttemptState::Wiped, true);
         }
     }
-    Ok(state(dir, header))
+    (state_of(counter, header), false)
 }
 
 /// Nach Erfolg (Rätsel oder Notfall-Code): Zähler zurücksetzen.

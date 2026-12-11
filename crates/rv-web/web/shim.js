@@ -1,0 +1,469 @@
+// riddle-vault im Browser: stellt dieselbe Schnittstelle bereit wie die Desktop-App
+// (window.__TAURI__.core.invoke / event.listen), damit die Oberfläche unverändert bleibt.
+// Dateizugriff über die File System Access API (Edge/Chrome), Rechnen im Worker (WebAssembly).
+"use strict";
+
+(() => {
+  const VAULT = "vault", RIDDLE = "riddle", INTRO = "intro";
+  const levelDir = (k) => (k === 0 ? VAULT : `vault-${k + 1}`);
+  const $ = (id) => document.getElementById(id);
+
+  // ---------------------------------------------------------------- Ereignisse
+  const listeners = {};
+  function emit(ev, payload) { (listeners[ev] || []).forEach((f) => { try { f({ payload }); } catch (e) { console.error(e); } }); }
+
+  // ---------------------------------------------------------------- Worker
+  function b64bytes(s) {
+    const bin = atob(s.replace(/\s+/g, ""));
+    const u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return u;
+  }
+  async function gunzipText(bytes) {
+    const s = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return await new Response(s).text();
+  }
+
+  let worker, seq = 0;
+  const pending = new Map();
+  const workerReady = (async () => {
+    worker = new Worker(URL.createObjectURL(new Blob([$("rv-worker").textContent], { type: "text/javascript" })));
+    const wasm = b64bytes($("rv-wasm").textContent);
+    const thesaurus = await gunzipText(b64bytes($("rv-thesaurus").textContent));
+    const glue = $("rv-glue").textContent;
+    return await new Promise((resolve, reject) => {
+      worker.onmessage = (e) => {
+        const m = e.data;
+        if ("init" in m) { worker.onmessage = onWorker; resolve(m.init); }
+        else if (m.initError) reject(new Error(m.initError));
+      };
+      worker.postMessage({ init: { glue, wasm, thesaurus } }, [wasm.buffer]);
+    });
+  })();
+  function onWorker(e) {
+    const m = e.data, p = pending.get(m.id);
+    if (!p) return;
+    if (m.progress) { p.onProgress && p.onProgress(m.progress); return; }
+    pending.delete(m.id);
+    if ("err" in m) p.reject(m.err); else p.resolve(m.ok);
+  }
+  async function call(fn, args = [], onProgress, transfer = []) {
+    await workerReady;
+    const id = ++seq;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject, onProgress });
+      worker.postMessage({ id, fn, args }, transfer);
+    });
+  }
+
+  // ---------------------------------------------------------------- Handles
+  // Die Oberfläche arbeitet mit "Pfaden" (Strings). Hier sind das Schlüssel auf Datei-/Ordner-Handles.
+  const reg = new Map();
+  let regSeq = 0;
+  function token(obj, name) { const t = `${name}  #${++regSeq}`; reg.set(t, obj); return t; }
+  function lookup(t) { const o = reg.get(t); if (!o) throw "Datei nicht mehr verfügbar – bitte erneut auswählen."; return o; }
+
+  const isAbort = (e) => e && (e.name === "AbortError");
+  function needApi() {
+    if (!window.showDirectoryPicker) throw "Dieser Browser kann nicht auf Ordner zugreifen. Bitte Microsoft Edge oder Google Chrome verwenden.";
+  }
+
+  async function getDir(dir, name, create = false) { return dir.getDirectoryHandle(name, { create }); }
+  async function tryDir(dir, name) { try { return await dir.getDirectoryHandle(name); } catch { return null; } }
+  async function tryFile(dir, name) { try { return await (await dir.getFileHandle(name)).getFile(); } catch { return null; } }
+  async function readBytes(dir, name) { const f = await tryFile(dir, name); return f ? new Uint8Array(await f.arrayBuffer()) : null; }
+  async function writeBytes(dir, name, data) {
+    const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+    await w.write(data); await w.close();
+  }
+  async function removeEntry(dir, name) { try { await dir.removeEntry(name, { recursive: true }); } catch { /* fehlt schon */ } }
+  async function dirAt(root, rel) { let d = root; for (const p of rel.split("/").filter(Boolean)) d = await getDir(d, p, true); return d; }
+  async function writePath(root, rel, data) {
+    const parts = rel.split("/"); const name = parts.pop();
+    await writeBytes(await dirAt(root, parts.join("/")), name, data);
+  }
+
+  async function ensurePermission(h) {
+    if (!h.queryPermission) return;
+    if ((await h.queryPermission({ mode: "readwrite" })) === "granted") return;
+    if ((await h.requestPermission({ mode: "readwrite" })) !== "granted") throw "Ohne Schreibrecht für den Ordner geht es nicht.";
+  }
+
+  async function isStick(dir) {
+    const v = await tryDir(dir, VAULT);
+    return !!(v && (await tryFile(v, "header.json")));
+  }
+
+  // ---------------------------------------------------------------- Bilder
+  async function decodeImage(file) {
+    try { return await createImageBitmap(file, { imageOrientation: "from-image" }); }
+    catch { throw `Bild ${file.name} kann nicht gelesen werden.`; }
+  }
+  async function toJpeg(file, max, quality) {
+    const img = await decodeImage(file);
+    const s = Math.min(1, max / Math.max(img.width, img.height));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(img.width * s)); c.height = Math.max(1, Math.round(img.height * s));
+    const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height); img.close && img.close();
+    return await new Promise((res) => c.toBlob(res, "image/jpeg", quality));
+  }
+  const blobToDataUrl = (b) => new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
+
+  // ---------------------------------------------------------------- Stick-Zustand
+  const S = { root: null, levels: 0, urls: [], openUrls: [] };
+  function revoke(list) { list.splice(0).forEach((u) => URL.revokeObjectURL(u)); }
+
+  async function loadStick(dir) {
+    await ensurePermission(dir);
+    if (!(await isStick(dir))) throw "In diesem Ordner liegt kein riddle-vault-Tresor.";
+    const levels = [];
+    for (let k = 0; ; k++) {
+      const d = await tryDir(dir, levelDir(k));
+      const header = d && (await readBytes(d, "header.json"));
+      if (!header) break;
+      levels.push({ header, index: await readBytes(d, "index.bin") });
+    }
+    await call("stick_load", [levels]);
+    revoke(S.urls); revoke(S.openUrls);
+    S.root = dir; S.levels = levels.length;
+  }
+  function root() { if (!S.root) throw "Kein Stick geöffnet"; return S.root; }
+  async function vaultDir(level) { return getDir(root(), levelDir(level)); }
+  async function readAttempts() { return readBytes(await vaultDir(0), "attempts.json"); }
+
+  async function applyChange(level, ch) {
+    const d = await vaultDir(level);
+    await writeBytes(d, "index.bin", ch.index);
+    if (ch.drop_blobs && ch.drop_blobs.length) {
+      const data = await getDir(d, "data");
+      for (const b of ch.drop_blobs) await removeEntry(data, b);
+    }
+  }
+
+  // Eine Datei verschlüsselt in den Tresor schreiben.
+  async function addFile(level, file, dest, onBytes) {
+    const ws = await call("fs_write_begin", [level, dest]);
+    const data = await getDir(await vaultDir(level), "data", true);
+    const fh = await data.getFileHandle(ws.blob, { create: true });
+    const w = await fh.createWritable();
+    try {
+      await w.write(ws.header);
+      const size = file.size;
+      for (let off = 0; ; off += ws.chunk_size) {
+        const end = Math.min(off + ws.chunk_size, size), last = end >= size;
+        const pt = new Uint8Array(await file.slice(off, end).arrayBuffer());
+        const ct = await call("fs_write_chunk", [ws.handle, pt, last], null, [pt.buffer]);
+        await w.write(ct);
+        onBytes(end);
+        if (last) break;
+      }
+      await w.close();
+    } catch (e) {
+      try { await w.abort(); } catch { /* egal */ }
+      await removeEntry(data, ws.blob);
+      call("fs_write_abort", [ws.handle]);
+      throw e;
+    }
+    await applyChange(level, await call("fs_write_commit", [ws.handle, file.size]));
+  }
+
+  // Eine Datei aus dem Tresor entschlüsseln; `sink(bytes)` erhält die Blöcke der Reihe nach.
+  async function readFile(level, path, sink, onBytes) {
+    const rs = await call("fs_read_begin", [level, path]);
+    try {
+      const data = await getDir(await vaultDir(level), "data");
+      const blob = await (await data.getFileHandle(rs.blob)).getFile();
+      const hdr = new Uint8Array(await blob.slice(0, rs.header_len).arrayBuffer());
+      const ctl = await call("fs_read_header", [rs.handle, hdr]);
+      let off = rs.header_len, n = 0, done = 0;
+      for (;;) {
+        const end = Math.min(off + ctl, blob.size), last = end >= blob.size;
+        const ct = new Uint8Array(await blob.slice(off, end).arrayBuffer());
+        const pt = await call("fs_read_chunk", [rs.handle, ct, n, last], null, [ct.buffer]);
+        await sink(pt);
+        done += pt.length; onBytes && onBytes(done);
+        if (last) break;
+        off = end; n++;
+      }
+      if (done !== rs.size) throw "Datei beschädigt (Größe passt nicht).";
+    } finally { call("fs_read_end", [rs.handle]); }
+  }
+
+  const MIME = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", svg: "image/svg+xml",
+    pdf: "application/pdf", txt: "text/plain;charset=utf-8", md: "text/plain;charset=utf-8", csv: "text/plain;charset=utf-8", json: "text/plain;charset=utf-8",
+    mp4: "video/mp4", webm: "video/webm", m4v: "video/mp4", mov: "video/mp4", mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav", ogg: "audio/ogg" };
+  const extOf = (n) => (n.includes(".") ? n.split(".").pop().toLowerCase() : "");
+  const safeName = (n) => n.replace(/[<>:"|?*\\/\u0000-\u001f]/g, "_");
+
+  function readmeText(title) {
+    return `${title}\r\n\r\nDieser Stick ist mit riddle-vault verschlüsselt.\r\n\r\n` +
+      `Öffnen: Start.html doppelt anklicken (öffnet sich in Edge oder Chrome),\r\n` +
+      `dann "Stick öffnen" wählen und diesen Stick (bzw. diesen Ordner) auswählen.\r\n` +
+      `Windows ohne Sperre: Start.exe. Linux: Start-Linux.AppImage.\r\n\r\n` +
+      `Ordner vault/ und riddle/ bitte nicht verändern.\r\n`;
+  }
+
+  // Diese Seite als Startprogramm (Start.html) für den Stick.
+  function launcherHtml() {
+    const doc = document.documentElement.cloneNode(true);
+    doc.querySelector("#app").innerHTML = '<div class="center muted">Lade …</div>';
+    doc.querySelector("#modal-root").innerHTML = "";
+    doc.querySelector("#print-area").innerHTML = "";
+    const flag = doc.querySelector("#rv-launcher");
+    flag.textContent = "window.RV_LAUNCHER = true;";
+    return "<!doctype html>\n" + doc.outerHTML;
+  }
+
+  // ---------------------------------------------------------------- Befehle
+  const cmd = {
+    async app_info() {
+      return { mode: window.RV_LAUNCHER ? "launcher" : "creator", web: true, root: null, version: "web", thesaurus_groups: await workerReady };
+    },
+
+    async pick_folder() {
+      needApi();
+      try { const h = await window.showDirectoryPicker({ id: "rv", mode: "readwrite" }); return token(h, h.name); }
+      catch (e) {
+        if (isAbort(e)) return null;
+        if (e && e.name === "SecurityError") throw "Diesen Ordner gibt der Browser nicht frei (z. B. das ganze Laufwerk). Bitte auf dem Stick einen Ordner anlegen, z. B. \"Tresor\", und den auswählen.";
+        throw e && e.message ? e.message : String(e);
+      }
+    },
+
+    async pick_files({ kind, multiple }) {
+      const types = kind === "image" ? [{ description: "Bilder", accept: { "image/*": [".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"] } }]
+        : kind === "video" ? [{ description: "Videos", accept: { "video/*": [".mp4", ".webm", ".m4v", ".ogv"] } }] : undefined;
+      try {
+        if (!window.showOpenFilePicker) return await pickFilesFallback(kind, multiple);
+        const hs = await window.showOpenFilePicker({ multiple: !!multiple, types, excludeAcceptAllOption: false, id: "rv-" + kind });
+        const out = [];
+        for (const h of hs) { const f = await h.getFile(); out.push(token(f, f.name)); }
+        return out;
+      } catch (e) { if (isAbort(e)) return []; throw e && e.message ? e.message : String(e); }
+    },
+
+    async inspect_target({ path }) {
+      const d = lookup(path);
+      await ensurePermission(d);
+      let entries = 0;
+      for await (const _ of d.keys()) entries++;
+      return { free_bytes: null, has_vault: await isStick(d), entries };
+    },
+
+    async image_preview({ path, max }) {
+      return blobToDataUrl(await toJpeg(lookup(path), max || 400, 0.85));
+    },
+
+    lookup_concept: ({ concept }) => call("lookup_concept", [concept]),
+    test_answer: ({ mode, words, keys, text }) => call("test_answer", [mode, words, keys, text]),
+    analyze_answer: ({ text }) => call("analyze_answer", [text]),
+    strength: ({ stations, levels }) => call("strength", [stations.map(stripStation), levels || null]),
+
+    async create_stick({ req }) {
+      const target = lookup(req.target);
+      await ensurePermission(target);
+      if (await isStick(target) || (await tryDir(target, VAULT))) throw "Auf diesem Stick liegt bereits ein Tresor. Bitte einen leeren Stick oder Ordner wählen.";
+      if (!req.stations.length) throw "Mindestens eine Station ist nötig.";
+      const p = (step, pct) => emit("create-progress", { step, pct });
+      p("Ordner anlegen", 0.02);
+      const riddleDir = await getDir(target, RIDDLE, true);
+      const introDir = await getDir(target, INTRO, true);
+      const total = Math.max(1, req.stations.reduce((n, s) => n + (s.type === "image_sequence" ? s.images.length : s.type === "image_point" ? 1 : 0), 0));
+      let done = 0;
+      const store = async (t) => {
+        const name = await call("random_image_name");
+        await writeBytes(riddleDir, name, await toJpeg(lookup(t), 1600, 0.88));
+        p("Rätselbilder speichern", 0.05 + 0.15 * (++done) / total);
+        return name;
+      };
+      const stations = [];
+      for (const s of req.stations) {
+        if (s.type === "image_sequence") { const images = []; for (const i of s.images) images.push(await store(i)); stations.push({ ...s, images }); }
+        else if (s.type === "image_point") stations.push({ ...s, image: await store(s.image) });
+        else stations.push(s);
+      }
+      const intro = { title: req.title, text: req.intro_text, video: null };
+      if (req.video) {
+        const f = lookup(req.video);
+        const name = "intro." + (extOf(f.name) || "mp4");
+        p("Intro-Video kopieren", 0.2);
+        const w = await (await introDir.getFileHandle(name, { create: true })).createWritable();
+        await f.stream().pipeTo(w);
+        intro.video = name;
+      }
+      await writeBytes(introDir, "intro.json", new TextEncoder().encode(JSON.stringify(intro, null, 2)));
+      p("Schlüssel berechnen (dauert ein paar Sekunden)", 0.65);
+      const r = await call("build_vaults", [{ stations, attempts: req.attempts || null, levels: req.levels || [] }]);
+      p("Tresor anlegen", 0.85);
+      for (const d of r.dirs) await dirAt(target, d);
+      for (const f of r.files) await writePath(target, f.path, f.data);
+      p("Startprogramm kopieren", 0.92);
+      await writeBytes(target, "Start.html", new TextEncoder().encode(launcherHtml()));
+      await writeBytes(target, "LIESMICH.txt", new TextEncoder().encode(readmeText(req.title)));
+      p("Fertig", 1);
+      return { recovery_code: r.recovery_code, launchers: ["Start.html"] };
+    },
+
+    async open_stick({ path }) { await loadStick(lookup(path)); },
+
+    async stick_intro() {
+      const d = await getDir(root(), INTRO).catch(() => null);
+      let cfg = {};
+      try { cfg = JSON.parse(new TextDecoder().decode(await readBytes(d, "intro.json"))); } catch { /* ohne Intro */ }
+      let video_path = null;
+      if (cfg.video && d) {
+        const f = await tryFile(d, cfg.video.split(/[\\/]/).pop());
+        if (f) { const u = URL.createObjectURL(f); S.urls.push(u); video_path = u; }
+      }
+      return { title: cfg.title || "", text: cfg.text || "", video_path };
+    },
+
+    async stick_riddle() {
+      const v = await call("stick_riddle");
+      const rd = await getDir(root(), RIDDLE);
+      const url = async (n) => {
+        const f = await tryFile(rd, n);
+        if (!f) throw `Rätselbild ${n} fehlt auf dem Stick.`;
+        const u = URL.createObjectURL(f); S.urls.push(u); return u;
+      };
+      for (const s of v.stations) {
+        if (s.type === "image_sequence") s.images = await Promise.all(s.images.map(url));
+        if (s.type === "image_point") s.image = await url(s.image);
+      }
+      return v;
+    },
+
+    async stick_attempts() { return call("stick_attempts", [await readAttempts()]); },
+
+    async stick_unlock({ level, inputs }) {
+      const vd = await vaultDir(0);
+      const old = await readAttempts();
+      const next = await call("attempts_begin", [old]);
+      if (!next) return { result: "no_attempts_left", attempts: await call("stick_attempts", [old]) };
+      // Der Versuch wird gespeichert, bevor die Prüfung startet.
+      await writeBytes(vd, "attempts.json", next);
+      const r = await call("stick_unlock", [level, inputs, next], (pr) => emit("unlock-progress", pr));
+      if (r.result === "too_many") { if (old) await writeBytes(vd, "attempts.json", old); else await removeEntry(vd, "attempts.json"); }
+      if (r.result === "unlocked") await removeEntry(vd, "attempts.json");
+      if (r.result === "failed" && r.new_header) { await writeBytes(vd, "header.json", r.new_header); delete r.new_header; }
+      return r;
+    },
+
+    async stick_unlock_recovery({ code }) {
+      const ok = await call("stick_unlock_recovery", [code]);
+      if (ok) await removeEntry(await vaultDir(0), "attempts.json");
+      return ok;
+    },
+
+    stick_levels: () => call("stick_levels"),
+    async stick_lock() { await call("stick_lock"); revoke(S.openUrls); },
+
+    fs_list: ({ level, dir }) => call("fs_list", [level, dir]),
+    async fs_stats({ level }) { return { total_size: await call("fs_total_size", [level]) }; },
+    async fs_mkdir({ level, path }) { await applyChange(level, await call("fs_mkdir", [level, path])); },
+    async fs_rename({ level, from, to }) { await applyChange(level, await call("fs_rename", [level, from, to])); },
+    async fs_remove({ level, paths }) { await applyChange(level, await call("fs_remove", [level, paths])); },
+
+    async fs_add({ level, sources, destDir }) {
+      const join = (d, n) => (d === "/" || !d ? "/" + n : d.replace(/\/+$/, "") + "/" + n);
+      // Zuerst alles einsammeln (für die Gesamtgröße).
+      const jobs = [];
+      async function walk(h, dest) {
+        jobs.push({ dir: dest });
+        for await (const [name, c] of h.entries()) {
+          if (c.kind === "directory") await walk(c, join(dest, name));
+          else jobs.push({ file: await c.getFile(), dest: join(dest, name) });
+        }
+      }
+      for (const t of sources) {
+        const o = lookup(t);
+        const dest = join(destDir, o.name);
+        if (await call("fs_stat", [level, dest])) throw `${dest} existiert bereits im Tresor.`;
+        if (o instanceof File) jobs.push({ file: o, dest });
+        else { await ensurePermission(o); await walk(o, dest); }
+      }
+      const total = jobs.reduce((n, j) => n + (j.file ? j.file.size : 0), 0);
+      let base = 0;
+      for (const j of jobs) {
+        if (j.dir) { await applyChange(level, await call("fs_mkdir", [level, j.dir])); continue; }
+        const label = `Verschlüssele ${j.file.name}`;
+        await addFile(level, j.file, j.dest, (n) => emit("fs-progress", { label, done: base + n, total }));
+        base += j.file.size;
+      }
+      emit("fs-progress", { label: "Fertig", done: total, total });
+    },
+
+    async fs_export({ level, paths, destDir }) {
+      const dest = lookup(destDir);
+      await ensurePermission(dest);
+      async function exportOne(path, dir) {
+        const name = safeName(path.split("/").pop() || "datei");
+        const st = await call("fs_stat", [level, path]);
+        if (st.is_dir) {
+          const sub = await getDir(dir, name, true);
+          for (const e of await call("fs_list", [level, path])) await exportOne(e.path, sub);
+          return;
+        }
+        const label = `Entschlüssele ${name}`;
+        const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+        try {
+          await readFile(level, path, (b) => w.write(b), (n) => emit("fs-progress", { label, done: n, total: st.size }));
+          await w.close();
+        } catch (e) { try { await w.abort(); } catch { /* egal */ } await removeEntry(dir, name); throw e; }
+      }
+      for (const p of paths) {
+        const name = safeName(p.split("/").pop() || "datei");
+        if (await tryFile(dest, name) || await tryDir(dest, name)) throw `${name} existiert bereits im Zielordner.`;
+        await exportOne(p, dest);
+      }
+      emit("fs-progress", { label: "Fertig", done: 1, total: 1 });
+    },
+
+    async fs_open({ level, path }) {
+      const name = path.split("/").pop();
+      const st = await call("fs_stat", [level, path]);
+      if (st.size > 1024 * 1024 * 1024) throw "Die Datei ist zu groß zum direkten Öffnen. Bitte „Exportieren“ verwenden.";
+      const parts = [];
+      await readFile(level, path, (b) => { parts.push(b); }, (n) => emit("fs-progress", { label: `Entschlüssele ${name}`, done: n, total: st.size }));
+      const type = MIME[extOf(name)];
+      const blob = new Blob(parts, { type: type || "application/octet-stream" });
+      const u = URL.createObjectURL(blob); S.openUrls.push(u);
+      if (type) window.open(u, "_blank");
+      else { const a = document.createElement("a"); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); }
+    },
+  };
+
+  // Felder, die nur die Oberfläche braucht, vor dem Rechnen entfernen.
+  function stripStation(s) {
+    if (s.type === "image_sequence") return { type: s.type, images: s.images, pick: s.pick, ordered: s.ordered, solution: s.solution || [], hint: s.hint || "" };
+    if (s.type === "image_point") return { type: s.type, image: s.image || "", cols: s.cols, rows: s.rows, x: s.x || 0, y: s.y || 0, hint: s.hint || "" };
+    return { type: s.type, text: s.text || "", mode: s.mode, words: s.words, keys: s.keys || [], hint: s.hint || "" };
+  }
+
+  // Ohne showOpenFilePicker (z. B. Firefox) über ein normales Datei-Feld.
+  function pickFilesFallback(kind, multiple) {
+    return new Promise((resolve) => {
+      const i = document.createElement("input");
+      i.type = "file"; i.multiple = !!multiple;
+      if (kind === "image") i.accept = "image/*"; if (kind === "video") i.accept = "video/*";
+      i.onchange = () => resolve([...i.files].map((f) => token(f, f.name)));
+      i.click();
+    });
+  }
+
+  window.__TAURI__ = {
+    core: {
+      async invoke(name, args) {
+        const f = cmd[name];
+        if (!f) throw `Funktion ${name} gibt es in der Browser-Version nicht.`;
+        try { return await f(args || {}); }
+        catch (e) { throw typeof e === "string" ? e : e && e.message ? e.message : String(e); }
+      },
+      convertFileSrc: (p) => p,
+    },
+    event: {
+      async listen(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); return () => {}; },
+    },
+  };
+})();
