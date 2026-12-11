@@ -158,12 +158,12 @@ pub struct RiddleView {
 pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
     let root = state.root()?;
     tauri::async_runtime::spawn_blocking(move || {
-        let header = Header::load(&root.join(VAULT_DIR)).map_err(err)?;
+        let header = Header::load(&vault_base(&root)).map_err(err)?;
         let public = public_of(&header).map_err(err)?;
         let levels = public.level_ends();
         let img = |name: &str| -> CmdResult<String> {
             let file = Path::new(name).file_name().ok_or("Bildname ungültig")?;
-            image_data_url(&root.join(RIDDLE_DIR).join(file), 1600)
+            image_data_url(&riddle_dir(&root).join(file), 1600)
         };
         public
             .stations
@@ -219,7 +219,7 @@ pub enum UnlockReply {
 
 #[tauri::command]
 pub fn stick_attempts(state: State<AppState>) -> CmdResult<AttemptState> {
-    let dir = state.root()?.join(VAULT_DIR);
+    let dir = vault_base(&state.root()?);
     let header = Header::load(&dir).map_err(err)?;
     Ok(attempts::state(&dir, &header))
 }
@@ -237,7 +237,7 @@ fn open_lower_levels(
     level: usize,
     secrets: &[SecretKey],
 ) -> CmdResult<()> {
-    let header0 = Header::load(&root.join(VAULT_DIR)).map_err(err)?;
+    let header0 = Header::load(&vault_base(&root)).map_err(err)?;
     let ends = public_of(&header0).map_err(err)?.level_ends();
     for (j, &end) in ends.iter().enumerate().take(level) {
         if state
@@ -269,7 +269,7 @@ pub async fn stick_unlock<R: tauri::Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let root = state.root()?;
-        let base = root.join(VAULT_DIR);
+        let base = vault_base(&root);
         let mut base_header = Header::load(&base).map_err(err)?;
         let dir = level_dir(&root, level);
         let header = Header::load(&dir).map_err(err)?;
@@ -357,7 +357,7 @@ pub async fn stick_unlock_recovery(app: AppHandle, code: String) -> CmdResult<bo
                 Err(e) => return Err(err(e)),
             }
         }
-        attempts::reset(&root.join(VAULT_DIR));
+        attempts::reset(&vault_base(&root));
         clear_vaults(&state);
         for (k, v) in opened.into_iter().enumerate() {
             store_vault(&state, k, v);

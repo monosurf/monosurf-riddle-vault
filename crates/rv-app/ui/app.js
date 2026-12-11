@@ -417,6 +417,14 @@ function printCode(code) {
   window.print();
 }
 
+function formatNote() {
+  return h("div", { class: "msg info" },
+    h("strong", {}, "Schutz vor Formatieren: "),
+    "Formatieren lässt sich per Software nicht verhindern. Wer den Stick formatiert, kommt nicht an die Daten, zerstört sie aber. ",
+    "Empfehlung: einen Stick mit Hardware-Schreibschutzschalter verwenden. ",
+    "Optional: eine Kopie des Stick-Inhalts (bleibt verschlüsselt) an einem zweiten Ort aufbewahren.");
+}
+
 function viewWrite() {
   if (C.result) {
     return h("div", { class: "panel" },
@@ -427,6 +435,7 @@ function viewWrite() {
       h("p", { class: "muted small", style: "margin-top:14px" },
         C.result.launchers.length ? "Startprogramme auf dem Stick: " + C.result.launchers.join(", ") : "Hinweis: Es wurde kein Startprogramm kopiert."),
       h("p", { class: "muted small" }, "Dateien legst du in den Tresor, indem du den Stick öffnest und das Rätsel löst."),
+      formatNote(),
       h("div", { class: "row" }, h("button", { onclick: async () => {
         try { await invoke("open_stick", { path: C.target }); startStick(); } catch (e) { alertErr(e); }
       } }, "Stick jetzt öffnen und testen")));
@@ -451,6 +460,7 @@ function viewWrite() {
       bubbles([C.limitOn ? ["+", "Hilft gegen Leute, die am Stick herumprobieren."] : ["-", "Unbegrenzte Versuche: Man kann beliebig oft raten."],
         ["-", "Wer den Stick vorher kopiert, umgeht jedes Limit."]])),
     msg("warn", "Merke dir die Antworten gut. Ohne Rätsel-Lösung oder Notfall-Code sind die Daten nicht wiederherstellbar."),
+    formatNote(),
     C.error ? msg("err", C.error) : null,
     h("div", { class: "row spread" },
       h("button", { onclick: () => { C.step--; renderCreator(); } }, "← Zurück"),

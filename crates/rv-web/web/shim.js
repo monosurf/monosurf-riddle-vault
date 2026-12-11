@@ -4,8 +4,9 @@
 "use strict";
 
 (() => {
-  const VAULT = "vault", RIDDLE = "riddle", INTRO = "intro";
-  const levelDir = (k) => (k === 0 ? VAULT : `vault-${k + 1}`);
+  // Neue Sticks: unauffällige Namen (cache, assets). Alte Sticks: vault, riddle.
+  let VAULT = "cache", RIDDLE = "assets"; const INTRO = "intro";
+  const levelDir = (k) => (k === 0 ? VAULT : `${VAULT}-${k + 1}`);
   const $ = (id) => document.getElementById(id);
 
   // ---------------------------------------------------------------- Ereignisse
@@ -89,9 +90,13 @@
     if ((await h.requestPermission({ mode: "readwrite" })) !== "granted") throw "Ohne Schreibrecht für den Ordner geht es nicht.";
   }
 
+  // Erkennt neue (cache/assets) und alte (vault/riddle) Sticks und stellt die Namen entsprechend ein.
   async function isStick(dir) {
-    const v = await tryDir(dir, VAULT);
-    return !!(v && (await tryFile(v, "header.json")));
+    for (const [v, r] of [["cache", "assets"], ["vault", "riddle"]]) {
+      const d = await tryDir(dir, v);
+      if (d && (await tryFile(d, "header.json"))) { VAULT = v; RIDDLE = r; return true; }
+    }
+    return false;
   }
 
   // ---------------------------------------------------------------- Bilder
@@ -201,7 +206,7 @@
       `Öffnen: Start.html doppelt anklicken (öffnet sich in Edge oder Chrome),\r\n` +
       `dann "Stick öffnen" wählen und diesen Stick (bzw. diesen Ordner) auswählen.\r\n` +
       `Windows ohne Sperre: Start.exe. Linux: Start-Linux.AppImage.\r\n\r\n` +
-      `Ordner vault/ und riddle/ bitte nicht verändern.\r\n`;
+      `Ordner cache/ und assets/ bitte nicht verändern.\r\n`;
   }
 
   // Diese Seite als Startprogramm (Start.html) für den Stick.
@@ -263,7 +268,9 @@
     async create_stick({ req }) {
       const target = lookup(req.target);
       await ensurePermission(target);
-      if (await isStick(target) || (await tryDir(target, VAULT))) throw "Auf diesem Stick liegt bereits ein Tresor. Bitte einen leeren Stick oder Ordner wählen.";
+      const exists = await isStick(target);
+      VAULT = "cache"; RIDDLE = "assets"; // neue Sticks immer mit neuen Namen
+      if (exists || (await tryDir(target, "cache")) || (await tryDir(target, "vault"))) throw "Auf diesem Stick liegt bereits ein Tresor. Bitte einen leeren Stick oder Ordner wählen.";
       if (!req.stations.length) throw "Mindestens eine Station ist nötig.";
       const p = (step, pct) => emit("create-progress", { step, pct });
       p("Ordner anlegen", 0.02);
