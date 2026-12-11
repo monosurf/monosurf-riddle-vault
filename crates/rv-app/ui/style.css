@@ -59,6 +59,7 @@ label { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 13px
 .msg.err { background: rgba(228,100,100,.12); border: 1px solid var(--bad); }
 .msg.warn { background: rgba(240,160,70,.12); border: 1px solid var(--warn); }
 .msg.ok { background: rgba(79,192,141,.12); border: 1px solid var(--ok); }
+.msg.info { background: rgba(120,160,240,.10); border: 1px solid rgba(120,160,240,.6); font-size: 14px; }
 .intro { text-align: center; }
 .intro video { max-width: 100%; max-height: 55vh; border-radius: 12px; background: #000; margin: 10px 0 16px; }
 .intro .text { white-space: pre-wrap; max-width: 700px; margin: 0 auto 20px; font-size: 17px; }
