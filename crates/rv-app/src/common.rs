@@ -8,8 +8,47 @@ use std::sync::OnceLock;
 
 pub const INTRO_DIR: &str = "intro";
 pub const INTRO_FILE: &str = "intro.json";
-pub const RIDDLE_DIR: &str = "riddle";
-pub const VAULT_DIR: &str = "vault";
+/// Unauffällige Ordnernamen (neue Sticks). Alte Sticks heißen `riddle` und `vault`.
+pub const RIDDLE_DIR: &str = "assets";
+pub const VAULT_DIR: &str = "cache";
+const LEGACY_RIDDLE_DIR: &str = "riddle";
+const LEGACY_VAULT_DIR: &str = "vault";
+
+/// Name des Basis-Tresors auf diesem Stick (alt oder neu).
+pub fn vault_name(root: &Path) -> &'static str {
+    if root.join(LEGACY_VAULT_DIR).join(rv_core::header::HEADER_FILE).is_file() {
+        LEGACY_VAULT_DIR
+    } else {
+        VAULT_DIR
+    }
+}
+
+pub fn vault_base(root: &Path) -> PathBuf {
+    root.join(vault_name(root))
+}
+
+pub fn riddle_dir(root: &Path) -> PathBuf {
+    if !root.join(RIDDLE_DIR).is_dir() && root.join(LEGACY_RIDDLE_DIR).is_dir() {
+        root.join(LEGACY_RIDDLE_DIR)
+    } else {
+        root.join(RIDDLE_DIR)
+    }
+}
+
+/// Setzt unter Windows das Versteckt-Attribut (sonst nichts). Fehler sind egal.
+pub fn hide(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("attrib")
+            .arg("+h")
+            .arg(path)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
 
 /// Fehler als Text für die Oberfläche.
 pub type CmdResult<T> = Result<T, String>;
@@ -79,17 +118,16 @@ pub fn exe_dir() -> Option<PathBuf> {
         .map(|p| p.to_path_buf())
 }
 
-/// Ordner des Tresors einer Ebene: Ebene 0 = `vault`, Ebene k = `vault-{k+1}`.
+/// Ordner des Tresors einer Ebene: Ebene 0 = Basisname, Ebene k = `{Basisname}-{k+1}`.
 pub fn level_dir(root: &Path, level: usize) -> PathBuf {
+    let name = vault_name(root);
     if level == 0 {
-        root.join(VAULT_DIR)
+        root.join(name)
     } else {
-        root.join(format!("{VAULT_DIR}-{}", level + 1))
+        root.join(format!("{name}-{}", level + 1))
     }
 }
 
 pub fn is_stick_root(dir: &Path) -> bool {
-    dir.join(VAULT_DIR)
-        .join(rv_core::header::HEADER_FILE)
-        .is_file()
+    vault_base(dir).join(rv_core::header::HEADER_FILE).is_file()
 }

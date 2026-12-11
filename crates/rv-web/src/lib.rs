@@ -325,9 +325,9 @@ struct BuildResult {
 
 fn level_dir_name(k: usize) -> String {
     if k == 0 {
-        "vault".into()
+        "cache".into()
     } else {
-        format!("vault-{}", k + 1)
+        format!("cache-{}", k + 1)
     }
 }
 

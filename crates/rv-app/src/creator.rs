@@ -420,7 +420,7 @@ pub fn create_stick_blocking<R: Runtime>(
     if !target.is_dir() {
         return Err("Ziel-Ordner nicht gefunden".into());
     }
-    if is_stick_root(&target) || target.join(VAULT_DIR).exists() {
+    if is_stick_root(&target) || target.join(VAULT_DIR).exists() || target.join("vault").exists() {
         return Err("Auf diesem Stick liegt bereits ein Tresor. Bitte einen leeren Stick oder Ordner wählen.".into());
     }
     if req.stations.is_empty() {
@@ -487,9 +487,11 @@ pub fn create_stick_blocking<R: Runtime>(
     build_levels(&mut headers, &masters, &specs, &ends, opts).map_err(err)?;
     emit(app, "Tresor anlegen", 0.85);
     for (k, (h, m)) in headers.into_iter().zip(masters).enumerate() {
-        Vault::create(&level_dir(&target, k), h, m).map_err(err)?;
+        let dir = level_dir(&target, k);
+        Vault::create(&dir, h, m).map_err(err)?;
+        hide(&dir);
     }
-
+    hide(&riddle_dir);
     let launchers = copy_launchers(&target, app)?;
     std::fs::write(target.join("LIESMICH.txt"), readme_text(&intro.title)).map_err(err)?;
     emit(app, "Fertig", 1.0);
@@ -505,7 +507,7 @@ fn readme_text(title: &str) -> String {
          Windows: Start.exe doppelt anklicken.\r\n\
          Ohne Installation: Start.html im Browser (Edge/Chrome) öffnen.\r\n\
          Linux:   Start-Linux.AppImage ausführen (ggf. vorher ausführbar machen).\r\n\r\n\
-         Ordner vault/ und riddle/ bitte nicht verändern.\r\n"
+         Ordner cache/ und assets/ (evtl. versteckt) bitte nicht verändern.\r\n"
     )
 }
 
@@ -575,11 +577,11 @@ mod tests {
         assert!(!res.launchers.is_empty());
         assert!(stick.join("intro").join("intro.json").is_file());
         assert!(stick.join("intro").join("intro.mp4").is_file());
-        assert_eq!(std::fs::read_dir(stick.join("riddle")).unwrap().count(), 11);
+        assert_eq!(std::fs::read_dir(stick.join("assets")).unwrap().count(), 11);
         assert!(is_stick_root(&stick));
 
         // Metadaten der Bilder: neu kodiert als JPEG
-        for e in std::fs::read_dir(stick.join("riddle")).unwrap() {
+        for e in std::fs::read_dir(stick.join("assets")).unwrap() {
             let b = std::fs::read(e.unwrap().path()).unwrap();
             assert_eq!(&b[..2], &[0xFF, 0xD8]);
         }
