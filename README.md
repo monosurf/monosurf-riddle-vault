@@ -20,6 +20,7 @@ In Entwicklung. Konzept: [docs/KONZEPT.md](docs/KONZEPT.md)
 | Rätsel-Engine (`crates/rv-riddle`) | fertig, getestet |
 | App: Ersteller-Assistent + Stick-Modus (`crates/rv-app`) | erste Version |
 | Builds Windows (portable `.exe`) / Linux (AppImage) | GitHub Actions, Ordner *Actions → Build → Artifacts* |
+| Browser-Version (`riddle-vault.html`, ohne Installation) | `crates/rv-web`, siehe [docs/BROWSER.md](docs/BROWSER.md) |
 
 ## Benutzung
 1. `riddle-vault.exe` (Windows) bzw. `riddle-vault.AppImage` (Linux) starten.
@@ -29,6 +30,8 @@ In Entwicklung. Konzept: [docs/KONZEPT.md](docs/KONZEPT.md)
 
 Liegen beim Erstellen beide Versionen (`riddle-vault.exe` und `riddle-vault.AppImage`) im selben Ordner,
 kommen beide als Startprogramm auf den Stick.
+
+Windows blockiert die EXE (Smart App Control)? Dann die **Browser-Version** `riddle-vault.html` in Edge/Chrome öffnen: [docs/BROWSER.md](docs/BROWSER.md). Alternative mit WSL: [docs/WINDOWS-WSL.md](docs/WINDOWS-WSL.md).
 
 Linux braucht für das Intro-Video GStreamer-Plugins (`gstreamer1.0-libav`, `gstreamer1.0-plugins-good`).
 

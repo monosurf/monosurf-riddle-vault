@@ -280,7 +280,9 @@ fn copy_launchers<R: Runtime>(target: &Path, app: &AppHandle<R>) -> CmdResult<Ve
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_lowercase();
                 if name.starts_with("riddle-vault")
-                    && (name.ends_with(".exe") || name.ends_with(".appimage"))
+                    && (name.ends_with(".exe")
+                        || name.ends_with(".appimage")
+                        || name.ends_with(".html"))
                 {
                     candidates.push(e.path());
                 }
@@ -291,6 +293,7 @@ fn copy_launchers<R: Runtime>(target: &Path, app: &AppHandle<R>) -> CmdResult<Ve
         let target_name = match ext_of(&src).as_str() {
             "exe" => "Start.exe",
             "appimage" => "Start-Linux.AppImage",
+            "html" => "Start.html",
             _ if cfg!(target_os = "linux") => "Start-Linux",
             _ => continue,
         };
@@ -500,6 +503,7 @@ fn readme_text(title: &str) -> String {
     format!(
         "{title}\r\n\r\nDieser Stick ist mit riddle-vault verschlüsselt.\r\n\r\n\
          Windows: Start.exe doppelt anklicken.\r\n\
+         Ohne Installation: Start.html im Browser (Edge/Chrome) öffnen.\r\n\
          Linux:   Start-Linux.AppImage ausführen (ggf. vorher ausführbar machen).\r\n\r\n\
          Ordner vault/ und riddle/ bitte nicht verändern.\r\n"
     )

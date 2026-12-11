@@ -5,6 +5,7 @@ const T = window.__TAURI__;
 const invoke = (cmd, args) => T.core.invoke(cmd, args);
 const listen = (ev, fn) => T.event.listen(ev, (e) => fn(e.payload));
 const $app = document.getElementById("app");
+const APP = { web: false }; // Browser-Version?
 
 // ---------- kleine DOM-Hilfen ----------
 function h(tag, attrs, ...children) {
@@ -125,10 +126,15 @@ function stepsBar() {
   return h("div", { class: "steps" }, STEPS.map((s, i) =>
     h("span", { class: i === C.step ? "on" : i < C.step ? "done" : "" }, `${i + 1}. ${s}`)));
 }
+// Weiter-Knopf nach Eingaben aktualisieren, ohne die Ansicht neu zu zeichnen (Fokus bleibt).
+function setNext(ok) {
+  const b = document.getElementById("nav-next");
+  if (b) b.disabled = !ok;
+}
 function navButtons(canNext, nextLabel) {
   return h("div", { class: "row spread", style: "margin-top:12px" },
     C.step > 0 ? h("button", { onclick: () => { C.step--; renderCreator(); } }, "← Zurück") : h("span"),
-    h("button", { class: "primary", disabled: !canNext, onclick: () => { C.step++; renderCreator(); } }, nextLabel || "Weiter →"));
+    h("button", { id: "nav-next", class: "primary", disabled: !canNext, onclick: () => { C.step++; renderCreator(); } }, nextLabel || "Weiter →"));
 }
 
 function renderCreator() {
@@ -177,7 +183,7 @@ function viewIntro() {
     h("h2", {}, "Startbildschirm"),
     h("p", { class: "muted" }, "Das sieht jeder, der den Stick startet, noch vor dem Rätsel. Nichts davon ist verschlüsselt."),
     h("label", {}, "Titel"),
-    h("input", { type: "text", value: C.title, placeholder: "z. B. Für Lisa", oninput: (e) => C.title = e.target.value }),
+    h("input", { type: "text", value: C.title, placeholder: "z. B. Für Lisa", oninput: (e) => { C.title = e.target.value; setNext(C.title.trim().length > 0); } }),
     h("label", {}, "Text"),
     h("textarea", { oninput: (e) => C.introText = e.target.value, placeholder: "Begrüßung, Anleitung oder ein erster Hinweis …" }, C.introText),
     h("label", {}, "Video (optional, am besten MP4 mit H.264)"),
@@ -296,7 +302,7 @@ async function stationEditor(st, idx) {
   const multi = st.answers.length > 1;
   box.append(
     h("label", {}, "Frage"),
-    h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => st.text = e.target.value }),
+    h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => { st.text = e.target.value; setNext(C.stations.length > 0 && C.stations.every(stationValid)); } }),
     h("label", {}, "Richtige Antworten (je 1–3 Schlüsselwörter; weitere Antworten = eigene Synonyme)"),
     ...answerRows,
     h("div", { class: "row", style: "margin-top:6px" }, h("div", { class: "grow" }, addInput), h("button", { onclick: addAnswer }, "Hinzufügen")),
@@ -690,7 +696,9 @@ async function viewFiles() {
       S.fsProgress ? h("div", { style: "margin:10px 0" }, h("div", { id: "fslabel", class: "small" }, S.fsProgress.label), h("div", { class: "progress" }, h("div", { id: "fsbar", style: "width:3%" }))) : null,
       S.files.length ? h("table", { class: "files" }, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Größe"), h("th", {}, "Geändert"))), h("tbody", {}, rows))
         : h("p", { class: "muted", style: "margin-top:16px" }, "Dieser Ordner ist leer. Füge Dateien mit „+ Dateien“ hinzu."),
-      h("p", { class: "muted small", style: "margin-top:12px" }, `${S.levels.length > 1 ? `Gesamt in Ebene ${S.fsLevel + 1}` : "Gesamt im Tresor"}: ${fmtSize(S.total)} · Doppelklick öffnet. „Öffnen“ legt eine temporäre Kopie an, die beim Sperren gelöscht wird; „Exportieren“ ist sicherer.`)));
+      h("p", { class: "muted small", style: "margin-top:12px" }, `${S.levels.length > 1 ? `Gesamt in Ebene ${S.fsLevel + 1}` : "Gesamt im Tresor"}: ${fmtSize(S.total)} · Doppelklick öffnet. ` + (APP.web
+        ? "„Öffnen“ zeigt die Datei in einem neuen Tab (nur im Arbeitsspeicher); „Exportieren“ speichert sie entschlüsselt in einen Ordner."
+        : "„Öffnen“ legt eine temporäre Kopie an, die beim Sperren gelöscht wird; „Exportieren“ ist sicherer."))));
 }
 listen("fs-progress", (p) => {
   const l = document.getElementById("fslabel"), b = document.getElementById("fsbar");
@@ -698,8 +706,24 @@ listen("fs-progress", (p) => {
   if (b && p.total) b.style.width = Math.max(3, p.done / p.total * 100) + "%";
 });
 
+// Browser-Version, gestartet über Start.html auf dem Stick: erst den Stick-Ordner wählen lassen.
+function renderLauncher(error) {
+  mount(h("div", { class: "wrap intro" },
+    h("h1", { style: "font-size:32px;margin-top:20px" }, "Rätsel-Stick"),
+    h("div", { class: "panel" },
+      h("p", {}, "Damit sich das Rätsel öffnen kann, braucht der Browser einmal Zugriff auf den Stick."),
+      h("p", { class: "muted" }, "Klicke auf „Stick öffnen“ und wähle den Stick bzw. den Ordner, in dem diese Datei (Start.html) liegt. Bestätige dann „Dateien bearbeiten“."),
+      error ? msg("err", error) : null,
+      h("button", { class: "primary", style: "font-size:17px;padding:12px 26px", onclick: async () => {
+        try { const p = await invoke("pick_folder"); if (!p) return; await invoke("open_stick", { path: p }); startStick(); }
+        catch (e) { renderLauncher(errText(e)); }
+      } }, "Stick öffnen")),
+    h("p", { style: "margin-top:24px" }, h("button", { class: "link small", onclick: () => renderCreator() }, "Stattdessen einen neuen Rätsel-Stick erstellen"))));
+}
+
 // ---------- Start ----------
 (async () => {
   const info = await invoke("app_info");
-  if (info.mode === "stick") startStick(); else renderCreator();
+  APP.web = !!info.web;
+  if (info.mode === "stick") startStick(); else if (info.mode === "launcher") renderLauncher(); else renderCreator();
 })();

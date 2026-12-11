@@ -184,8 +184,12 @@ impl Header {
     }
 
     pub fn load(vault_dir: &Path) -> Result<Header> {
-        let data = std::fs::read(vault_dir.join(HEADER_FILE))?;
-        let h: Header = serde_json::from_slice(&data)?;
+        Header::from_json(&std::fs::read(vault_dir.join(HEADER_FILE))?)
+    }
+
+    /// Header aus dem Inhalt von `header.json`.
+    pub fn from_json(data: &[u8]) -> Result<Header> {
+        let h: Header = serde_json::from_slice(data)?;
         if h.format != FORMAT {
             return Err(Error::Format(format!("unbekanntes Format {}", h.format)));
         }
@@ -196,8 +200,12 @@ impl Header {
     }
 
     pub fn save(&self, vault_dir: &Path) -> Result<()> {
-        let data = serde_json::to_vec_pretty(self)?;
-        crate::vault::atomic_write(&vault_dir.join(HEADER_FILE), &data)
+        crate::vault::atomic_write(&vault_dir.join(HEADER_FILE), &self.to_json()?)
+    }
+
+    /// Inhalt von `header.json`.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec_pretty(self)?)
     }
 }
 

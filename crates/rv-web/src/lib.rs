@@ -1,0 +1,895 @@
+//! riddle-vault im Browser.
+//!
+//! Dieser Teil läuft als WebAssembly in einem Web Worker. Er rechnet nur: Schlüssel,
+//! Rätsel, Index und Blöcke ver-/entschlüsseln. Alles Lesen und Schreiben auf dem Stick
+//! erledigt die Browser-Seite (File System Access API) und reicht die Bytes herein.
+//! Das Dateiformat ist identisch mit der Desktop-App.
+
+use rv_core::crypto::{random_array, SecretKey};
+use rv_core::vault::{BlobOpener, BlobSealer, VaultCore};
+use rv_core::{EntryKind, Header, KdfParams, RecoveryCode, SlotKind};
+use rv_riddle::attempts::{self, AttemptState, Counter};
+use rv_riddle::{
+    answer_would_match, build_levels, combine, estimate_levels, estimate_strength, public_of,
+    question_keys, unlock_level, AnswerMode, AttemptPolicy, BuildOptions, Input, LevelResult,
+    Solution, StationKind, StationSpec, Thesaurus,
+};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use wasm_bindgen::prelude::*;
+
+type R<T> = Result<T, JsValue>;
+
+fn jerr<E: std::fmt::Display>(e: E) -> JsValue {
+    JsValue::from_str(&e.to_string())
+}
+
+fn to_js<T: Serialize>(v: &T) -> R<JsValue> {
+    v.serialize(
+        &serde_wasm_bindgen::Serializer::new()
+            .serialize_maps_as_objects(true)
+            .serialize_missing_as_null(true),
+    )
+    .map_err(jerr)
+}
+
+fn from_js<T: for<'de> Deserialize<'de>>(v: JsValue) -> R<T> {
+    serde_wasm_bindgen::from_value(v).map_err(jerr)
+}
+
+#[derive(Default)]
+struct State {
+    thesaurus: Option<Thesaurus>,
+    /// Header + Index je Ebene des geöffneten Sticks (Rohbytes).
+    levels: Vec<LevelFiles>,
+    vaults: Vec<Option<VaultCore>>,
+    known: Vec<SecretKey>,
+    sealers: HashMap<u32, (usize, String, BlobSealer)>,
+    openers: HashMap<u32, BlobOpener>,
+    next_handle: u32,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct LevelFiles {
+    #[serde(with = "serde_bytes_vec")]
+    header: Vec<u8>,
+    #[serde(with = "serde_bytes_vec")]
+    index: Vec<u8>,
+}
+
+/// Uint8Array <-> Vec<u8> über serde-wasm-bindgen (kommt als Zahlenfolge oder Bytes an).
+mod serde_bytes_vec {
+    use serde::{Deserialize, Deserializer};
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum B {
+            Bytes(serde_bytes::ByteBuf),
+            Seq(Vec<u8>),
+        }
+        Ok(match B::deserialize(d)? {
+            B::Bytes(b) => b.into_vec(),
+            B::Seq(v) => v,
+        })
+    }
+}
+
+thread_local! {
+    static ST: RefCell<State> = RefCell::new(State::default());
+}
+
+fn with<T>(f: impl FnOnce(&mut State) -> R<T>) -> R<T> {
+    ST.with(|s| f(&mut s.borrow_mut()))
+}
+
+fn thesaurus(st: &State) -> R<&Thesaurus> {
+    st.thesaurus
+        .as_ref()
+        .ok_or_else(|| jerr("Thesaurus noch nicht geladen"))
+}
+
+// ---------------------------------------------------------------- Allgemein
+
+#[wasm_bindgen]
+pub fn load_thesaurus(text: &str) -> usize {
+    let t = Thesaurus::from_text(text);
+    let n = t.len();
+    ST.with(|s| s.borrow_mut().thesaurus = Some(t));
+    n
+}
+
+#[wasm_bindgen]
+pub fn version() -> String {
+    env!("CARGO_PKG_VERSION").into()
+}
+
+// ---------------------------------------------------------------- Ersteller
+
+#[derive(Serialize)]
+struct SynsetInfo {
+    key: String,
+    members: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ConceptInfo {
+    words: Vec<String>,
+    exact_key: Option<String>,
+    synsets: Vec<SynsetInfo>,
+}
+
+#[wasm_bindgen]
+pub fn lookup_concept(concept: &str) -> R<JsValue> {
+    with(|st| {
+        let t = thesaurus(st)?;
+        to_js(&ConceptInfo {
+            words: rv_riddle::normalize::content_tokens(concept),
+            exact_key: question_keys(concept, AnswerMode::Exact, t)
+                .into_iter()
+                .next(),
+            synsets: t
+                .synsets_for(concept)
+                .into_iter()
+                .map(|s| SynsetInfo {
+                    key: s.key.clone(),
+                    members: s.members.clone(),
+                })
+                .collect(),
+        })
+    })
+}
+
+#[wasm_bindgen]
+pub fn test_answer(mode: JsValue, words: u8, keys: JsValue, text: &str) -> R<bool> {
+    let mode: AnswerMode = from_js(mode)?;
+    let keys: Vec<String> = from_js(keys)?;
+    with(|st| {
+        let kind = StationKind::Question {
+            text: String::new(),
+            mode,
+            words,
+        };
+        Ok(answer_would_match(&kind, &keys, text, thesaurus(st)?))
+    })
+}
+
+#[wasm_bindgen]
+pub fn analyze_answer(text: &str) -> R<JsValue> {
+    to_js(&rv_riddle::normalize::content_tokens(text))
+}
+
+/// Station, wie die Oberfläche sie schickt. Bilder sind hier schon Dateinamen in `riddle/`.
+#[derive(Deserialize, Clone)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StationReq {
+    ImageSequence {
+        images: Vec<String>,
+        pick: usize,
+        ordered: bool,
+        #[serde(default)]
+        solution: Vec<usize>,
+        #[serde(default)]
+        hint: String,
+    },
+    ImagePoint {
+        image: String,
+        cols: u32,
+        rows: u32,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(default)]
+        hint: String,
+    },
+    Question {
+        text: String,
+        mode: AnswerMode,
+        words: u8,
+        keys: Vec<String>,
+        #[serde(default)]
+        hint: String,
+    },
+}
+
+impl StationReq {
+    fn kind(&self) -> StationKind {
+        match self {
+            StationReq::ImageSequence {
+                images,
+                pick,
+                ordered,
+                ..
+            } => StationKind::ImageSequence {
+                images: images.clone(),
+                pick: *pick,
+                ordered: *ordered,
+            },
+            StationReq::ImagePoint {
+                image, cols, rows, ..
+            } => StationKind::ImagePoint {
+                image: image.clone(),
+                cols: *cols,
+                rows: *rows,
+            },
+            StationReq::Question {
+                text, mode, words, ..
+            } => StationKind::Question {
+                text: text.clone(),
+                mode: *mode,
+                words: *words,
+            },
+        }
+    }
+
+    fn spec(&self) -> StationSpec {
+        let (hint, solution) = match self {
+            StationReq::ImageSequence { solution, hint, .. } => {
+                (hint, Solution::ImageSequence(solution.clone()))
+            }
+            StationReq::ImagePoint { x, y, hint, .. } => {
+                (hint, Solution::ImagePoint { x: *x, y: *y })
+            }
+            StationReq::Question { keys, hint, .. } => (hint, Solution::Question(keys.clone())),
+        };
+        StationSpec {
+            kind: self.kind(),
+            hint: hint.clone(),
+            solution,
+        }
+    }
+
+    fn answers(&self) -> usize {
+        match self {
+            StationReq::Question { keys, .. } => keys.len().max(1),
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LevelStrength {
+    strangers_bits: f64,
+    strangers_rating: &'static str,
+    acquaintances_bits: f64,
+    acquaintances_rating: &'static str,
+}
+
+#[derive(Serialize)]
+struct StrengthInfo {
+    strangers_bits: f64,
+    strangers_rating: &'static str,
+    acquaintances_bits: f64,
+    acquaintances_rating: &'static str,
+    per_station: Vec<f64>,
+    levels: Vec<LevelStrength>,
+}
+
+#[wasm_bindgen]
+pub fn strength(stations: JsValue, levels: JsValue) -> R<JsValue> {
+    let stations: Vec<StationReq> = from_js(stations)?;
+    let levels: Option<Vec<usize>> = from_js(levels).unwrap_or(None);
+    let kinds: Vec<StationKind> = stations.iter().map(|s| s.kind()).collect();
+    let answers: Vec<usize> = stations.iter().map(|s| s.answers()).collect();
+    let a = estimate_strength(&kinds, &answers, 14.0);
+    let b = estimate_strength(&kinds, &answers, 7.0);
+    let ends = levels
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| vec![kinds.len()]);
+    let la = estimate_levels(&kinds, &answers, &ends, 14.0);
+    let lb = estimate_levels(&kinds, &answers, &ends, 7.0);
+    to_js(&StrengthInfo {
+        levels: la
+            .into_iter()
+            .zip(lb)
+            .map(|(x, y)| LevelStrength {
+                strangers_bits: x.total_bits,
+                strangers_rating: x.rating,
+                acquaintances_bits: y.total_bits,
+                acquaintances_rating: y.rating,
+            })
+            .collect(),
+        strangers_bits: a.total_bits,
+        strangers_rating: a.rating,
+        acquaintances_bits: b.total_bits,
+        acquaintances_rating: b.rating,
+        per_station: a.per_station,
+    })
+}
+
+#[derive(Deserialize)]
+struct BuildReq {
+    stations: Vec<StationReq>,
+    #[serde(default)]
+    attempts: Option<AttemptPolicy>,
+    #[serde(default)]
+    levels: Vec<usize>,
+}
+
+#[derive(Serialize)]
+struct OutFile {
+    path: String,
+    #[serde(with = "serde_bytes")]
+    data: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct BuildResult {
+    recovery_code: String,
+    /// Dateien relativ zum Stick (vault/header.json, vault/index.bin, vault-2/…)
+    files: Vec<OutFile>,
+    /// Ordner, die angelegt werden müssen
+    dirs: Vec<String>,
+}
+
+fn level_dir_name(k: usize) -> String {
+    if k == 0 {
+        "vault".into()
+    } else {
+        format!("vault-{}", k + 1)
+    }
+}
+
+/// Baut Rätsel und leere Tresore (wie `create_stick` der Desktop-App, ohne Dateizugriff).
+#[wasm_bindgen]
+pub fn build_vaults(req: JsValue) -> R<JsValue> {
+    let req: BuildReq = from_js(req)?;
+    if req.stations.is_empty() {
+        return Err(jerr("Mindestens eine Station ist nötig."));
+    }
+    if let Some(a) = &req.attempts {
+        if a.max == 0 || a.max > 999 {
+            return Err(jerr("Versuchsanzahl muss zwischen 1 und 999 liegen."));
+        }
+    }
+    let specs: Vec<StationSpec> = req.stations.iter().map(|s| s.spec()).collect();
+    let ends = if req.levels.is_empty() {
+        vec![specs.len()]
+    } else {
+        req.levels.clone()
+    };
+    let code = RecoveryCode::generate();
+    let masters: Vec<SecretKey> = ends.iter().map(|_| SecretKey::random()).collect();
+    let mut headers = Vec::new();
+    for m in &masters {
+        let mut h = Header::new();
+        h.set_slot(m, SlotKind::Recovery, code.secret(), KdfParams::RECOVERY)
+            .map_err(jerr)?;
+        headers.push(h);
+    }
+    let opts = BuildOptions {
+        attempts: req.attempts,
+        ..BuildOptions::default()
+    };
+    build_levels(&mut headers, &masters, &specs, &ends, opts).map_err(jerr)?;
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for (k, (h, m)) in headers.into_iter().zip(masters).enumerate() {
+        let d = level_dir_name(k);
+        let core = VaultCore::new(h, m).map_err(jerr)?;
+        files.push(OutFile {
+            path: format!("{d}/header.json"),
+            data: core.header().to_json().map_err(jerr)?,
+        });
+        files.push(OutFile {
+            path: format!("{d}/index.bin"),
+            data: core.index_bin().map_err(jerr)?,
+        });
+        dirs.push(format!("{d}/data"));
+    }
+    to_js(&BuildResult {
+        recovery_code: code.to_display(),
+        files,
+        dirs,
+    })
+}
+
+/// Zufälliger Dateiname für ein Rätselbild.
+#[wasm_bindgen]
+pub fn random_image_name() -> String {
+    format!("{}.jpg", hex::encode(random_array::<8>()))
+}
+
+// ---------------------------------------------------------------- Stick
+
+/// Übergibt Header und Index aller Ebenen des geöffneten Sticks. Sperrt alles.
+#[wasm_bindgen]
+pub fn stick_load(levels: JsValue) -> R<usize> {
+    let levels: Vec<LevelFiles> = from_js(levels)?;
+    with(|st| {
+        for l in &levels {
+            Header::from_json(&l.header).map_err(jerr)?;
+        }
+        let n = levels.len();
+        st.levels = levels;
+        st.vaults = (0..n).map(|_| None).collect();
+        st.known.clear();
+        st.sealers.clear();
+        st.openers.clear();
+        Ok(n)
+    })
+}
+
+#[wasm_bindgen]
+pub fn stick_lock() {
+    ST.with(|s| {
+        let mut st = s.borrow_mut();
+        let n = st.levels.len();
+        st.vaults = (0..n).map(|_| None).collect();
+        st.known.clear();
+        st.sealers.clear();
+        st.openers.clear();
+    })
+}
+
+fn header_of(st: &State, level: usize) -> R<Header> {
+    let l = st.levels.get(level).ok_or_else(|| jerr("Ebene fehlt"))?;
+    Header::from_json(&l.header).map_err(jerr)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StationView {
+    ImageSequence {
+        images: Vec<String>,
+        pick: usize,
+        ordered: bool,
+        hint: String,
+    },
+    ImagePoint {
+        image: String,
+        cols: u32,
+        rows: u32,
+        hint: String,
+    },
+    Question {
+        text: String,
+        words: u8,
+        hint: String,
+    },
+}
+
+#[derive(Serialize)]
+struct RiddleView {
+    stations: Vec<StationView>,
+    levels: Vec<usize>,
+}
+
+/// Öffentliche Rätseldaten. Bilder als Dateinamen in `riddle/` (die Browser-Seite lädt sie).
+#[wasm_bindgen]
+pub fn stick_riddle() -> R<JsValue> {
+    with(|st| {
+        let public = public_of(&header_of(st, 0)?).map_err(jerr)?;
+        let file = |n: &str| n.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+        let stations = public
+            .stations
+            .iter()
+            .map(|s| match &s.kind {
+                StationKind::ImageSequence {
+                    images,
+                    pick,
+                    ordered,
+                } => StationView::ImageSequence {
+                    images: images.iter().map(|i| file(i)).collect(),
+                    pick: *pick,
+                    ordered: *ordered,
+                    hint: s.hint.clone(),
+                },
+                StationKind::ImagePoint { image, cols, rows } => StationView::ImagePoint {
+                    image: file(image),
+                    cols: *cols,
+                    rows: *rows,
+                    hint: s.hint.clone(),
+                },
+                StationKind::Question { text, words, .. } => StationView::Question {
+                    text: text.clone(),
+                    words: *words,
+                    hint: s.hint.clone(),
+                },
+            })
+            .collect();
+        to_js(&RiddleView {
+            stations,
+            levels: public.level_ends(),
+        })
+    })
+}
+
+fn counter(bytes: &JsValue) -> Counter {
+    let v: Option<Vec<u8>> = if bytes.is_null() || bytes.is_undefined() {
+        None
+    } else {
+        Some(js_sys::Uint8Array::new(bytes).to_vec())
+    };
+    Counter::from_bytes(v.as_deref())
+}
+
+/// Zustand des Versuchszählers. `attempts` = Inhalt von vault/attempts.json oder null.
+#[wasm_bindgen]
+pub fn stick_attempts(attempts: JsValue) -> R<JsValue> {
+    with(|st| to_js(&attempts::state_of(&counter(&attempts), &header_of(st, 0)?)))
+}
+
+/// Vor einem Versuch: neuer Zählerinhalt zum Speichern, oder null wenn kein Versuch erlaubt.
+#[wasm_bindgen]
+pub fn attempts_begin(attempts: JsValue) -> R<JsValue> {
+    with(|st| {
+        let mut c = counter(&attempts);
+        Ok(match attempts::state_of(&c, &header_of(st, 0)?) {
+            AttemptState::Unlimited => js_sys::Uint8Array::from(&c.to_bytes()[..]).into(),
+            AttemptState::Remaining { .. } => {
+                c.used += 1;
+                js_sys::Uint8Array::from(&c.to_bytes()[..]).into()
+            }
+            _ => JsValue::NULL,
+        })
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum InputReq {
+    ImageSequence { selection: Vec<usize> },
+    ImagePoint { x: f32, y: f32 },
+    Question { text: String },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+enum UnlockReply {
+    Unlocked,
+    Failed {
+        attempts: AttemptState,
+        /// Neuer Inhalt von vault/header.json, falls der Rätsel-Slot gelöscht wurde.
+        #[serde(with = "serde_bytes", skip_serializing_if = "Vec::is_empty")]
+        new_header: Vec<u8>,
+    },
+    TooMany {
+        combinations: usize,
+    },
+    NoAttemptsLeft {
+        attempts: AttemptState,
+    },
+}
+
+/// Entsperrt Ebene `level`. Der Versuch muss vorher mit [`attempts_begin`] gezählt und
+/// gespeichert sein; `attempts` ist der Zählerstand danach. Bei `too_many` wurde kein Versuch
+/// verbraucht (die Browser-Seite stellt den alten Zähler wieder her).
+#[wasm_bindgen]
+pub fn stick_unlock(
+    level: usize,
+    inputs: JsValue,
+    attempts: JsValue,
+    progress: &js_sys::Function,
+) -> R<JsValue> {
+    let inputs: Vec<InputReq> = from_js(inputs)?;
+    let inputs: Vec<Input> = inputs
+        .into_iter()
+        .map(|i| match i {
+            InputReq::ImageSequence { selection } => Input::ImageSequence(selection),
+            InputReq::ImagePoint { x, y } => Input::ImagePoint { x, y },
+            InputReq::Question { text } => Input::Question(text),
+        })
+        .collect();
+    let c = counter(&attempts);
+    with(|st| {
+        let mut base = header_of(st, 0)?;
+        let header = header_of(st, level)?;
+        if !base.has_slot(SlotKind::Riddle) {
+            return to_js(&UnlockReply::NoAttemptsLeft {
+                attempts: AttemptState::Wiped,
+            });
+        }
+        let known = st.known.clone();
+        let res = unlock_level(
+            &header,
+            level,
+            &known,
+            &inputs,
+            thesaurus(st)?,
+            &mut |done, total| {
+                let _ = progress.call2(
+                    &JsValue::NULL,
+                    &JsValue::from(done as u32),
+                    &JsValue::from(total as u32),
+                );
+            },
+            &mut || true,
+        )
+        .map_err(jerr)?;
+        match res {
+            LevelResult::Unlocked { master, secrets } => {
+                let idx = st.levels[level].index.clone();
+                st.vaults[level] = Some(VaultCore::open(header, master, &idx).map_err(jerr)?);
+                // Niedrigere Ebenen gleich mit öffnen.
+                let ends = public_of(&base).map_err(jerr)?.level_ends();
+                for (j, &end) in ends.iter().enumerate().take(level) {
+                    if st.vaults[j].is_some() {
+                        continue;
+                    }
+                    let h = header_of(st, j)?;
+                    let refs: Vec<&SecretKey> = secrets[..end].iter().collect();
+                    let m = h.unlock(SlotKind::Riddle, &combine(&refs)).map_err(jerr)?;
+                    let idx = st.levels[j].index.clone();
+                    st.vaults[j] = Some(VaultCore::open(h, m, &idx).map_err(jerr)?);
+                }
+                st.known = secrets;
+                to_js(&UnlockReply::Unlocked)
+            }
+            LevelResult::Failed { .. } => {
+                let (state, changed) = attempts::after_failure_of(&c, &mut base);
+                let new_header = if changed {
+                    let j = base.to_json().map_err(jerr)?;
+                    st.levels[0].header = j.clone();
+                    j
+                } else {
+                    Vec::new()
+                };
+                to_js(&UnlockReply::Failed {
+                    attempts: state,
+                    new_header,
+                })
+            }
+            LevelResult::TooManyCombinations { combinations } => {
+                to_js(&UnlockReply::TooMany { combinations })
+            }
+            LevelResult::Refused => to_js(&UnlockReply::NoAttemptsLeft {
+                attempts: attempts::state_of(&c, &base),
+            }),
+        }
+    })
+}
+
+/// Notfall-Code: öffnet alle Ebenen. `false` = falscher Code.
+#[wasm_bindgen]
+pub fn stick_unlock_recovery(code: &str) -> R<bool> {
+    let code = RecoveryCode::parse(code)
+        .map_err(|_| jerr("Der Notfall-Code ist ungültig (Tippfehler?)."))?;
+    with(|st| {
+        let mut opened = Vec::new();
+        for (k, l) in st.levels.iter().enumerate() {
+            let h = header_of(st, k)?;
+            match h.unlock(SlotKind::Recovery, code.secret()) {
+                Ok(m) => opened.push(VaultCore::open(h, m, &l.index).map_err(jerr)?),
+                Err(rv_core::Error::WrongKey) => return Ok(false),
+                Err(e) => return Err(jerr(e)),
+            }
+        }
+        st.vaults = opened.into_iter().map(Some).collect();
+        st.known.clear();
+        Ok(true)
+    })
+}
+
+#[wasm_bindgen]
+pub fn stick_levels() -> R<JsValue> {
+    with(|st| to_js(&st.vaults.iter().map(|v| v.is_some()).collect::<Vec<_>>()))
+}
+
+// ---------------------------------------------------------------- Datei-Browser
+
+fn vault(st: &mut State, level: usize) -> R<&mut VaultCore> {
+    st.vaults
+        .get_mut(level)
+        .and_then(|v| v.as_mut())
+        .ok_or_else(|| jerr("Diese Ebene ist gesperrt"))
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir == "/" || dir.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("{}/{name}", dir.trim_end_matches('/'))
+    }
+}
+
+#[derive(Serialize)]
+struct FileEntry {
+    name: String,
+    path: String,
+    is_dir: bool,
+    size: u64,
+    modified: u64,
+}
+
+#[wasm_bindgen]
+pub fn fs_list(level: usize, dir: &str) -> R<JsValue> {
+    with(|st| {
+        let v = vault(st, level)?;
+        let out: Vec<FileEntry> = v
+            .list(dir)
+            .map_err(jerr)?
+            .into_iter()
+            .map(|(name, e)| FileEntry {
+                path: join(dir, &name),
+                name,
+                is_dir: e.kind == EntryKind::Dir,
+                size: e.size,
+                modified: e.modified,
+            })
+            .collect();
+        to_js(&out)
+    })
+}
+
+#[derive(Serialize)]
+struct Stat {
+    is_dir: bool,
+    size: u64,
+}
+
+/// `null`, wenn es den Pfad nicht gibt.
+#[wasm_bindgen]
+pub fn fs_stat(level: usize, path: &str) -> R<JsValue> {
+    with(|st| match vault(st, level)?.stat(path) {
+        Ok(e) => to_js(&Stat {
+            is_dir: e.kind == EntryKind::Dir,
+            size: e.size,
+        }),
+        Err(_) => Ok(JsValue::NULL),
+    })
+}
+
+#[wasm_bindgen]
+pub fn fs_total_size(level: usize) -> R<f64> {
+    with(|st| Ok(vault(st, level)?.total_size() as f64))
+}
+
+/// Ergebnis einer Änderung: neuer Index zum Speichern und freigewordene Blobs.
+#[derive(Serialize)]
+struct Change {
+    #[serde(with = "serde_bytes")]
+    index: Vec<u8>,
+    drop_blobs: Vec<String>,
+}
+
+fn change(st: &mut State, level: usize, drop_blobs: Vec<String>) -> R<JsValue> {
+    let index = vault(st, level)?.index_bin().map_err(jerr)?;
+    st.levels[level].index = index.clone();
+    to_js(&Change { index, drop_blobs })
+}
+
+#[wasm_bindgen]
+pub fn fs_mkdir(level: usize, path: &str) -> R<JsValue> {
+    with(|st| {
+        vault(st, level)?.mkdir(path).map_err(jerr)?;
+        change(st, level, vec![])
+    })
+}
+
+#[wasm_bindgen]
+pub fn fs_rename(level: usize, from: &str, to: &str) -> R<JsValue> {
+    with(|st| {
+        vault(st, level)?.rename(from, to).map_err(jerr)?;
+        change(st, level, vec![])
+    })
+}
+
+#[wasm_bindgen]
+pub fn fs_remove(level: usize, paths: JsValue) -> R<JsValue> {
+    let paths: Vec<String> = from_js(paths)?;
+    with(|st| {
+        let mut blobs = Vec::new();
+        for p in &paths {
+            blobs.extend(vault(st, level)?.remove(p).map_err(jerr)?);
+        }
+        change(st, level, blobs)
+    })
+}
+
+#[derive(Serialize)]
+struct WriteStart {
+    handle: u32,
+    blob: String,
+    #[serde(with = "serde_bytes")]
+    header: Vec<u8>,
+    chunk_size: usize,
+}
+
+/// Beginnt eine neue Datei. Danach `fs_write_chunk` je Block, dann `fs_write_commit`.
+#[wasm_bindgen]
+pub fn fs_write_begin(level: usize, path: &str) -> R<JsValue> {
+    with(|st| {
+        let sealer = vault(st, level)?.begin_file(path).map_err(jerr)?;
+        st.next_handle += 1;
+        let h = st.next_handle;
+        let out = WriteStart {
+            handle: h,
+            blob: sealer.id().to_string(),
+            header: sealer.header_bytes(),
+            chunk_size: rv_core::vault::CHUNK_SIZE,
+        };
+        st.sealers.insert(h, (level, path.to_string(), sealer));
+        to_js(&out)
+    })
+}
+
+#[wasm_bindgen]
+pub fn fs_write_chunk(handle: u32, data: &[u8], last: bool) -> R<Vec<u8>> {
+    with(|st| {
+        let (_, _, s) = st
+            .sealers
+            .get_mut(&handle)
+            .ok_or_else(|| jerr("Schreibvorgang unbekannt"))?;
+        s.seal_chunk(data, last).map_err(jerr)
+    })
+}
+
+/// Trägt die fertige Datei ein. Gibt den neuen Index und ggf. den ersetzten Blob zurück.
+#[wasm_bindgen]
+pub fn fs_write_commit(handle: u32, size: f64) -> R<JsValue> {
+    with(|st| {
+        let (level, path, s) = st
+            .sealers
+            .remove(&handle)
+            .ok_or_else(|| jerr("Schreibvorgang unbekannt"))?;
+        let old = vault(st, level)?
+            .commit_file(&path, &s, size as u64)
+            .map_err(jerr)?;
+        change(st, level, old.into_iter().collect())
+    })
+}
+
+#[wasm_bindgen]
+pub fn fs_write_abort(handle: u32) {
+    ST.with(|s| {
+        s.borrow_mut().sealers.remove(&handle);
+    })
+}
+
+#[derive(Serialize)]
+struct ReadStart {
+    handle: u32,
+    blob: String,
+    size: f64,
+    header_len: usize,
+}
+
+/// Beginnt das Lesen einer Datei. Danach `fs_read_header` mit den ersten `header_len` Byte
+/// des Blobs, dann `fs_read_chunk` je Block.
+#[wasm_bindgen]
+pub fn fs_read_begin(level: usize, path: &str) -> R<JsValue> {
+    with(|st| {
+        let (id, size, opener) = vault(st, level)?.open_file(path).map_err(jerr)?;
+        st.next_handle += 1;
+        let h = st.next_handle;
+        st.openers.insert(h, opener);
+        to_js(&ReadStart {
+            handle: h,
+            blob: id,
+            size: size as f64,
+            header_len: BlobOpener::HEADER_LEN,
+        })
+    })
+}
+
+/// Gibt die Länge eines vollen verschlüsselten Blocks zurück.
+#[wasm_bindgen]
+pub fn fs_read_header(handle: u32, hdr: &[u8]) -> R<usize> {
+    with(|st| {
+        st.openers
+            .get_mut(&handle)
+            .ok_or_else(|| jerr("Lesevorgang unbekannt"))?
+            .read_header(hdr)
+            .map_err(jerr)
+    })
+}
+
+#[wasm_bindgen]
+pub fn fs_read_chunk(handle: u32, ct: &[u8], counter: u32, last: bool) -> R<Vec<u8>> {
+    with(|st| {
+        st.openers
+            .get(&handle)
+            .ok_or_else(|| jerr("Lesevorgang unbekannt"))?
+            .open_chunk(ct, counter, last)
+            .map_err(jerr)
+    })
+}
+
+#[wasm_bindgen]
+pub fn fs_read_end(handle: u32) {
+    ST.with(|s| {
+        s.borrow_mut().openers.remove(&handle);
+    })
+}
