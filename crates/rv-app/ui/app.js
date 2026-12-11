@@ -139,10 +139,16 @@ function navButtons(canNext, nextLabel) {
 
 function renderCreator() {
   const views = [viewTarget, viewIntro, viewStations, viewStrength, viewWrite];
-  Promise.resolve(views[C.step]()).then((v) =>
+  // Innerhalb eines Schritts (z. B. Antwort hinzufügen) Scrollposition halten statt nach oben zu springen.
+  const keep = C.lastStep === C.step ? window.scrollY : null;
+  C.lastStep = C.step;
+  Promise.resolve(views[C.step]()).then((v) => {
     mount(h("div", { class: "wrap" },
       h("div", { class: "row spread" }, h("h1", {}, "riddle-vault"), h("span", { class: "muted small" }, "Rätsel-Stick erstellen")),
-      stepsBar(), v)));
+      stepsBar(), v));
+    if (keep !== null) window.scrollTo(0, keep);
+    if (C.focusAdd != null) { document.querySelector(`[data-add="${C.focusAdd}"]`)?.focus({ preventScroll: true }); C.focusAdd = null; }
+  });
 }
 
 // --- Schritt 1: Ziel ---
@@ -257,18 +263,21 @@ async function stationEditor(st, idx) {
   st.answers.forEach((a, i) => {
     const inf = infos[i];
     a.words = inf.words.length;
-    if (st.mode === "synonyms" && inf.words.length === 1 && inf.synsets.length) {
+    // Eigene Synonyme (weitere Antworten) zählen standardmäßig nur als das Wort selbst,
+    // sonst würde z. B. „Trabbi“ still die ganze Thesaurus-Gruppe („Pappe“, „Gehhilfe“ …) mitbringen.
+    if (st.mode === "synonyms" && inf.words.length === 1 && inf.synsets.length && !a.own) {
       if (!inf.synsets.some((x) => x.key === a.key)) a.key = inf.synsets[0].key;
     } else a.key = inf.exact_key;
   });
   st.words = Math.max(0, ...st.answers.map((a) => a.words));
   const keys = () => st.answers.map((a) => a.key).filter(Boolean);
 
-  const addInput = h("input", { type: "text", placeholder: st.answers.length ? "weitere Antwort oder eigenes Synonym, z. B. Rügen" : "z. B. Ostsee" });
+  const addInput = h("input", { type: "text", "data-add": idx, placeholder: st.answers.length ? "weitere Antwort oder eigenes Synonym, z. B. Rügen" : "z. B. Ostsee" });
   const addAnswer = () => {
     const v = addInput.value.trim();
     if (!v || st.answers.some((a) => a.concept.toLowerCase() === v.toLowerCase())) return;
-    st.answers.push({ concept: v, key: null, words: 0 });
+    st.answers.push({ concept: v, key: null, words: 0, own: st.answers.length > 0 });
+    C.focusAdd = idx;
     rerender();
   };
   addInput.addEventListener("keydown", (e) => { if (e.key === "Enter") addAnswer(); });
@@ -281,23 +290,39 @@ async function stationEditor(st, idx) {
         h("span", { class: "chip" + (bad ? " bad" : " ok") }, a.concept),
         bad ? h("span", { class: "small", style: "color:var(--bad)" }, bad) : h("span", { class: "muted small" }, "erkannt: " + inf.words.join(" + ")),
         st.mode === "synonyms" && inf.words.length === 1 && inf.synsets.length > 0
-          ? h("select", { style: "width:auto;max-width:420px", onchange: (e) => { a.key = e.target.value; rerender(); } },
-              inf.synsets.map((sy) => h("option", { value: sy.key, selected: sy.key === a.key }, "Synonyme: " + sy.members.slice(0, 6).join(", "))))
-          : st.mode === "synonyms" && inf.words.length === 1 ? h("span", { class: "muted small" }, "(keine Thesaurus-Synonyme)") : null,
+          ? h("select", { style: "width:auto;max-width:420px", onchange: (e) => {
+                if (e.target.value === "") a.own = true; else { a.own = false; a.key = e.target.value; }
+                rerender();
+              } },
+              h("option", { value: "", selected: !!a.own }, "nur dieses Wort (ohne Thesaurus)"),
+              inf.synsets.map((sy) => h("option", { value: sy.key, selected: !a.own && sy.key === a.key }, "Synonyme: " + sy.members.slice(0, 6).join(", "))))
+          : st.mode === "synonyms" && inf.words.length >= 1 ? h("span", { class: "muted small" }, "(nicht im Thesaurus: zählt nur dieses Wort)") : null,
         h("span", { class: "grow" }),
         h("button", { class: "x", title: "entfernen", onclick: () => { st.answers.splice(i, 1); rerender(); } }, "×")));
   });
 
+  // Antwort testen: Text bleibt beim Neuzeichnen erhalten, Ergebnis zeigt, welche Antwort passt.
   const testOut = h("div", { class: "chips" });
-  const test = h("input", { type: "text", placeholder: "Testsatz, z. B. „Ich glaube, an der Ostsee“" });
-  test.addEventListener("input", async () => {
-    if (!keys().length || !test.value.trim()) { testOut.replaceChildren(); return; }
-    const [ok, ws] = await Promise.all([
-      invoke("test_answer", { mode: st.mode, words: Math.max(1, st.words), keys: keys(), text: test.value }),
-      invoke("analyze_answer", { text: test.value })]);
-    testOut.replaceChildren(h("span", { class: "chip " + (ok ? "ok" : "bad") }, ok ? "würde akzeptiert" : "würde NICHT akzeptiert"),
-      ...ws.map((w) => h("span", { class: "chip" }, w)));
-  });
+  const test = h("input", { type: "text", value: st.testText || "", placeholder: "Testsatz, z. B. „Ich glaube, an der Ostsee“" });
+  let testSeq = 0;
+  const runTest = async () => {
+    const text = test.value, seq = ++testSeq;
+    st.testText = text;
+    const valid = st.answers.filter((a) => a.key);
+    if (!valid.length || !text.trim()) { testOut.replaceChildren(text.trim() ? h("span", { class: "chip bad" }, "Erst eine richtige Antwort eintragen") : ""); return; }
+    const words = Math.max(1, st.words);
+    const [hits, ws] = await Promise.all([
+      Promise.all(valid.map((a) => invoke("test_answer", { mode: st.mode, words, keys: [a.key], text }))),
+      invoke("analyze_answer", { text })]);
+    if (seq !== testSeq) return; // veraltete Antwort, inzwischen weitergetippt
+    const matched = valid.filter((_, i) => hits[i]).map((a) => a.concept);
+    testOut.replaceChildren(...[
+      h("span", { class: "chip " + (matched.length ? "ok" : "bad") }, matched.length ? "würde akzeptiert" : "würde NICHT akzeptiert"),
+      matched.length ? h("span", { class: "muted small" }, "passt zu: " + matched.join(", ")) : null,
+      ...ws.map((w) => h("span", { class: "chip" }, w))].filter(Boolean));
+  };
+  test.addEventListener("input", runTest);
+  if (st.testText) runTest();
 
   const multi = st.answers.length > 1;
   box.append(

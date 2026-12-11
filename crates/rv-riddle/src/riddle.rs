@@ -262,33 +262,44 @@ pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> V
         }
         (StationKind::Question { mode, words, .. }, Input::Question(text)) => {
             let w = content_words(text);
-            let mut units: Vec<String> = w.clone();
-            if *words >= 2 {
+            let syn = *mode == AnswerMode::Synonyms;
+            // Einheiten (Wort, Paar, Dreier) mit Angabe, ob sie als ganze Antwort zählen
+            // (`stem:`) oder nur im Thesaurus nachgeschlagen werden. Thesaurus-Begriffe haben
+            // bis zu zwei Wörter ("Baltisches Meer" = "Ostsee"), deshalb im Synonym-Modus
+            // Paare immer nachschlagen, auch wenn die Antwort selbst nur ein Wort hat.
+            let mut units: Vec<(String, bool)> = w.iter().map(|x| (x.clone(), true)).collect();
+            if *words >= 2 || syn {
                 for i in 0..w.len() {
                     for j in i + 1..w.len() {
                         let mut pair = [w[i].clone(), w[j].clone()];
                         pair.sort();
-                        units.push(pair.join(" "));
+                        units.push((pair.join(" "), *words >= 2));
                         if *words >= 3 {
                             for k in j + 1..w.len() {
                                 let mut tri = [w[i].clone(), w[j].clone(), w[k].clone()];
                                 tri.sort();
-                                units.push(tri.join(" "));
+                                units.push((tri.join(" "), true));
                             }
                         }
                     }
                 }
             }
             let mut out: Vec<String> = Vec::new();
-            for u in units {
-                let keys = match mode {
-                    AnswerMode::Exact => vec![format!("stem:{u}")],
-                    AnswerMode::Synonyms => thesaurus.keys_for_canonical(&u),
-                };
-                for k in keys {
-                    if !out.contains(&k) {
-                        out.push(k);
+            let mut push = |k: String| {
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            };
+            for (u, whole) in units {
+                // Im Synonym-Modus zuerst die Thesaurus-Gruppen, dann das Wort selbst:
+                // eigene Synonyme ohne Thesaurus-Eintrag sind als `stem:` hinterlegt.
+                if syn {
+                    for k in thesaurus.keys_for_canonical(&u) {
+                        push(k);
                     }
+                }
+                if whole {
+                    push(format!("stem:{u}"));
                 }
             }
             out
