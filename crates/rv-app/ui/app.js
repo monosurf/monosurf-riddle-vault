@@ -415,8 +415,8 @@ function formatNote() {
   return h("div", { class: "msg info" },
     h("strong", {}, "Schutz vor Formatieren: "),
     "Formatieren lässt sich per Software nicht verhindern. Wer den Stick formatiert, kommt nicht an die Daten, zerstört sie aber. ",
-    "Empfehlung: einen Stick mit Hardware-Schreibschutzschalter verwenden und eine Sicherungskopie des kompletten Stick-Inhalts ",
-    "(alles bleibt verschlüsselt) an einem zweiten Ort aufbewahren. Nach dem Hinzufügen neuer Dateien die Kopie erneuern.");
+    "Empfehlung: einen Stick mit Hardware-Schreibschutzschalter verwenden. ",
+    "Optional: eine Kopie des Stick-Inhalts (bleibt verschlüsselt) an einem zweiten Ort aufbewahren.");
 }
 
 function viewWrite() {
