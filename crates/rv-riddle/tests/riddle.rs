@@ -537,3 +537,55 @@ fn invalid_levels_rejected() {
         );
     }
 }
+
+/// Eigene Synonyme im Synonym-Modus: Wörter ohne Thesaurus-Eintrag (UI legt `stem:`-Schlüssel an)
+/// und mehrteilige Thesaurus-Synonyme ("Baltisches Meer" für "Ostsee") müssen passen.
+#[test]
+fn own_synonyms_in_synonym_mode() {
+    let t = Thesaurus::from_text(THES);
+    let kind = StationKind::Question {
+        text: "?".into(),
+        mode: AnswerMode::Synonyms,
+        words: 1,
+    };
+    let syn = question_keys("Auto", AnswerMode::Synonyms, &t)[0].clone();
+    let own = question_keys("Trabbi", AnswerMode::Exact, &t)[0].clone();
+    let keys = [syn, own];
+    assert!(answer_would_match(&kind, &keys, "mit dem Wagen", &t));
+    assert!(answer_would_match(&kind, &keys, "Mit unserem Trabbi", &t));
+    assert!(!answer_would_match(&kind, &keys, "mit dem Zug", &t));
+
+    let ost = question_keys("Ostsee", AnswerMode::Synonyms, &t)[0].clone();
+    assert!(answer_would_match(
+        &kind,
+        &[ost.clone()],
+        "an der Ostsee",
+        &t
+    ));
+    assert!(answer_would_match(&kind, &[ost], "am Baltischen Meer", &t));
+}
+
+/// Gleiches mit echtem Entsperren (Krypto), damit Ersteller-Test und Stick übereinstimmen.
+#[test]
+fn own_synonym_unlocks_vault() {
+    let t = Thesaurus::from_text(THES);
+    let master = SecretKey::random();
+    let mut h = Header::new();
+    let specs = vec![StationSpec {
+        kind: StationKind::Question {
+            text: "Womit?".into(),
+            mode: AnswerMode::Synonyms,
+            words: 1,
+        },
+        hint: String::new(),
+        solution: Solution::Question(vec![
+            question_keys("Auto", AnswerMode::Synonyms, &t)[0].clone(),
+            question_keys("Trabbi", AnswerMode::Exact, &t)[0].clone(),
+        ]),
+    }];
+    build(&mut h, &master, &specs, BuildOptions::for_tests()).unwrap();
+    for (txt, ok) in [("unser Trabbi", true), ("Pkw", true), ("Fahrrad", false)] {
+        let got = try_unlock(&h, &t, &[Input::Question(txt.into())]).is_some();
+        assert_eq!(got, ok, "{txt}");
+    }
+}
