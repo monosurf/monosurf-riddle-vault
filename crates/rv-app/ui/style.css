@@ -141,3 +141,4 @@ ul.coach li { margin: 4px 0; }
 .choice.on { background: var(--accent); color: var(--accent-text); border-color: transparent; font-weight: 600; }
 .img-circle { position: absolute; aspect-ratio: 1; transform: translate(-50%, -50%); border-radius: 50%; border: 2px solid #e5484d; background: rgba(229,72,77,.15); pointer-events: none; }
 .map-source { position: absolute; left: 8px; top: 8px; width: auto; font-size: 13px; padding: 4px 6px; }
+.clear-preview { max-height: 180px; overflow: auto; margin: 4px 0 8px; padding: 6px 6px 6px 24px; background: var(--panel2); border-radius: 8px; font-family: monospace; font-size: 13px; }

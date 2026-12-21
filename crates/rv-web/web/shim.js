@@ -273,14 +273,16 @@
       await ensurePermission(d);
       let entries = 0;
       for await (const _ of d.keys()) entries++;
-      return { free_bytes: null, has_vault: await isStick(d), entries, files: await countFiles(d), name: d.name };
+      const preview = [];
+      for await (const [n, e] of d.entries()) if (!SYSTEM_ENTRIES.includes(n)) preview.push(e.kind === "directory" ? n + "/" : n);
+      preview.sort();
+      return { free_bytes: null, has_vault: await isStick(d), entries, files: await countFiles(d), name: d.name, preview };
     },
 
-    // Leert einen alten Rätsel-Stick (kein sicheres Löschen). `files` muss zur aktuellen Dateizahl passen.
+    // Leert den Stick (kein sicheres Löschen). `files` muss zur aktuellen Dateizahl passen.
     async clear_target({ path, files }) {
       const d = lookup(path);
       await ensurePermission(d);
-      if (!(await isStick(d))) throw "Hier liegt kein Tresor. Leeren ist nur für alte Rätsel-Sticks gedacht.";
       const now = await countFiles(d);
       if (now !== files) throw "Der Inhalt hat sich geändert. Bitte den Stick neu wählen.";
       const names = [];

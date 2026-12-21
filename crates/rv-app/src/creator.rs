@@ -313,6 +313,8 @@ pub struct TargetInfo {
     files: usize,
     /// Anzeigename (Ordnername bzw. Laufwerk)
     name: String,
+    /// Einträge im Ordner (Vorschau für die Lösch-Bestätigung)
+    preview: Vec<String>,
 }
 
 /// Von Windows verwaltete Ordner im Laufwerksstamm: werden nie gelöscht.
@@ -329,6 +331,26 @@ fn count_files(dir: &Path) -> usize {
             _ => 1,
         })
         .sum()
+}
+
+fn preview_entries(p: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(p)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| !SYSTEM_ENTRIES.contains(&e.file_name().to_string_lossy().as_ref()))
+                .map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if e.path().is_dir() {
+                        n + "/"
+                    } else {
+                        n
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
 }
 
 fn display_name(p: &Path) -> String {
@@ -362,7 +384,24 @@ fn remove_all_in(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Leert einen Stick, auf dem schon ein Tresor liegt. Kein sicheres Löschen: Die Daten
+/// Ordner, die nie geleert werden: Benutzerordner (und alles darüber) und Systemlaufwerke.
+fn protected_dir(p: &Path) -> bool {
+    let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .and_then(|h| h.canonicalize().ok());
+    if home.is_some_and(|h| h.starts_with(&p)) {
+        return true;
+    }
+    p.parent().is_none()
+        && (p.join("Windows").is_dir()
+            || p.join("Program Files").is_dir()
+            || p.join("usr").is_dir()
+            || p.join("etc").is_dir())
+}
+
+/// Leert einen Stick (alle Dateien und Ordner). Kein sicheres Löschen: Die Daten
 /// bleiben auf dem Datenträger, bis sie überschrieben werden. `files` muss zur aktuellen
 /// Dateizahl passen (Schutz gegen versehentlich falsches Ziel).
 #[tauri::command]
@@ -371,9 +410,10 @@ pub fn clear_target(path: String, files: usize) -> CmdResult<usize> {
     if !p.is_dir() {
         return Err("Ordner nicht gefunden".into());
     }
-    if !is_stick_root(&p) {
+    if protected_dir(&p) {
         return Err(
-            "Hier liegt kein Tresor. Leeren ist nur für alte Rätsel-Sticks gedacht.".into(),
+            "Dieser Ordner sieht nicht nach einem USB-Stick aus (Benutzer- oder Systemordner). Leeren abgelehnt."
+                .into(),
         );
     }
     let now = count_files(&p);
@@ -397,6 +437,7 @@ pub fn inspect_target(path: String) -> CmdResult<TargetInfo> {
         entries,
         files: count_files(&p),
         name: display_name(&p),
+        preview: preview_entries(&p),
     })
 }
 
@@ -1024,7 +1065,22 @@ mod tests {
         assert!(clear_target(path.clone(), info.files + 1).is_err());
         assert_eq!(clear_target(path.clone(), info.files).unwrap(), info.files);
         assert_eq!(std::fs::read_dir(&stick).unwrap().count(), 0);
-        assert!(clear_target(path, 0).is_err()); // kein Tresor mehr
+        // Auch fremde Daten (ohne Tresor) lassen sich leeren
+        std::fs::write(stick.join("alt.txt"), b"x").unwrap();
+        std::fs::create_dir(stick.join("Fotos")).unwrap();
+        std::fs::write(stick.join("Fotos/a.jpg"), b"x").unwrap();
+        let info = inspect_target(path.clone()).unwrap();
+        assert!(!info.has_vault);
+        assert_eq!(info.preview, vec!["Fotos/", "alt.txt"]);
+        assert!(clear_target(path.clone(), 3).is_err());
+        assert_eq!(clear_target(path.clone(), 2).unwrap(), 2);
+        assert_eq!(std::fs::read_dir(&stick).unwrap().count(), 0);
+        // Benutzerordner und Systemwurzel gelten als geschützt (nur Prüfung, nichts wird gelöscht)
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap();
+        assert!(protected_dir(Path::new(&home)));
+        assert!(!protected_dir(&stick));
         create_stick_blocking(app.handle(), again).unwrap();
     }
 }

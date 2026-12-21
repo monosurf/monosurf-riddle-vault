@@ -297,8 +297,12 @@ function renderCreator() {
 async function clearTarget(info) {
   const inp = h("input", { type: "text", placeholder: "LEEREN", autocomplete: "off" });
   const ok = await modal("Stick leeren?", h("div", {},
-    h("p", {}, `Alle ${info.files} Dateien auf „${info.name}“ werden gelöscht, auch der alte Tresor mit allem Inhalt. Das lässt sich in der App nicht rückgängig machen.`),
-    msg("warn", "Kein sicheres Löschen: Auf USB-Sticks (FAT32/exFAT) lassen sich gelöschte Dateien mit Spezialprogrammen oft wiederherstellen. Der alte Tresor bleibt zwar verschlüsselt, aber wer ihn wiederherstellt, kann weiter raten. Wer das ausschließen will: Stick in Windows vollständig formatieren (ohne „Schnellformatierung“) oder mit diskpart „clean all“."),
+    h("p", {}, `Alle ${info.files} Dateien auf „${info.name}“ werden gelöscht${info.has_vault ? ", auch der alte Tresor mit allem Inhalt" : ""}. Das lässt sich in der App nicht rückgängig machen.`),
+    h("p", { class: "small muted" }, "Das liegt dort:"),
+    h("ul", { class: "clear-preview" }, (info.preview || []).slice(0, 12).map((n) => h("li", {}, n)),
+      (info.preview || []).length > 12 ? h("li", { class: "muted" }, `… und ${info.preview.length - 12} weitere`) : null),
+    h("p", { class: "small" }, "Prüfe, ob das wirklich der USB-Stick ist und nicht ein Ordner auf deinem PC."),
+    msg("warn", "Kein sicheres Löschen: Auf USB-Sticks (FAT32/exFAT) lassen sich gelöschte Dateien mit Spezialprogrammen oft wiederherstellen" + (info.has_vault ? ". Der alte Tresor bleibt zwar verschlüsselt, aber wer ihn wiederherstellt, kann weiter raten" : "") + ". Wer das ausschließen will: Stick in Windows vollständig formatieren (ohne „Schnellformatierung“) oder mit diskpart „clean all“."),
     h("label", {}, "Zum Bestätigen LEEREN eintippen"), inp),
     [{ label: "Abbrechen", value: () => false }, { label: "Alles löschen", cls: "danger", value: () => inp.value.trim().toUpperCase() === "LEEREN" }]);
   if (!ok) return;
@@ -330,7 +334,8 @@ function viewTarget() {
       C.cleared != null && info && !info.has_vault ? msg("ok", `Stick geleert (${C.cleared} Dateien gelöscht).`) : null,
       info && info.has_vault ? h("div", {}, msg("err", "Hier liegt bereits ein Tresor. Wähle einen anderen Stick oder leere diesen Stick."),
         h("button", { class: "danger", onclick: () => clearTarget(info) }, `Stick „${info.name}“ leeren …`)) : null,
-      info && !info.has_vault && info.entries > 0 ? msg("warn", `Der Ordner ist nicht leer (${info.entries} Einträge). Vorhandene Dateien bleiben unverschlüsselt liegen.`) : null,
+      info && !info.has_vault && info.entries > 0 ? h("div", {}, msg("warn", `Der Ordner ist nicht leer (${info.entries} Einträge). Vorhandene Dateien bleiben sonst unverschlüsselt liegen.`),
+        h("button", { class: "danger", onclick: () => clearTarget(info) }, `Stick „${info.name}“ leeren …`)) : null,
       navButtons(C.target && info && !info.has_vault)),
     h("div", { class: "panel" },
       h("h3", {}, "Stick schon erstellt?"),
