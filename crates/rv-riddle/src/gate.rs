@@ -150,14 +150,21 @@ pub fn open_bytes(gate: &SecretKey, name: &str, data: &[u8]) -> Result<Vec<u8>, 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub text: String,
-    #[serde(default)]
+    /// Älteres Feld (ein Video). Neue Sticks nutzen `videos`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoRef>,
+    /// Intro-Videos in Abspielreihenfolge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub videos: Vec<VideoRef>,
     /// Fragetext je Station (bei Bild-Stationen leer).
     #[serde(default)]
     pub questions: Vec<String>,
     /// Hinweis je Station.
     #[serde(default)]
     pub hints: Vec<String>,
+    /// Bilder bei jedem Start in neuer Reihenfolge anzeigen (gegen Mitgucken).
+    #[serde(default)]
+    pub shuffle_images: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +173,15 @@ pub struct VideoRef {
     pub file: String,
     /// Ursprüngliche Endung (mp4, webm …) für den Medientyp
     pub ext: String,
+}
+
+impl Manifest {
+    /// Alle Intro-Videos in Abspielreihenfolge.
+    pub fn all_videos(&self) -> Vec<VideoRef> {
+        let mut v: Vec<VideoRef> = self.video.iter().cloned().collect();
+        v.extend(self.videos.iter().cloned());
+        v
+    }
 }
 
 pub fn seal_manifest(gate: &SecretKey, m: &Manifest) -> Result<Vec<u8>, Error> {
@@ -236,6 +252,7 @@ mod tests {
             video: None,
             questions: vec!["Wo?".into()],
             hints: vec![String::new()],
+            ..Manifest::default()
         };
         let ct = seal_manifest(&k, &m).unwrap();
         assert!(!String::from_utf8_lossy(&ct).contains("Hallo"));

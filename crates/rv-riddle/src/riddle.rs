@@ -11,7 +11,7 @@
 //! 4. Alle Kombinationen der verbleibenden Kandidaten werden mit dem harten Argon2id
 //!    des Rätsel-Slots probiert. Erst hier zeigt sich, ob das ganze Rätsel stimmt.
 
-use crate::normalize::{canonical_phrase, content_words};
+use crate::normalize::{canonical_phrase, case_phrase, case_words, content_words};
 use crate::thesaurus::Thesaurus;
 use rv_core::crypto::{argon2id, random_array, sha256, SecretKey};
 use rv_core::{Error, Header, KdfParams, SlotKind};
@@ -58,7 +58,15 @@ pub enum StationKind {
         /// werden nur Wortgruppen dieser Größen probiert (sonst zu viele Kombinationen).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sizes: Vec<u8>,
+        /// Groß-/Kleinschreibung beachten: Wörter müssen genau so geschrieben sein
+        /// (Schlüssel `word:`). Synonyme sind dann aus.
+        #[serde(default, skip_serializing_if = "is_false")]
+        case: bool,
     },
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +218,12 @@ impl From<Error> for RiddleError {
     }
 }
 
+/// Lösungsschlüssel mit Groß-/Kleinschreibung (Wörter genau wie geschrieben).
+pub fn question_key_case(concept: &str) -> Option<String> {
+    let c = case_phrase(concept);
+    (!c.is_empty()).then(|| format!("word:{c}"))
+}
+
 /// Mögliche Lösungsschlüssel für einen vom Ersteller eingegebenen Begriff.
 /// Bei `Exact` genau einer; bei `Synonyms` einer je Synonymgruppe (Ersteller wählt).
 pub fn question_keys(concept: &str, mode: AnswerMode, thesaurus: &Thesaurus) -> Vec<String> {
@@ -271,6 +285,41 @@ pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> V
             for &ix in &near(fx, cx, *cols) {
                 for &iy in &near(fy, cy, *rows) {
                     out.push(format!("pt:{ix},{iy}"));
+                }
+            }
+            out
+        }
+        (
+            StationKind::Question {
+                words,
+                sizes,
+                case: true,
+                ..
+            },
+            Input::Question(text),
+        ) => {
+            // Groß-/Kleinschreibung zählt: alle Wortgruppen bis `words` (bzw. `sizes`), ohne Synonyme.
+            let w = case_words(text);
+            let all: Vec<u8> = (1..=*words).collect();
+            let sz = if sizes.is_empty() {
+                &all[..]
+            } else {
+                &sizes[..]
+            };
+            let mut out = Vec::new();
+            let mut sz = sz.to_vec();
+            sz.sort_unstable_by(|a, b| b.cmp(a));
+            for k in sz {
+                let mut units = Vec::new();
+                subsets(&w, k as usize, &mut units);
+                for u in units {
+                    let key = format!("word:{u}");
+                    if !out.contains(&key) {
+                        out.push(key);
+                    }
+                }
+                if out.len() > MAX_CANDIDATES {
+                    break;
                 }
             }
             out
@@ -405,7 +454,7 @@ fn long_answer_candidates(
 /// Anzahl Schlüsselwörter eines Lösungsschlüssels (`stem:a b c` → 3; Synonymgruppen → 1).
 pub fn key_words(key: &str) -> usize {
     match key.split_once(':') {
-        Some(("stem", k)) => k.split(' ').filter(|x| !x.is_empty()).count(),
+        Some(("stem" | "word", k)) => k.split(' ').filter(|x| !x.is_empty()).count(),
         Some((_, k)) if !k.is_empty() => 1,
         _ => 0,
     }
@@ -418,7 +467,7 @@ pub fn question_sizes(words: u8, keys: &[String]) -> Vec<u8> {
     }
     let mut v: Vec<u8> = keys
         .iter()
-        .filter(|k| k.starts_with("stem:"))
+        .filter(|k| k.starts_with("stem:") || k.starts_with("word:"))
         .map(|k| key_words(k) as u8)
         .filter(|&n| n > 0)
         .collect();
@@ -444,11 +493,13 @@ pub fn answer_would_match(
             mode,
             words,
             sizes,
+            case,
         } if sizes.is_empty() => StationKind::Question {
             text: t.clone(),
             mode: *mode,
             words: *words,
             sizes: question_sizes(*words, keys),
+            case: *case,
         },
         k => k.clone(),
     };
@@ -655,12 +706,17 @@ pub fn build_levels_gated(
         slots.sort();
         let kind = match &spec.kind {
             StationKind::Question {
-                text, mode, words, ..
+                text,
+                mode,
+                words,
+                case,
+                ..
             } => StationKind::Question {
                 text: text.clone(),
-                mode: *mode,
+                mode: if *case { AnswerMode::Exact } else { *mode },
                 words: *words,
                 sizes: question_sizes(*words, &materials),
+                case: *case,
             },
             k => k.clone(),
         };
@@ -979,8 +1035,12 @@ pub fn estimate_strength(kinds: &[StationKind], answers: &[usize], question_bits
             StationKind::ImagePoint { cols, rows, .. } => ((*cols * *rows) as f64).log2() - 1.0,
             // Mehrere Antworten: Station einzeln knackbar, trägt praktisch nichts bei.
             StationKind::Question { .. } if answers.get(i).copied().unwrap_or(1) > 1 => 1.0,
-            StationKind::Question { words, mode, .. } => {
-                let base = question_word_bits(*words, question_bits);
+            StationKind::Question {
+                words, mode, case, ..
+            } => {
+                // Groß-/Kleinschreibung: etwa 1 Bit mehr je Wort (meist ist sie vorhersehbar).
+                let base = question_word_bits(*words, question_bits)
+                    + if *case { *words as f64 } else { 0.0 };
                 if *mode == AnswerMode::Synonyms {
                     base - 1.5
                 } else {

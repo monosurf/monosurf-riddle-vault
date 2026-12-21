@@ -26,6 +26,7 @@ fn specs(t: &Thesaurus) -> Vec<StationSpec> {
                 mode: AnswerMode::Exact,
                 words: 1,
                 sizes: vec![],
+                case: false,
             },
             hint: String::new(),
             solution: Solution::Question(vec![
@@ -38,6 +39,7 @@ fn specs(t: &Thesaurus) -> Vec<StationSpec> {
                 mode: AnswerMode::Synonyms,
                 words: 1,
                 sizes: vec![],
+                case: false,
             },
             hint: String::new(),
             solution: Solution::Question(vec![syn("Auto")]),
@@ -48,6 +50,7 @@ fn specs(t: &Thesaurus) -> Vec<StationSpec> {
                 mode: AnswerMode::Exact,
                 words: 2,
                 sizes: vec![],
+                case: false,
             },
             hint: String::new(),
             solution: Solution::Question(vec![question_keys("Karl Weber", AnswerMode::Exact, t)
@@ -178,6 +181,7 @@ fn too_many_combinations_reported() {
             mode: AnswerMode::Exact,
             words: 2,
             sizes: vec![],
+            case: false,
         },
         hint: String::new(),
         solution: Solution::Question(vec![question_keys(c, AnswerMode::Exact, &t)[0].clone()]),
@@ -259,6 +263,7 @@ fn answer_test_helper() {
         mode: AnswerMode::Synonyms,
         words: 1,
         sizes: vec![],
+        case: false,
     };
     let key = question_keys("Auto", AnswerMode::Synonyms, &t)[0].clone();
     assert!(answer_would_match(
@@ -288,6 +293,7 @@ fn real_thesaurus_if_present() {
         mode: AnswerMode::Synonyms,
         words: 1,
         sizes: vec![],
+        case: false,
     };
     let auto = t.synsets_for("Auto");
     assert!(!auto.is_empty());
@@ -328,6 +334,7 @@ fn multiple_answers_and_three_words() {
                 mode: AnswerMode::Exact,
                 words: 1,
                 sizes: vec![],
+                case: false,
             },
             hint: String::new(),
             solution: Solution::Question(vec![ex("Ostsee"), ex("Rügen"), ex("Binz")]),
@@ -338,6 +345,7 @@ fn multiple_answers_and_three_words() {
                 mode: AnswerMode::Exact,
                 words: 3,
                 sizes: vec![],
+                case: false,
             },
             hint: String::new(),
             solution: Solution::Question(vec![ex("Anna Karl Weber")]),
@@ -556,6 +564,7 @@ fn own_synonyms_in_synonym_mode() {
         mode: AnswerMode::Synonyms,
         words: 1,
         sizes: vec![],
+        case: false,
     };
     let syn = question_keys("Auto", AnswerMode::Synonyms, &t)[0].clone();
     let own = question_keys("Trabbi", AnswerMode::Exact, &t)[0].clone();
@@ -586,6 +595,7 @@ fn own_synonym_unlocks_vault() {
             mode: AnswerMode::Synonyms,
             words: 1,
             sizes: vec![],
+            case: false,
         },
         hint: String::new(),
         solution: Solution::Question(vec![
@@ -619,6 +629,7 @@ fn long_answers_with_many_keywords() {
             mode: AnswerMode::Exact,
             words: 5,
             sizes: vec![],
+            case: false,
         },
         hint: String::new(),
         solution: Solution::Question(vec![key]),
@@ -641,6 +652,7 @@ fn long_answers_with_many_keywords() {
             mode: AnswerMode::Exact,
             words: 9,
             sizes: vec![],
+            case: false,
         },
         hint: String::new(),
         solution: Solution::Question(vec![nine]),
@@ -713,5 +725,64 @@ fn gate_password_required() {
     match run(Some(&right)).unwrap() {
         LevelResult::Unlocked { master: m, .. } => assert_eq!(m.as_bytes(), master.as_bytes()),
         _ => panic!("sollte entsperren"),
+    }
+}
+
+/// Antworten, die nur aus Füllwörtern bestehen („ja“, „ich“), müssen funktionieren.
+#[test]
+fn filler_word_answers() {
+    let t = Thesaurus::from_text(THES);
+    for (ans, ok, bad) in [
+        ("ja", "Ja!", "nein"),
+        ("ich", "ich", "du"),
+        (
+            "richtige Antwort",
+            "die richtige Antwort",
+            "falsche Antwort",
+        ),
+    ] {
+        let keys = question_keys(ans, AnswerMode::Exact, &t);
+        assert_eq!(keys.len(), 1, "{ans}");
+        let kind = StationKind::Question {
+            text: "?".into(),
+            mode: AnswerMode::Exact,
+            words: key_words(&keys[0]) as u8,
+            sizes: vec![],
+            case: false,
+        };
+        assert!(answer_would_match(&kind, &keys, ok, &t), "{ans} / {ok}");
+        assert!(!answer_would_match(&kind, &keys, bad, &t), "{ans} / {bad}");
+    }
+}
+
+/// Groß-/Kleinschreibung beachten: „Hans Meier“ passt, „hans meier“ nicht.
+#[test]
+fn case_sensitive_answers() {
+    let t = Thesaurus::from_text(THES);
+    let key = question_key_case("Hans Meier").unwrap();
+    let master = SecretKey::random();
+    let mut h = Header::new();
+    let specs = vec![StationSpec {
+        kind: StationKind::Question {
+            text: "Wer?".into(),
+            mode: AnswerMode::Exact,
+            words: 2,
+            sizes: vec![],
+            case: true,
+        },
+        hint: String::new(),
+        solution: Solution::Question(vec![key]),
+    }];
+    build(&mut h, &master, &specs, BuildOptions::for_tests()).unwrap();
+    for (txt, ok) in [
+        ("Das war Meier, Hans", true),
+        ("hans meier", false),
+        ("Hans Meyer", false),
+    ] {
+        assert_eq!(
+            try_unlock(&h, &t, &[Input::Question(txt.into())]).is_some(),
+            ok,
+            "{txt}"
+        );
     }
 }

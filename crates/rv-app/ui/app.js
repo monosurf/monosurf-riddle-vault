@@ -58,8 +58,10 @@ async function confirmBox(title, text, okLabel, danger) {
 }
 
 // ---------- Bild-Komponenten ----------
-function imagePicker({ images, selection, ordered, onToggle, onRemove }) {
-  return h("div", { class: "thumbs" }, images.map((src, i) => {
+function imagePicker({ images, selection, ordered, onToggle, onRemove, order }) {
+  // `order`: Anzeigereihenfolge (Indizes), z. B. gemischt. Auswahl bleibt bei den Original-Indizes.
+  const idx = order || images.map((_, i) => i);
+  return h("div", { class: "thumbs" }, idx.map((i) => { const src = images[i];
     const pos = selection.indexOf(i);
     return h("div", { class: "thumb" + (pos >= 0 ? " sel" : ""), onclick: () => onToggle(i) },
       h("img", { src, draggable: "false" }),
@@ -99,10 +101,11 @@ const GRIDS = { fein: [16, 10], mittel: [12, 8], grob: [8, 6] };
 const C = {
   step: 0,
   target: null, targetInfo: null,
-  title: "", introText: "", video: null, password: "", password2: "",
+  title: "", introText: "", videos: [], password: "", password2: "",
   stations: [],     // {type, ...}
   previews: {},     // Pfad -> Data-URL
   result: null, creating: false, progress: { step: "", pct: 0 }, error: null, limitOn: false, limitMax: 5,
+  shuffle: true,   // Bilder auf dem Stick bei jedem Start mischen
   levelsOn: false, // Stationen in Ebenen aufteilen; st.newLevel markiert den Beginn einer Ebene
 };
 
@@ -116,7 +119,8 @@ function levelEnds() {
 }
 function levelOf(idx) { return levelEnds().filter((e) => e <= idx).length; }
 const STEPS = ["Stick", "Intro", "Stationen", "Stärke", "Schreiben"];
-const MAX_WORDS = 8, MIN_IMAGES = 2, MAX_IMAGES = 25;
+const MAX_WORDS = 8, MIN_IMAGES = 2, MAX_IMAGES = 25, MAX_ALT_COMBOS = 32;
+const splitAlts = (s) => (s || "").split(/[,;]/).map((x) => x.trim()).filter(Boolean);
 
 async function preview(path) {
   if (!C.previews[path]) C.previews[path] = await invoke("image_preview", { path, max: 700 });
@@ -185,6 +189,9 @@ function viewTarget() {
 }
 
 // --- Schritt 2: Intro ---
+// Anzeigename einer gewählten Datei (Desktop: Pfad, Browser: „Name  #n“).
+function fileLabel(p) { return String(p).split("  #")[0].split(/[\\/]/).pop(); }
+
 function introValid() { return C.title.trim().length > 0 && C.password === C.password2; }
 
 function passwordBubbles() {
@@ -212,14 +219,21 @@ function viewIntro() {
     h("input", { type: "text", value: C.title, placeholder: "z. B. Für Lisa", oninput: (e) => { C.title = e.target.value; setNext(introValid()); } }),
     h("label", {}, "Text"),
     h("textarea", { oninput: (e) => C.introText = e.target.value, placeholder: "Begrüßung, Anleitung oder ein erster Hinweis …" }, C.introText),
-    h("label", {}, "Video (optional, am besten MP4 mit H.264)"),
+    h("label", {}, "Videos (optional, am besten MP4 mit H.264) – werden in dieser Reihenfolge abgespielt"),
+    C.videos.length ? h("ol", { class: "videolist" }, C.videos.map((v, i) => {
+      const mv = (d) => { const j = i + d; if (j < 0 || j >= C.videos.length) return; [C.videos[i], C.videos[j]] = [C.videos[j], C.videos[i]]; renderCreator(); };
+      return h("li", {}, h("div", { class: "row" },
+        h("code", { class: "grow" }, fileLabel(v)),
+        h("button", { onclick: () => mv(-1), disabled: i === 0, title: "früher abspielen" }, "↑"),
+        h("button", { onclick: () => mv(1), disabled: i === C.videos.length - 1, title: "später abspielen" }, "↓"),
+        h("button", { class: "x", title: "entfernen", onclick: () => { C.videos.splice(i, 1); renderCreator(); } }, "×")));
+    })) : h("p", { class: "muted small" }, "kein Video"),
     h("div", { class: "row" },
       h("button", { onclick: async () => {
-        const [p] = await invoke("pick_files", { kind: "video", multiple: false });
-        if (p) { C.video = p; renderCreator(); }
-      } }, C.video ? "Anderes Video" : "Video wählen"),
-      C.video ? h("code", {}, C.video) : h("span", { class: "muted" }, "kein Video"),
-      C.video ? h("button", { class: "link", onclick: () => { C.video = null; renderCreator(); } }, "entfernen") : null),
+        const ps = await invoke("pick_files", { kind: "video", multiple: true });
+        for (const p of ps) if (!C.videos.includes(p)) C.videos.push(p);
+        renderCreator();
+      } }, C.videos.length ? "+ weiteres Video" : "Video wählen")),
     navButtons(introValid()));
 }
 
@@ -290,16 +304,34 @@ async function stationEditor(st, idx) {
   // Frage
   const box = h("div", { class: "panel station" }, head("Frage"));
   const infos = await Promise.all(st.answers.map((a) => invoke("lookup_concept", { concept: a.concept })));
-  st.answers.forEach((a, i) => {
+  if (st.caseSensitive) st.mode = "exact"; // Synonyme und Groß/klein schließen sich aus
+  for (const [i, a] of st.answers.entries()) {
     const inf = infos[i];
     a.words = inf.words.length;
     // Eigene Synonyme (weitere Antworten) zählen standardmäßig nur als das Wort selbst,
     // sonst würde z. B. „Trabbi“ still die ganze Thesaurus-Gruppe („Pappe“, „Gehhilfe“ …) mitbringen.
-    if (st.mode === "synonyms" && inf.words.length === 1 && inf.synsets.length && !a.own) {
+    if (st.caseSensitive) a.key = inf.case_key;
+    else if (st.mode === "synonyms" && inf.words.length === 1 && inf.synsets.length && !a.own) {
       if (!inf.synsets.some((x) => x.key === a.key)) a.key = inf.synsets[0].key;
     } else a.key = inf.exact_key;
-  });
-  st.words = Math.max(0, ...st.answers.map((a) => a.words));
+    // Eigene Synonyme je Schlüsselwort: alle Kombinationen werden zusätzliche richtige Antworten.
+    a.extraKeys = []; a.altWords = a.words; a.altCount = 0;
+    const lists = inf.words.map((w, j) => [w, ...splitAlts(a.alts && a.alts[j])]);
+    if (lists.some((l) => l.length > 1)) {
+      let combos = [[]];
+      for (const l of lists) { combos = combos.flatMap((c) => l.map((x) => [...c, x])); if (combos.length > MAX_ALT_COMBOS) break; }
+      a.altTooMany = combos.length > MAX_ALT_COMBOS;
+      combos = combos.slice(0, MAX_ALT_COMBOS).slice(1); // erste = Originalantwort
+      const cinfs = await Promise.all(combos.map((c) => invoke("lookup_concept", { concept: c.join(" ") })));
+      for (const ci of cinfs) {
+        const k = st.caseSensitive ? ci.case_key : ci.exact_key;
+        if (k && k !== a.key && !a.extraKeys.includes(k)) a.extraKeys.push(k);
+        a.altWords = Math.max(a.altWords, ci.words.length);
+      }
+      a.altCount = a.extraKeys.length;
+    }
+  }
+  st.words = Math.max(0, ...st.answers.map((a) => Math.max(a.words, a.altWords || 0)));
   const keys = () => st.answers.map((a) => a.key).filter(Boolean);
 
   const addInput = h("input", { type: "text", "data-add": idx, placeholder: st.answers.length ? "weitere Antwort oder eigenes Synonym, z. B. Rügen" : "z. B. Ostsee" });
@@ -333,7 +365,16 @@ async function stationEditor(st, idx) {
               inf.synsets.map((sy) => h("option", { value: sy.key, selected: !a.own && sy.key === a.key }, "Synonyme: " + sy.members.slice(0, 6).join(", "))))
           : st.mode === "synonyms" && inf.words.length >= 1 ? h("span", { class: "muted small" }, "(nicht im Thesaurus: zählt nur dieses Wort)") : null,
         h("span", { class: "grow" }),
-        h("button", { class: "x", title: "entfernen", onclick: () => { st.answers.splice(i, 1); rerender(); } }, "×")));
+        !bad ? h("button", { class: "link small", onclick: () => { a.showAlts = !a.showAlts; rerender(); } },
+          a.altCount ? `Eigene Synonyme (${a.altCount}) ${a.showAlts ? "▴" : "▾"}` : `Eigene Synonyme ${a.showAlts ? "▴" : "▾"}`) : null,
+        h("button", { class: "x", title: "entfernen", onclick: () => { st.answers.splice(i, 1); rerender(); } }, "×")),
+      a.showAlts && !bad ? h("div", { class: "alts" },
+        h("p", { class: "muted small" }, "Für jedes Schlüsselwort andere Wörter, die auch gelten sollen (mit Komma trennen). Jede Kombination wird eine weitere richtige Antwort."),
+        inf.words.map((w, j) => h("div", { class: "row" },
+          h("span", { class: "chip", style: "min-width:110px;text-align:center" }, w), h("span", {}, "="),
+          h("div", { class: "grow" }, h("input", { type: "text", value: (a.alts && a.alts[j]) || "", placeholder: "z. B. Turm, Leuchtfeuer",
+            onchange: (e) => { a.alts = a.alts || {}; a.alts[j] = e.target.value; rerender(); } })))),
+        a.altTooMany ? msg("warn", `Zu viele Kombinationen: nur die ersten ${MAX_ALT_COMBOS} werden verwendet.`) : null) : null);
   });
 
   // Antwort testen: Text bleibt beim Neuzeichnen erhalten, Ergebnis zeigt, welche Antwort passt.
@@ -347,7 +388,7 @@ async function stationEditor(st, idx) {
     if (!valid.length || !text.trim()) { testOut.replaceChildren(text.trim() ? h("span", { class: "chip bad" }, "Erst eine richtige Antwort eintragen") : ""); return; }
     const words = Math.max(1, st.words);
     const [hits, ws] = await Promise.all([
-      Promise.all(valid.map((a) => invoke("test_answer", { mode: st.mode, words, keys: [a.key], text }))),
+      Promise.all(valid.map((a) => invoke("test_answer", { mode: st.mode, words, keys: [a.key, ...(a.extraKeys || [])], text, caseSensitive: !!st.caseSensitive }))),
       invoke("analyze_answer", { text })]);
     if (seq !== testSeq) return; // veraltete Antwort, inzwischen weitergetippt
     const matched = valid.filter((_, i) => hits[i]).map((a) => a.concept);
@@ -359,7 +400,7 @@ async function stationEditor(st, idx) {
   test.addEventListener("input", runTest);
   if (st.testText) runTest();
 
-  const multi = st.answers.length > 1;
+  const multi = st.answers.length > 1 || st.answers.some((a) => a.altCount > 0);
   box.append(
     h("label", {}, "Frage"),
     h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => { st.text = e.target.value; setNext(C.stations.length > 0 && C.stations.every(stationValid)); } }),
@@ -367,11 +408,15 @@ async function stationEditor(st, idx) {
     ...answerRows,
     h("div", { class: "row", style: "margin-top:6px" }, h("div", { class: "grow" }, addInput), h("button", { onclick: addAnswer }, "Hinzufügen")),
     h("label", {}, "Wie streng?"),
-    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "exact", onchange: () => { st.mode = "exact"; rerender(); } }), "Nur Wortformen („Hunde“ = „Hund“, Groß/klein egal)"),
-    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "synonyms", onchange: () => { st.mode = "synonyms"; rerender(); } }), "Zusätzlich Synonyme aus dem Thesaurus"),
+    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "exact" && !st.caseSensitive, onchange: () => { st.mode = "exact"; st.caseSensitive = false; rerender(); } }), "Nur Wortformen („Hunde“ = „Hund“, Groß/klein egal)"),
+    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "synonyms" && !st.caseSensitive, onchange: () => { st.mode = "synonyms"; st.caseSensitive = false; rerender(); } }), "Zusätzlich Synonyme aus dem Thesaurus"),
+    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: !!st.caseSensitive, onchange: () => { st.mode = "exact"; st.caseSensitive = true; rerender(); } }), "Genau wie geschrieben: Groß-/Kleinschreibung und Wortform zählen („Hund“ ≠ „hund“ ≠ „Hunde“)"),
     bubbles([
       multi ? ["-", "Mehrere Antworten: Diese Frage kann für sich allein geknackt werden und zählt kaum zur Sicherheit."] : ["+", "Genau eine Antwort: Die Frage zählt voll."],
       st.mode === "synonyms" ? ["-", "Synonyme machen das Raten etwas leichter."] : null,
+      st.caseSensitive ? ["+", "Groß-/Kleinschreibung zählt: etwas schwerer zu raten (ca. 1 Bit je Wort)."] : null,
+      st.caseSensitive ? ["-", "Aber auch für dich riskanter: Ein Tippfehler bei Groß/klein und die Antwort gilt als falsch."] : null,
+      st.answers.some((a) => a.altCount > 0) ? ["-", "Eigene Synonyme sind weitere richtige Antworten: Die Frage wird dadurch einzeln knackbar. Lieber eine zweite Frage stellen."] : null,
       st.words >= 2 && !multi ? ["+", "Mehrere Schlüsselwörter in einer Antwort machen das Raten schwerer."] : null,
       st.words >= 4 ? ["-", `Bis zu ${st.words} Schlüsselwörter: Alle müssen später in der Antwort vorkommen. Mit jedem weiteren Wort wird es unsicherer, dass du (oder der Empfänger) die Antwort genau trifft. Das Entsperren dauert außerdem länger.`] : null,
       st.words >= 4 ? ["-", "Ab dem 4. Wort steigt die Sicherheit nur noch wenig, weil die Wörter einer Antwort zusammenhängen."] : null,
@@ -406,10 +451,11 @@ function bubbles(items) {
 function stationValid(st) {
   if (st.type === "image_sequence") return st.images.length >= MIN_IMAGES && st.images.length <= MAX_IMAGES && st.solution.length >= 1;
   if (st.type === "image_point") return !!(st.image && st.point);
-  return st.text.trim() && st.answers.length > 0 && st.answers.every((a) => a.key && a.words >= 1 && a.words <= MAX_WORDS);
+  return st.text.trim() && st.answers.length > 0 && st.answers.every((a) => a.key && a.words >= 1 && Math.max(a.words, a.altWords || 0) <= MAX_WORDS);
 }
 
 async function viewStations() {
+  if (!C.guideSeen) setTimeout(() => { if (!C.guideSeen && C.step === 2) showGuide(0); }, 300);
   const editors = [];
   for (let i = 0; i < C.stations.length; i++) {
     const st = C.stations[i];
@@ -425,11 +471,15 @@ async function viewStations() {
     h("div", { class: "panel" },
       h("h2", {}, "Stationen"),
       h("p", { class: "muted" }, "Jede Station ist ein Teil des Rätsels. Erst am Ende zeigt sich, ob alles stimmt; einzelne Stationen werden nie bestätigt. Empfehlung: 6 bis 8 Stationen, davon mindestens 2 mit Bildern."),
+      h("p", {}, h("button", { class: "link", onclick: () => showGuide(0) }, "▶ So wird dein Rätsel sicher (kurze Erklärung, 1 Minute)")),
       h("div", { class: "row" },
         h("button", { onclick: () => add({ type: "question", text: "", answers: [], mode: "exact", words: 0 }) }, "+ Frage"),
         h("button", { onclick: () => add({ type: "image_sequence", images: [], solution: [], ordered: true }) }, "+ Bilder anklicken"),
         h("button", { onclick: () => add({ type: "image_point", image: null, point: null, grid: "mittel" }) }, "+ Stelle im Bild")),
       h("label", { class: "check", style: "margin-top:12px" },
+        h("input", { type: "checkbox", checked: C.shuffle, onchange: (e) => { C.shuffle = e.target.checked; } }),
+        "Bilder auf dem Stick bei jedem Start in neuer Reihenfolge zeigen (schützt vor Mitgucken: Wer zuschaut, kann sich keine Positionen merken)"),
+      h("label", { class: "check", style: "margin-top:6px" },
         h("input", { type: "checkbox", checked: C.levelsOn, onchange: (e) => { C.levelsOn = e.target.checked; renderCreator(); } }),
         "Ebenen verwenden (je mehr Stationen gelöst, desto mehr Daten öffnen sich)"),
       C.levelsOn ? h("p", { class: "muted small" }, ends.length
@@ -449,7 +499,108 @@ function toReq(st) {
     const [cols, rows] = GRIDS[st.grid];
     return { type: st.type, image: st.image, cols, rows, x: st.point.x, y: st.point.y, hint: st.hint };
   }
-  return { type: "question", text: st.text, mode: st.mode, words: st.words, keys: [...new Set(st.answers.map((a) => a.key))], hint: st.hint };
+  return { type: "question", text: st.text, mode: st.caseSensitive ? "exact" : st.mode, words: st.words, case: !!st.caseSensitive,
+    keys: [...new Set(st.answers.flatMap((a) => [a.key, ...(a.extraKeys || [])]))], hint: st.hint };
+}
+
+
+// ---------- Erklär-Animation „So wird dein Rätsel sicher“ ----------
+// Kleine animierte Folien (nur HTML/CSS). Die Zahlen sind die Schätzwerte der Stärkeanzeige (gegen Fremde).
+function bar(label, bits, max, color, delay) {
+  return h("div", { class: "g-bar" }, h("span", { class: "g-bar-label" }, label),
+    h("div", { class: "g-bar-track" }, h("div", { class: "g-bar-fill", style: `--w:${Math.min(100, bits / max * 100)}%;background:${color};animation-delay:${delay}s` })),
+    h("span", { class: "g-bar-num", style: `animation-delay:${delay + 0.6}s` }, `~${bits} Bit`));
+}
+const lock = (txt, d, cls) => h("span", { class: "g-pop " + (cls || ""), style: `animation-delay:${d}s` }, txt);
+const GUIDE = [
+  { title: "Lieber mehrere Fragen als mehrere Antworten", body: () => [
+      h("div", { class: "g-row" }, lock("❓ Eine Frage", 0), lock("→", 0.3), lock("Ostsee", 0.6, "chip ok"), lock("Rügen", 0.9, "chip ok"), lock("Strand", 1.2, "chip ok")),
+      bar("1 Frage, 3 Antworten", 1, 45, "var(--bad)", 1.4),
+      h("div", { class: "g-row" }, lock("❓ Frage 1 → Ostsee", 2.2, "chip"), lock("❓ Frage 2 → Rügen", 2.5, "chip"), lock("❓ Frage 3 → Strand", 2.8, "chip")),
+      bar("3 Fragen, je 1 Antwort", 42, 45, "var(--ok)", 3.0),
+      h("p", { class: "g-text" }, "Hat eine Frage mehrere richtige Antworten, kann man sie für sich allein knacken, und sie zählt fast nichts. Drei einzelne Fragen müssen dagegen alle gleichzeitig stimmen.")] },
+  { title: "Viele kurze Stationen schlagen eine lange Antwort", body: () => [
+      bar("1 Antwort mit 6 Wörtern", 59, 90, "var(--warn)", 0.2),
+      bar("3 Fragen mit je 2 Wörtern", 84, 90, "var(--ok)", 0.9),
+      h("p", { class: "g-text" }, "Die Wörter einer Antwort hängen zusammen. Ab dem 4. Wort steigt die Sicherheit kaum noch, aber das Risiko, sich selbst zu vertippen, steigt mit jedem Wort.")] },
+  { title: "Bilder: viele zur Auswahl, Reihenfolge an", body: () => [
+      h("div", { class: "g-grid" }, Array.from({ length: 25 }, (_, i) => {
+        const pick = { 6: 1, 17: 2, 3: 3 }[i];
+        return h("div", { class: "g-cell" + (pick ? " g-hit" : ""), style: pick ? `animation-delay:${0.4 + pick * 0.5}s` : "" }, pick ? String(pick) : "");
+      })),
+      bar("3 aus 8, egal welche Reihenfolge", 6, 30, "var(--bad)", 2.2),
+      bar("3 aus 25 in Reihenfolge", 14, 30, "var(--warn)", 2.6),
+      bar("6 aus 25 in Reihenfolge", 27, 30, "var(--ok)", 3.0),
+      h("p", { class: "g-text" }, "Bis zu 25 Bilder pro Station. Ähnliche Bilder machen es Ratenden zusätzlich schwer. Mischen beim Start schützt vor Leuten, die zuschauen.")] },
+  { title: "Was nicht im Internet steht", body: () => [
+      h("div", { class: "g-row" }, lock("✗ Geburtsort", 0.2, "chip bad"), lock("✗ Name vom Hund", 0.5, "chip bad"), lock("✗ Lieblingsverein", 0.8, "chip bad")),
+      h("div", { class: "g-row" }, lock("✓ Was hat Opa beim Angeln immer gesagt?", 1.3, "chip ok"), lock("✓ Wie hieß unser Zelt?", 1.6, "chip ok")),
+      h("p", { class: "g-text" }, "Alles, was in sozialen Netzwerken, alten Fotos oder Formularen steht, zählt praktisch nichts. Die besten Fragen kennt nur ihr beide.")] },
+  { title: "Die letzten Kniffe", body: () => [
+      h("ol", { class: "g-list" },
+        h("li", { class: "g-pop", style: "animation-delay:.2s" }, "Ein Start-Passwort setzen: Ohne Passwort sieht niemand Fragen, Bilder oder Video."),
+        h("li", { class: "g-pop", style: "animation-delay:.6s" }, "Hinweise dürfen die Antwort nicht verraten."),
+        h("li", { class: "g-pop", style: "animation-delay:1s" }, "Bei Ebenen: Die wichtigsten Daten in die oberste Ebene."),
+        h("li", { class: "g-pop", style: "animation-delay:1.4s" }, "Versuche begrenzen hilft gegen Herumprobieren am Stick (nicht gegen Kopien)."),
+        h("li", { class: "g-pop", style: "animation-delay:1.8s" }, "Notfall-Code ausdrucken und getrennt vom Stick aufbewahren."))] },
+];
+
+function showGuide(start) {
+  const root = document.getElementById("modal-root");
+  let k = start || 0;
+  const draw = () => {
+    const g = GUIDE[k];
+    root.replaceChildren(h("div", { class: "modal-back", onclick: (e) => { if (e.target === e.currentTarget) close(); } },
+      h("div", { class: "modal guide" },
+        h("div", { class: "muted small" }, `So wird dein Rätsel sicher · ${k + 1} von ${GUIDE.length}`),
+        h("h2", {}, g.title),
+        h("div", { class: "g-body" }, g.body()),
+        h("div", { class: "dots" }, GUIDE.map((_, i) => h("i", { class: i === k ? "on" : "", onclick: () => { k = i; draw(); } }))),
+        h("div", { class: "row spread", style: "margin-top:12px" },
+          h("button", { disabled: k === 0, onclick: () => { k--; draw(); } }, "← Zurück"),
+          h("button", { class: "link", onclick: () => draw() }, "↻ nochmal abspielen"),
+          k < GUIDE.length - 1 ? h("button", { class: "primary", onclick: () => { k++; draw(); } }, "Weiter →")
+            : h("button", { class: "primary", onclick: () => close() }, "Verstanden")))));
+  };
+  const close = () => { C.guideSeen = true; root.replaceChildren(); };
+  draw();
+}
+
+// ---------- Sicherheits-Check: konkrete Verbesserungen für das aktuelle Rätsel ----------
+function coachTips() {
+  const tips = [], good = [];
+  const n = C.stations.length;
+  const label = (i) => `Station ${i + 1}`;
+  const imgSt = C.stations.filter((st) => st.type === "image_sequence");
+  C.stations.forEach((st, i) => {
+    if (st.type === "question") {
+      const answers = st.answers.length + st.answers.reduce((x, a) => x + (a.altCount || 0), 0);
+      if (answers > 1) tips.push(`${label(i)}: ${answers} richtige Antworten. Besser in ${Math.min(answers, 3)} einzelne Fragen mit je einer Antwort aufteilen.`);
+      if (st.words >= 6) tips.push(`${label(i)}: ${st.words} Schlüsselwörter. Lieber auf 2–3 Wörter kürzen und eine weitere Frage stellen – sicherer und leichter zu treffen.`);
+      const all = st.answers.flatMap((a) => [a.concept, ...Object.values(a.alts || {}).flatMap(splitAlts)]).map((x) => x.toLowerCase());
+      const leak = (t) => all.some((a) => a.length > 2 && (t || "").toLowerCase().includes(a));
+      if (leak(st.hint)) tips.push(`${label(i)}: Der Hinweis enthält die Antwort.`);
+      if (leak(st.text)) tips.push(`${label(i)}: Die Frage enthält die Antwort.`);
+      if (st.mode === "synonyms" && answers === 1) tips.push(`${label(i)}: „Nur Wortformen“ statt Thesaurus-Synonymen ist etwas strenger.`);
+    }
+    if (st.type === "image_sequence") {
+      if (st.images.length < 16) tips.push(`${label(i)}: nur ${st.images.length} Bilder. Bis zu 25 sind möglich.`);
+      if (!st.ordered) tips.push(`${label(i)}: „Reihenfolge zählt“ einschalten.`);
+      if (st.solution.length < 3) tips.push(`${label(i)}: mindestens 3 richtige Bilder wählen.`);
+    }
+    if (st.type === "image_point" && st.grid === "grob") tips.push(`${label(i)}: feineres Raster wählen.`);
+  });
+  if (n < 4) tips.push(`Nur ${n} Station(en). 6 bis 8 Stationen sind deutlich sicherer.`);
+  if (!imgSt.length) tips.push("Mindestens eine Bild-Station mit vielen Bildern einbauen: Bilder kann man nicht im Internet nachschlagen.");
+  if (!C.password.trim()) tips.push("Kein Start-Passwort: Jeder mit dem Stick sieht Fragen, Bilder und Video.");
+  if (imgSt.length && !C.shuffle) tips.push("„Bilder bei jedem Start mischen“ einschalten (Schritt Stationen).");
+  const ends = levelEnds();
+  ends.forEach((e, k) => { const cnt = e - (k ? ends[k - 1] : 0); if (cnt === 1) tips.push(`Ebene ${k + 1} besteht nur aus einer Station und ist schnell geknackt.`); });
+  if (!tips.length) good.push("Keine Schwachstellen gefunden.");
+  return h("div", { class: "panel", style: "background:var(--panel2)" },
+    h("h3", {}, "Sicherheits-Check"),
+    tips.length ? h("ul", { class: "coach" }, tips.map((t) => h("li", {}, t))) : msg("ok", good[0]),
+    h("button", { class: "link small", onclick: () => showGuide(0) }, "▶ So wird dein Rätsel sicher (Erklärung)"));
 }
 
 // --- Schritt 4: Stärke ---
@@ -484,7 +635,7 @@ async function viewStrength() {
       : msg("warn", "Kein Start-Passwort: Wer Start.html öffnet, sieht Video, Bilder und Fragen. Auf dem Stick selbst sind sie trotzdem verschlüsselt."),
     h("details", { style: "margin-top:12px" }, h("summary", { class: "muted" }, "Einzelwerte"),
       h("ul", {}, s.per_station.map((b, i) => h("li", {}, `${labels[i]}: ~${b.toFixed(1)} Bit`)))),
-    h("p", { class: "small muted", style: "margin-top:12px" }, "Tipp: Fragen, deren Antworten in sozialen Netzwerken stehen, zählen praktisch nichts."),
+    coachTips(),
     navButtons(true, "Weiter zum Schreiben →"));
 }
 
@@ -532,7 +683,7 @@ function viewWrite() {
     h("ul", {},
       h("li", {}, "Ziel: ", h("code", {}, C.target)),
       h("li", {}, `${C.stations.length} Stationen` + (levelEnds().length ? `, ${levelEnds().length} Ebenen` : "")),
-      h("li", {}, C.video ? "Intro mit Video (verschlüsselt)" : "Intro ohne Video"),
+      h("li", {}, C.videos.length ? `Intro mit ${C.videos.length === 1 ? "einem Video" : C.videos.length + " Videos"} (verschlüsselt)` : "Intro ohne Video"),
       h("li", {}, C.password.trim() ? "Start-Passwort gesetzt" : "Start-Passwort leer (wird trotzdem abgefragt)")),
     h("div", { class: "panel", style: "background:var(--panel2)" },
       h("h3", {}, "Versuche"),
@@ -552,8 +703,8 @@ function viewWrite() {
         C.creating = true; C.error = null; renderCreator();
         try {
           C.result = await invoke("create_stick", { req: {
-            target: C.target, title: C.title, intro_text: C.introText, video: C.video, password: C.password, stations: C.stations.map(toReq),
-            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds() } });
+            target: C.target, title: C.title, intro_text: C.introText, video: null, videos: C.videos, password: C.password, stations: C.stations.map(toReq),
+            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds(), shuffle_images: C.shuffle } });
         } catch (e) { C.error = errText(e); }
         C.creating = false; renderCreator();
       } }, "Stick jetzt schreiben")));
@@ -600,6 +751,13 @@ async function loadStickContent() {
   renderStick();
   const view = await invoke("stick_riddle").catch((e) => { S.error = errText(e); return { stations: [], levels: [0] }; });
   S.stations = view.stations; S.levels = view.levels;
+  // Bei jedem Start neue Reihenfolge der Bilder (falls beim Erstellen gewählt).
+  S.order = S.stations.map((st) => {
+    if (st.type !== "image_sequence") return null;
+    const o = st.images.map((_, i) => i);
+    if (view.shuffle) for (let i = o.length - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; }
+    return o;
+  });
   await refreshLevels();
   const note = document.getElementById("levelnote");
   if (note) note.replaceChildren(...levelNote());
@@ -642,11 +800,32 @@ function viewGate() {
     h("p", { style: "margin-top:30px" }, h("button", { class: "link small", onclick: () => { S.phase = "recovery"; renderStick(); } }, "Notfall-Code verwenden")));
 }
 
+// Mehrere Intro-Videos nacheinander: nach dem Ende startet das nächste.
+function videoPlayer(paths) {
+  if (!paths.length) return null;
+  let k = 0;
+  const v = h("video", { src: T.core.convertFileSrc(paths[0]), controls: true, autoplay: true, playsinline: true });
+  if (paths.length === 1) return v;
+  const label = h("span", { class: "muted small" });
+  const nav = h("div", { class: "row", style: "justify-content:center" });
+  const show = (j) => {
+    k = j; v.src = T.core.convertFileSrc(paths[k]); v.play().catch(() => {});
+    label.textContent = `Video ${k + 1} von ${paths.length}`;
+    nav.replaceChildren(
+      h("button", { disabled: k === 0, onclick: () => show(k - 1) }, "← voriges"), label,
+      h("button", { disabled: k === paths.length - 1, onclick: () => show(k + 1) }, "nächstes →"));
+  };
+  v.addEventListener("ended", () => { if (k < paths.length - 1) show(k + 1); });
+  label.textContent = `Video 1 von ${paths.length}`;
+  nav.replaceChildren(h("button", { disabled: true }, "← voriges"), label, h("button", { onclick: () => show(1) }, "nächstes →"));
+  return h("div", {}, v, nav);
+}
+
 function viewIntroScreen() {
   const i = S.intro || {};
   return h("div", { class: "wrap intro" },
     h("h1", { style: "font-size:32px;margin-top:20px" }, i.title || "riddle-vault"),
-    i.video_path ? h("video", { src: T.core.convertFileSrc(i.video_path), controls: true, autoplay: true, playsinline: true }) : null,
+    videoPlayer(i.video_paths && i.video_paths.length ? i.video_paths : i.video_path ? [i.video_path] : []),
     i.text ? h("div", { class: "text" }, i.text) : null,
     attemptsNote(),
     h("div", { id: "levelnote" }, levelNote()),
@@ -684,7 +863,7 @@ async function viewRiddle() {
   if (st.type === "image_sequence") {
     body = h("div", {},
       h("p", {}, st.ordered ? `Wähle ${st.pick} Bilder in der richtigen Reihenfolge.` : `Wähle die ${st.pick} richtigen Bilder.`),
-      imagePicker({ images: st.images, selection: inp.selection, ordered: st.ordered,
+      imagePicker({ images: st.images, selection: inp.selection, ordered: st.ordered, order: S.order && S.order[S.cur],
         onToggle: (i) => { const p = inp.selection.indexOf(i);
           if (p >= 0) inp.selection.splice(p, 1); else if (inp.selection.length < st.pick) inp.selection.push(i);
           renderStick(); } }));

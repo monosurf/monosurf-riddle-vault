@@ -116,7 +116,7 @@
   const blobToDataUrl = (b) => new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
 
   // ---------------------------------------------------------------- Stick-Zustand
-  const S = { root: null, levels: 0, urls: [], openUrls: [], videoUrl: null };
+  const S = { root: null, levels: 0, urls: [], openUrls: [], videoUrls: null };
   function revoke(list) { list.splice(0).forEach((u) => URL.revokeObjectURL(u)); }
 
   async function loadStick(dir) {
@@ -134,7 +134,7 @@
     S.root = dir; S.levels = levels.length;
   }
   // Entschlüsselte Bilder/Video/Dateien aus dem Speicher werfen.
-  function forgetDecrypted() { revoke(S.urls); revoke(S.openUrls); if (S.videoUrl) { URL.revokeObjectURL(S.videoUrl); S.videoUrl = null; } }
+  function forgetDecrypted() { revoke(S.urls); revoke(S.openUrls); if (S.videoUrls) { S.videoUrls.forEach((u) => URL.revokeObjectURL(u)); S.videoUrls = null; } }
   async function introConfig() {
     const d = await tryDir(root(), INTRO);
     try { return { dir: d, cfg: JSON.parse(new TextDecoder().decode(await readBytes(d, "intro.json"))) }; }
@@ -271,7 +271,7 @@
     },
 
     lookup_concept: ({ concept }) => call("lookup_concept", [concept]),
-    test_answer: ({ mode, words, keys, text }) => call("test_answer", [mode, words, keys, text]),
+    test_answer: ({ mode, words, keys, text, caseSensitive }) => call("test_answer", [mode, words, keys, text, !!caseSensitive]),
     analyze_answer: ({ text }) => call("analyze_answer", [text]),
     strength: ({ stations, levels, password }) => call("strength", [stations.map(stripStation), levels || null, password == null ? null : password]),
 
@@ -305,9 +305,11 @@
       }
       // Öffentlich bleibt nur der Titel; Text, Video, Fragen und Hinweise sind verschlüsselt.
       const intro = { title: req.title, text: "", video: null, sealed: true };
-      let video = null;
-      if (req.video) {
-        const f = lookup(req.video);
+      // Intro-Videos in Abspielreihenfolge, jedes blockweise verschlüsselt.
+      const videoToks = [req.video, ...(req.videos || [])].filter(Boolean);
+      const videos = [];
+      for (const [vi, tok] of videoToks.entries()) {
+        const f = lookup(tok);
         const name = await call("random_image_name");
         const ws = await call("asset_seal_begin", [name]);
         const w = await (await introDir.getFileHandle(name, { create: true })).createWritable();
@@ -317,16 +319,16 @@
             const end = Math.min(off + ws.chunk_size, f.size), last = end >= f.size;
             const pt = new Uint8Array(await f.slice(off, end).arrayBuffer());
             await w.write(await call("asset_seal_chunk", [ws.handle, pt, last], null, [pt.buffer]));
-            p("Intro-Video verschlüsseln", 0.2 + 0.4 * (f.size ? end / f.size : 1));
+            p(`Intro-Video ${vi + 1} von ${videoToks.length} verschlüsseln`, 0.2 + 0.4 * (vi + (f.size ? end / f.size : 1)) / videoToks.length);
             if (last) break;
           }
           await w.close();
         } catch (e) { try { await w.abort(); } catch { /* egal */ } await removeEntry(introDir, name); throw e; }
-        video = { file: name, ext: extOf(f.name) || "mp4" };
+        videos.push({ file: name, ext: extOf(f.name) || "mp4" });
       }
       await writeBytes(introDir, "intro.json", new TextEncoder().encode(JSON.stringify(intro, null, 2)));
       p("Schlüssel berechnen (dauert ein paar Sekunden)", 0.65);
-      const r = await call("build_vaults", [{ stations, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", video }]);
+      const r = await call("build_vaults", [{ stations, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images }]);
       p("Tresor anlegen", 0.85);
       for (const d of r.dirs) await dirAt(target, d);
       for (const f of r.files) await writePath(target, f.path, f.data);
@@ -356,23 +358,26 @@
       const { dir: d, cfg } = await introConfig();
       const m = await call("stick_manifest");
       if (m) {
-        // Video einmal entschlüsseln (nur im Arbeitsspeicher, bis zum Sperren).
-        if (m.video && !S.videoUrl) {
-          const f = await tryFile(d, m.video.file);
-          if (f) {
+        // Videos einmal entschlüsseln (nur im Arbeitsspeicher, bis zum Sperren).
+        if (!S.videoUrls) {
+          const urls = [];
+          for (const v of m.videos || []) {
+            const f = await tryFile(d, v.file);
+            if (!f) continue;
             const parts = [];
-            await readBlob(await call("asset_read_begin", [m.video.file]), f, (b) => { parts.push(b); });
-            S.videoUrl = URL.createObjectURL(new Blob(parts, { type: MIME[m.video.ext] || "video/mp4" }));
+            await readBlob(await call("asset_read_begin", [v.file]), f, (b) => { parts.push(b); });
+            urls.push(URL.createObjectURL(new Blob(parts, { type: MIME[v.ext] || "video/mp4" })));
           }
+          S.videoUrls = urls;
         }
-        return { title: cfg.title || "", text: m.text || "", video_path: S.videoUrl };
+        return { title: cfg.title || "", text: m.text || "", video_path: S.videoUrls[0] || null, video_paths: S.videoUrls };
       }
       let video_path = null;
       if (cfg.video && d) {
         const f = await tryFile(d, cfg.video.split(/[\\/]/).pop());
         if (f) { const u = URL.createObjectURL(f); S.urls.push(u); video_path = u; }
       }
-      return { title: cfg.title || "", text: cfg.text || "", video_path };
+      return { title: cfg.title || "", text: cfg.text || "", video_path, video_paths: video_path ? [video_path] : [] };
     },
 
     async stick_riddle() {
@@ -500,7 +505,7 @@
   function stripStation(s) {
     if (s.type === "image_sequence") return { type: s.type, images: s.images, pick: s.pick, ordered: s.ordered, solution: s.solution || [], hint: s.hint || "" };
     if (s.type === "image_point") return { type: s.type, image: s.image || "", cols: s.cols, rows: s.rows, x: s.x || 0, y: s.y || 0, hint: s.hint || "" };
-    return { type: s.type, text: s.text || "", mode: s.mode, words: s.words, keys: s.keys || [], hint: s.hint || "" };
+    return { type: s.type, text: s.text || "", mode: s.mode, words: s.words, keys: s.keys || [], hint: s.hint || "", case: !!s.case };
   }
 
   // Ohne showOpenFilePicker (z. B. Firefox) über ein normales Datei-Feld.

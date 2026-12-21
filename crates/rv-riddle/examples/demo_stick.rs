@@ -37,6 +37,7 @@ fn main() {
                 mode: AnswerMode::Exact,
                 words: 1,
                 sizes: vec![],
+                case: false,
             },
             hint: String::new(),
             solution: Solution::Question(vec![

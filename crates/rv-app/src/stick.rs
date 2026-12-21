@@ -191,6 +191,8 @@ pub struct IntroInfo {
     text: String,
     /// Absoluter Pfad – die Oberfläche lädt das Video über das Asset-Protokoll.
     video_path: Option<String>,
+    /// Alle Intro-Videos in Abspielreihenfolge (erstes = `video_path`).
+    video_paths: Vec<String>,
 }
 
 #[tauri::command]
@@ -205,29 +207,33 @@ fn stick_intro_blocking(app: &AppHandle) -> CmdResult<IntroInfo> {
     let root = state.root()?;
     let cfg = intro_config(&root);
     if let Some(m) = manifest(&state, &root)? {
-        // Video in eine temporäre Datei entschlüsseln (nur bis zum Sperren/Beenden).
-        let mut video_path = None;
-        if let (Some(v), Some(key)) = (&m.video, gate_key(&state)) {
-            let src = root.join(INTRO_DIR).join(gate::asset_name(&v.file));
-            if src.is_file() {
+        // Videos in temporäre Dateien entschlüsseln (nur bis zum Sperren/Beenden).
+        let mut video_paths = Vec::new();
+        if let Some(key) = gate_key(&state) {
+            for (i, v) in m.all_videos().iter().enumerate() {
+                let src = root.join(INTRO_DIR).join(gate::asset_name(&v.file));
+                if !src.is_file() {
+                    continue;
+                }
                 let dir = temp_dir(&state)?;
                 let ext: String = v
                     .ext
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric())
                     .collect();
-                let dest = dir.join(format!("intro.{ext}"));
+                let dest = dir.join(format!("intro-{}.{ext}", i + 1));
                 if !dest.is_file() {
                     decrypt_file(&key, &src, &dest)?;
                 }
                 let _ = app.asset_protocol_scope().allow_directory(&dir, false);
-                video_path = Some(dest.display().to_string());
+                video_paths.push(dest.display().to_string());
             }
         }
         return Ok(IntroInfo {
             title: cfg.title,
             text: m.text,
-            video_path,
+            video_path: video_paths.first().cloned(),
+            video_paths,
         });
     }
     let video_path = cfg
@@ -241,6 +247,7 @@ fn stick_intro_blocking(app: &AppHandle) -> CmdResult<IntroInfo> {
     Ok(IntroInfo {
         title: cfg.title,
         text: cfg.text,
+        video_paths: video_path.iter().cloned().collect(),
         video_path,
     })
 }
@@ -273,6 +280,8 @@ pub struct RiddleView {
     stations: Vec<StationView>,
     /// Ende (exklusiv) der Stationen je Ebene
     levels: Vec<usize>,
+    /// Bilder in zufälliger Reihenfolge anzeigen
+    shuffle: bool,
 }
 
 /// Entschlüsselt eine mit dem Tor-Schlüssel verschlüsselte Datei blockweise.
@@ -367,7 +376,11 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
                 })
             })
             .collect::<CmdResult<Vec<_>>>()
-            .map(|stations| RiddleView { stations, levels })
+            .map(|stations| RiddleView {
+                stations,
+                levels,
+                shuffle: m.as_ref().is_some_and(|m| m.shuffle_images),
+            })
     })
     .await
     .map_err(err)?
@@ -853,6 +866,8 @@ mod tests {
             title: "T".into(),
             intro_text: String::new(),
             video: None,
+            videos: vec![],
+            shuffle_images: false,
             password: String::new(),
             stations: vec![
                 StationReq::ImageSequence {
@@ -868,6 +883,7 @@ mod tests {
                     words: 1,
                     keys: vec![key],
                     hint: String::new(),
+                    case: false,
                 },
                 StationReq::ImagePoint {
                     image: imgs[0].clone(),

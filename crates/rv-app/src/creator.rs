@@ -23,6 +23,8 @@ pub struct ConceptInfo {
     /// Erkannte Inhaltswörter (kanonisch), zur Kontrolle
     words: Vec<String>,
     exact_key: Option<String>,
+    /// Schlüssel mit Groß-/Kleinschreibung (`word:`)
+    case_key: Option<String>,
     synsets: Vec<SynsetInfo>,
 }
 
@@ -44,6 +46,7 @@ pub fn lookup_concept(concept: String) -> ConceptInfo {
         .collect();
     ConceptInfo {
         words,
+        case_key: rv_riddle::question_key_case(&concept),
         exact_key,
         synsets,
     }
@@ -51,12 +54,19 @@ pub fn lookup_concept(concept: String) -> ConceptInfo {
 
 /// Prüft, ob ein Beispielsatz akzeptiert würde.
 #[tauri::command]
-pub fn test_answer(mode: AnswerMode, words: u8, keys: Vec<String>, text: String) -> bool {
+pub fn test_answer(
+    mode: AnswerMode,
+    words: u8,
+    keys: Vec<String>,
+    text: String,
+    case_sensitive: Option<bool>,
+) -> bool {
     let kind = StationKind::Question {
         text: String::new(),
         mode,
         words,
         sizes: vec![],
+        case: case_sensitive.unwrap_or(false),
     };
     answer_would_match(&kind, &keys, &text, thesaurus())
 }
@@ -96,6 +106,9 @@ pub enum StationReq {
         words: u8,
         keys: Vec<String>,
         hint: String,
+        /// Groß-/Kleinschreibung beachten
+        #[serde(default)]
+        case: bool,
     },
 }
 
@@ -119,12 +132,17 @@ impl StationReq {
                 rows: *rows,
             },
             StationReq::Question {
-                text, mode, words, ..
+                text,
+                mode,
+                words,
+                case,
+                ..
             } => StationKind::Question {
                 text: text.clone(),
                 mode: *mode,
                 words: *words,
                 sizes: vec![],
+                case: *case,
             },
         }
     }
@@ -198,6 +216,12 @@ pub struct CreateReq {
     pub title: String,
     pub intro_text: String,
     pub video: Option<String>,
+    /// Mehrere Intro-Videos in Abspielreihenfolge (zusätzlich zu `video`).
+    #[serde(default)]
+    pub videos: Vec<String>,
+    /// Bilder auf dem Stick bei jedem Start mischen.
+    #[serde(default)]
+    pub shuffle_images: bool,
     /// Start-Passwort (darf leer sein, wird trotzdem abgefragt).
     #[serde(default)]
     pub password: String,
@@ -464,13 +488,18 @@ fn build_specs<R: Runtime>(
                 solution: Solution::ImagePoint { x: *x, y: *y },
             },
             StationReq::Question {
-                mode, words, keys, ..
+                mode,
+                words,
+                keys,
+                case,
+                ..
             } => StationSpec {
                 kind: StationKind::Question {
                     text: String::new(),
                     mode: *mode,
                     words: *words,
                     sizes: vec![],
+                    case: *case,
                 },
                 hint: String::new(),
                 solution: Solution::Question(keys.clone()),
@@ -513,6 +542,7 @@ pub fn create_stick_blocking<R: Runtime>(
     let (gate_public, gate_key) = gate::new_gate(&req.password).map_err(err)?;
     let mut manifest = Manifest {
         text: req.intro_text.clone(),
+        shuffle_images: req.shuffle_images,
         ..Manifest::default()
     };
     let specs = build_specs(&req.stations, &riddle_dir, &gate_key, &mut manifest, app)?;
@@ -524,7 +554,14 @@ pub fn create_stick_blocking<R: Runtime>(
         video: None,
         sealed: true,
     };
-    if let Some(v) = req.video.as_ref().filter(|v| !v.is_empty()) {
+    let videos: Vec<&String> = req
+        .video
+        .iter()
+        .chain(req.videos.iter())
+        .filter(|v| !v.is_empty())
+        .collect();
+    let nv = videos.len().max(1) as f64;
+    for (i, v) in videos.iter().enumerate() {
         let src = PathBuf::from(v);
         let name = gate::random_asset_name();
         seal_with_progress(
@@ -532,11 +569,11 @@ pub fn create_stick_blocking<R: Runtime>(
             &intro_dir.join(&name),
             &gate_key,
             app,
-            "Intro-Video verschlüsseln",
-            0.2,
-            0.6,
+            &format!("Intro-Video {} von {} verschlüsseln", i + 1, videos.len()),
+            0.2 + 0.4 * i as f64 / nv,
+            0.2 + 0.4 * (i + 1) as f64 / nv,
         )?;
-        manifest.video = Some(VideoRef {
+        manifest.videos.push(VideoRef {
             file: name,
             ext: ext_of(&src),
         });
@@ -641,12 +678,15 @@ mod tests {
             imgs.push(p.display().to_string());
         }
         std::fs::write(src.join("intro.mp4"), b"kein echtes video").unwrap();
+        std::fs::write(src.join("teil2.webm"), b"zweites video").unwrap();
         let key = question_keys("Ostsee", AnswerMode::Exact, thesaurus())[0].clone();
         let req = CreateReq {
             target: stick.display().to_string(),
             title: "Test".into(),
             intro_text: "Hallo".into(),
             video: Some(src.join("intro.mp4").display().to_string()),
+            videos: vec![src.join("teil2.webm").display().to_string()],
+            shuffle_images: true,
             password: "Leuchtturm".into(),
             stations: vec![
                 StationReq::ImageSequence {
@@ -662,6 +702,7 @@ mod tests {
                     words: 1,
                     keys: vec![key],
                     hint: String::new(),
+                    case: false,
                 },
                 StationReq::ImagePoint {
                     image: imgs[0].clone(),
@@ -680,8 +721,8 @@ mod tests {
         let intro_dir = stick.join("intro");
         assert!(intro_dir.join("intro.json").is_file());
         assert!(intro_dir.join("intro.bin").is_file());
-        // intro.json, intro.bin (Manifest), verschlüsseltes Video
-        assert_eq!(std::fs::read_dir(&intro_dir).unwrap().count(), 3);
+        // intro.json, intro.bin (Manifest), zwei verschlüsselte Videos
+        assert_eq!(std::fs::read_dir(&intro_dir).unwrap().count(), 4);
         assert_eq!(std::fs::read_dir(stick.join("assets")).unwrap().count(), 11);
         assert!(is_stick_root(&stick));
         // Öffentlich ist nur der Titel; Text, Video und Fragen sind nirgends im Klartext.
@@ -701,6 +742,12 @@ mod tests {
         let manifest = std::fs::read(intro_dir.join("intro.bin")).unwrap();
         let m = gate::open_manifest(&gk, &manifest).unwrap();
         assert_eq!(m.text, "Hallo");
+        let vids = m.all_videos();
+        assert_eq!(vids.len(), 2);
+        assert_eq!(
+            (vids[0].ext.as_str(), vids[1].ext.as_str()),
+            ("mp4", "webm")
+        );
         assert_eq!(m.questions[1], "Wo?");
         assert!(gate::open_manifest(&gate::gate_key(&gp, "falsch").unwrap(), &manifest).is_err());
         for e in std::fs::read_dir(stick.join("assets")).unwrap() {
@@ -748,6 +795,8 @@ mod tests {
             title: String::new(),
             intro_text: String::new(),
             video: None,
+            videos: vec![],
+            shuffle_images: false,
             password: String::new(),
             stations: vec![StationReq::Question {
                 text: "?".into(),
@@ -755,6 +804,7 @@ mod tests {
                 words: 1,
                 keys: vec!["stem:x".into()],
                 hint: String::new(),
+                case: false,
             }],
             attempts: None,
             levels: vec![],

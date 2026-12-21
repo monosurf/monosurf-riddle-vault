@@ -123,6 +123,7 @@ struct SynsetInfo {
 struct ConceptInfo {
     words: Vec<String>,
     exact_key: Option<String>,
+    case_key: Option<String>,
     synsets: Vec<SynsetInfo>,
 }
 
@@ -132,6 +133,7 @@ pub fn lookup_concept(concept: &str) -> R<JsValue> {
         let t = thesaurus(st)?;
         to_js(&ConceptInfo {
             words: rv_riddle::normalize::content_tokens(concept),
+            case_key: rv_riddle::question_key_case(concept),
             exact_key: question_keys(concept, AnswerMode::Exact, t)
                 .into_iter()
                 .next(),
@@ -148,7 +150,13 @@ pub fn lookup_concept(concept: &str) -> R<JsValue> {
 }
 
 #[wasm_bindgen]
-pub fn test_answer(mode: JsValue, words: u8, keys: JsValue, text: &str) -> R<bool> {
+pub fn test_answer(
+    mode: JsValue,
+    words: u8,
+    keys: JsValue,
+    text: &str,
+    case: Option<bool>,
+) -> R<bool> {
     let mode: AnswerMode = from_js(mode)?;
     let keys: Vec<String> = from_js(keys)?;
     with(|st| {
@@ -157,6 +165,7 @@ pub fn test_answer(mode: JsValue, words: u8, keys: JsValue, text: &str) -> R<boo
             mode,
             words,
             sizes: vec![],
+            case: case.unwrap_or(false),
         };
         Ok(answer_would_match(&kind, &keys, text, thesaurus(st)?))
     })
@@ -198,6 +207,8 @@ pub enum StationReq {
         keys: Vec<String>,
         #[serde(default)]
         hint: String,
+        #[serde(default)]
+        case: bool,
     },
 }
 
@@ -222,12 +233,17 @@ impl StationReq {
                 rows: *rows,
             },
             StationReq::Question {
-                text, mode, words, ..
+                text,
+                mode,
+                words,
+                case,
+                ..
             } => StationKind::Question {
                 text: text.clone(),
                 mode: *mode,
                 words: *words,
                 sizes: vec![],
+                case: *case,
             },
         }
     }
@@ -318,6 +334,11 @@ struct BuildReq {
     /// Verschlüsseltes Intro-Video: Dateiname in intro/ und ursprüngliche Endung
     #[serde(default)]
     video: Option<VideoReq>,
+    /// Mehrere Intro-Videos in Abspielreihenfolge
+    #[serde(default)]
+    videos: Vec<VideoReq>,
+    #[serde(default)]
+    shuffle_images: bool,
     #[serde(default)]
     attempts: Option<AttemptPolicy>,
     #[serde(default)]
@@ -436,10 +457,16 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
     })?;
     let mut manifest = Manifest {
         text: req.intro_text.clone(),
-        video: req.video.as_ref().map(|v| VideoRef {
-            file: v.file.clone(),
-            ext: v.ext.clone(),
-        }),
+        shuffle_images: req.shuffle_images,
+        videos: req
+            .video
+            .iter()
+            .chain(req.videos.iter())
+            .map(|v| VideoRef {
+                file: v.file.clone(),
+                ext: v.ext.clone(),
+            })
+            .collect(),
         ..Manifest::default()
     };
     for s in &req.stations {
@@ -606,7 +633,7 @@ pub fn stick_gate_open(password: &str, manifest: &[u8]) -> R<bool> {
 #[derive(Serialize)]
 struct ManifestView {
     text: String,
-    video: Option<VideoView>,
+    videos: Vec<VideoView>,
 }
 
 #[derive(Serialize)]
@@ -622,14 +649,18 @@ pub fn stick_manifest() -> R<JsValue> {
         None => Ok(JsValue::NULL),
         Some((_, m)) => to_js(&ManifestView {
             text: m.text.clone(),
-            video: m.video.as_ref().map(|v| VideoView {
-                file: gate::asset_name(&v.file).to_string(),
-                ext: v
-                    .ext
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .collect(),
-            }),
+            videos: m
+                .all_videos()
+                .iter()
+                .map(|v| VideoView {
+                    file: gate::asset_name(&v.file).to_string(),
+                    ext: v
+                        .ext
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .collect(),
+                })
+                .collect(),
         }),
     })
 }
@@ -699,6 +730,7 @@ enum StationView {
 struct RiddleView {
     stations: Vec<StationView>,
     levels: Vec<usize>,
+    shuffle: bool,
 }
 
 /// Öffentliche Rätseldaten. Bilder als Dateinamen in `riddle/` (die Browser-Seite lädt sie).
@@ -749,6 +781,7 @@ pub fn stick_riddle() -> R<JsValue> {
             .collect();
         to_js(&RiddleView {
             stations,
+            shuffle: m.is_some_and(|m| m.shuffle_images),
             levels: public.level_ends(),
         })
     })
