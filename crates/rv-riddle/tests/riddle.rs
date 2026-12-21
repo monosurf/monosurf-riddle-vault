@@ -959,3 +959,28 @@ fn image_radius_station() {
     assert!(try_unlock(&h, &t, &[off(r * 3.5, 0.0)]).is_none());
     assert!(try_unlock(&h, &t, &[off(0.0, r * 3.5)]).is_none());
 }
+
+/// Fehler aus dem Test von Andre: Ein Thesaurus-Schlüssel kann eine Mehrwort-Phrase sein
+/// („syn:baltisch meer“), steht aber für ein Wort der Antwort.
+#[test]
+fn synonym_key_with_phrase_counts_as_one_word() {
+    let t = Thesaurus::from_text(THES);
+    let keys = question_keys("Ostsee", AnswerMode::Synonyms, &t);
+    assert!(keys.iter().any(|k| k.contains(' ')), "{keys:?}");
+    let master = SecretKey::random();
+    let mut h = Header::new();
+    let specs = vec![StationSpec {
+        kind: StationKind::Question {
+            text: "Wo?".into(),
+            mode: AnswerMode::Synonyms,
+            words: 1,
+            sizes: vec![],
+            case: false,
+        },
+        hint: String::new(),
+        solution: Solution::Question(keys),
+    }];
+    build(&mut h, &master, &specs, BuildOptions::for_tests()).unwrap();
+    assert!(try_unlock(&h, &t, &[Input::Question("baltisches Meer".into())]).is_some());
+    assert!(try_unlock(&h, &t, &[Input::Question("an der Ostsee".into())]).is_some());
+}

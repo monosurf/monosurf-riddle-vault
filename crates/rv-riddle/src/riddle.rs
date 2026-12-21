@@ -761,10 +761,8 @@ fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
                 return bad("Frage ungültig");
             }
             for key in keys {
-                let n = key
-                    .split_once(':')
-                    .map(|(_, k)| k.split(' ').count())
-                    .unwrap_or(0);
+                // Thesaurus-Schlüssel („syn:…“) stehen für ein Wort, auch wenn ihr Name eine Phrase ist.
+                let n = key_words(key);
                 if n == 0 || n > *words as usize {
                     return bad("Anzahl der Schlüsselwörter passt nicht zur Antwort");
                 }
