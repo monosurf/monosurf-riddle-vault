@@ -37,6 +37,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             stick::app_info,
             stick::open_stick,
+            stick::stick_gate,
+            stick::stick_gate_open,
             stick::stick_intro,
             stick::stick_riddle,
             stick::stick_unlock,

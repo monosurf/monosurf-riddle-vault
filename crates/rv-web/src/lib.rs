@@ -5,14 +5,15 @@
 //! erledigt die Browser-Seite (File System Access API) und reicht die Bytes herein.
 //! Das Dateiformat ist identisch mit der Desktop-App.
 
-use rv_core::crypto::{random_array, SecretKey};
+use rv_core::crypto::SecretKey;
 use rv_core::vault::{BlobOpener, BlobSealer, VaultCore};
 use rv_core::{EntryKind, Header, KdfParams, RecoveryCode, SlotKind};
 use rv_riddle::attempts::{self, AttemptState, Counter};
+use rv_riddle::gate::{self, GatePublic, Manifest, VideoRef};
 use rv_riddle::{
-    answer_would_match, build_levels, combine, estimate_levels, estimate_strength, public_of,
-    question_keys, unlock_level, AnswerMode, AttemptPolicy, BuildOptions, Input, LevelResult,
-    Solution, StationKind, StationSpec, Thesaurus,
+    answer_would_match, build_levels_gated, combine_gated, estimate_levels, estimate_strength,
+    public_of, question_keys, unlock_level_gated, AnswerMode, AttemptPolicy, BuildOptions, Input,
+    LevelResult, Solution, StationKind, StationSpec, Thesaurus,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -48,6 +49,12 @@ struct State {
     sealers: HashMap<u32, (usize, String, BlobSealer)>,
     openers: HashMap<u32, BlobOpener>,
     next_handle: u32,
+    /// Ersteller: Tor (Start-Passwort) des Sticks, der gerade geschrieben wird.
+    new_gate: Option<(GatePublic, SecretKey)>,
+    /// Ersteller: blockweise Verschlüsselung des Intro-Videos.
+    asset_sealers: HashMap<u32, BlobSealer>,
+    /// Stick: Tor-Schlüssel und Manifest nach richtigem Start-Passwort.
+    gate: Option<(SecretKey, Manifest)>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -149,6 +156,7 @@ pub fn test_answer(mode: JsValue, words: u8, keys: JsValue, text: &str) -> R<boo
             text: String::new(),
             mode,
             words,
+            sizes: vec![],
         };
         Ok(answer_would_match(&kind, &keys, text, thesaurus(st)?))
     })
@@ -219,6 +227,7 @@ impl StationReq {
                 text: text.clone(),
                 mode: *mode,
                 words: *words,
+                sizes: vec![],
             },
         }
     }
@@ -264,10 +273,11 @@ struct StrengthInfo {
     acquaintances_rating: &'static str,
     per_station: Vec<f64>,
     levels: Vec<LevelStrength>,
+    password_bits: f64,
 }
 
 #[wasm_bindgen]
-pub fn strength(stations: JsValue, levels: JsValue) -> R<JsValue> {
+pub fn strength(stations: JsValue, levels: JsValue, password: Option<String>) -> R<JsValue> {
     let stations: Vec<StationReq> = from_js(stations)?;
     let levels: Option<Vec<usize>> = from_js(levels).unwrap_or(None);
     let kinds: Vec<StationKind> = stations.iter().map(|s| s.kind()).collect();
@@ -295,16 +305,29 @@ pub fn strength(stations: JsValue, levels: JsValue) -> R<JsValue> {
         acquaintances_bits: b.total_bits,
         acquaintances_rating: b.rating,
         per_station: a.per_station,
+        password_bits: gate::password_bits(password.as_deref().unwrap_or("")),
     })
 }
 
 #[derive(Deserialize)]
 struct BuildReq {
     stations: Vec<StationReq>,
+    /// Intro-Text (kommt verschlüsselt ins Manifest)
+    #[serde(default)]
+    intro_text: String,
+    /// Verschlüsseltes Intro-Video: Dateiname in intro/ und ursprüngliche Endung
+    #[serde(default)]
+    video: Option<VideoReq>,
     #[serde(default)]
     attempts: Option<AttemptPolicy>,
     #[serde(default)]
     levels: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+struct VideoReq {
+    file: String,
+    ext: String,
 }
 
 #[derive(Serialize)]
@@ -331,19 +354,126 @@ fn level_dir_name(k: usize) -> String {
     }
 }
 
+// ---- Start-Passwort beim Erstellen: erst `gate_new`, dann Bilder/Video mit `asset_seal*`,
+// ---- zuletzt `build_vaults` (schreibt auch das verschlüsselte Manifest).
+
+/// Legt das Tor (Start-Passwort, darf leer sein) für den neuen Stick an.
+#[wasm_bindgen]
+pub fn gate_new(password: &str) -> R<()> {
+    let g = gate::new_gate(password).map_err(jerr)?;
+    with(|st| {
+        st.new_gate = Some(g);
+        Ok(())
+    })
+}
+
+fn new_gate_key(st: &State) -> R<SecretKey> {
+    st.new_gate
+        .as_ref()
+        .map(|(_, k)| k.clone())
+        .ok_or_else(|| jerr("Start-Passwort fehlt (gate_new)"))
+}
+
+/// Verschlüsselt eine kleine Datei (Rätselbild) für den neuen Stick.
+#[wasm_bindgen]
+pub fn asset_seal(name: &str, data: &[u8]) -> R<Vec<u8>> {
+    with(|st| gate::seal_bytes(&new_gate_key(st)?, name, data).map_err(jerr))
+}
+
+#[derive(Serialize)]
+struct AssetSealStart {
+    handle: u32,
+    #[serde(with = "serde_bytes")]
+    header: Vec<u8>,
+    chunk_size: usize,
+}
+
+/// Beginnt die blockweise Verschlüsselung einer großen Datei (Intro-Video).
+#[wasm_bindgen]
+pub fn asset_seal_begin(name: &str) -> R<JsValue> {
+    with(|st| {
+        let s = gate::asset_sealer(&new_gate_key(st)?, name);
+        st.next_handle += 1;
+        let h = st.next_handle;
+        let out = AssetSealStart {
+            handle: h,
+            header: s.header_bytes(),
+            chunk_size: rv_core::vault::CHUNK_SIZE,
+        };
+        st.asset_sealers.insert(h, s);
+        to_js(&out)
+    })
+}
+
+#[wasm_bindgen]
+pub fn asset_seal_chunk(handle: u32, data: &[u8], last: bool) -> R<Vec<u8>> {
+    with(|st| {
+        let s = st
+            .asset_sealers
+            .get_mut(&handle)
+            .ok_or_else(|| jerr("Verschlüsselung unbekannt"))?;
+        let ct = s.seal_chunk(data, last).map_err(jerr)?;
+        if last {
+            st.asset_sealers.remove(&handle);
+        }
+        Ok(ct)
+    })
+}
+
 /// Baut Rätsel und leere Tresore (wie `create_stick` der Desktop-App, ohne Dateizugriff).
+/// Vorher muss [`gate_new`] gelaufen sein. Fragetexte und Hinweise landen verschlüsselt im
+/// Manifest `intro/intro.bin` (in den Rätseldaten bleiben sie leer).
 #[wasm_bindgen]
 pub fn build_vaults(req: JsValue) -> R<JsValue> {
     let req: BuildReq = from_js(req)?;
     if req.stations.is_empty() {
         return Err(jerr("Mindestens eine Station ist nötig."));
     }
+    let (gate_public, gate_key) = with(|st| {
+        st.new_gate
+            .clone()
+            .ok_or_else(|| jerr("Start-Passwort fehlt (gate_new)"))
+    })?;
+    let mut manifest = Manifest {
+        text: req.intro_text.clone(),
+        video: req.video.as_ref().map(|v| VideoRef {
+            file: v.file.clone(),
+            ext: v.ext.clone(),
+        }),
+        ..Manifest::default()
+    };
+    for s in &req.stations {
+        let (q, h) = match s {
+            StationReq::Question { text, hint, .. } => {
+                if text.trim().is_empty() {
+                    return Err(jerr("Eine Frage hat keinen Text."));
+                }
+                (text.clone(), hint.clone())
+            }
+            StationReq::ImageSequence { hint, .. } | StationReq::ImagePoint { hint, .. } => {
+                (String::new(), hint.clone())
+            }
+        };
+        manifest.questions.push(q);
+        manifest.hints.push(h);
+    }
     if let Some(a) = &req.attempts {
         if a.max == 0 || a.max > 999 {
             return Err(jerr("Versuchsanzahl muss zwischen 1 und 999 liegen."));
         }
     }
-    let specs: Vec<StationSpec> = req.stations.iter().map(|s| s.spec()).collect();
+    let specs: Vec<StationSpec> = req
+        .stations
+        .iter()
+        .map(|s| {
+            let mut sp = s.spec();
+            sp.hint.clear();
+            if let StationKind::Question { text, .. } = &mut sp.kind {
+                text.clear();
+            }
+            sp
+        })
+        .collect();
     let ends = if req.levels.is_empty() {
         vec![specs.len()]
     } else {
@@ -362,8 +492,19 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         attempts: req.attempts,
         ..BuildOptions::default()
     };
-    build_levels(&mut headers, &masters, &specs, &ends, opts).map_err(jerr)?;
-    let mut files = Vec::new();
+    build_levels_gated(
+        &mut headers,
+        &masters,
+        &specs,
+        &ends,
+        opts,
+        Some((&gate_public, &gate_key)),
+    )
+    .map_err(jerr)?;
+    let mut files = vec![OutFile {
+        path: format!("intro/{}", gate::MANIFEST_FILE),
+        data: gate::seal_manifest(&gate_key, &manifest).map_err(jerr)?,
+    }];
     let mut dirs = Vec::new();
     for (k, (h, m)) in headers.into_iter().zip(masters).enumerate() {
         let d = level_dir_name(k);
@@ -378,6 +519,10 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         });
         dirs.push(format!("{d}/data"));
     }
+    with(|st| {
+        st.new_gate = None;
+        Ok(())
+    })?;
     to_js(&BuildResult {
         recovery_code: code.to_display(),
         files,
@@ -385,10 +530,10 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
     })
 }
 
-/// Zufälliger Dateiname für ein Rätselbild.
+/// Zufälliger Dateiname für eine verschlüsselte Datei (Rätselbild, Video).
 #[wasm_bindgen]
 pub fn random_image_name() -> String {
-    format!("{}.jpg", hex::encode(random_array::<8>()))
+    gate::random_asset_name()
 }
 
 // ---------------------------------------------------------------- Stick
@@ -407,6 +552,7 @@ pub fn stick_load(levels: JsValue) -> R<usize> {
         st.known.clear();
         st.sealers.clear();
         st.openers.clear();
+        st.gate = None;
         Ok(n)
     })
 }
@@ -420,6 +566,105 @@ pub fn stick_lock() {
         st.known.clear();
         st.sealers.clear();
         st.openers.clear();
+        // Auch das Start-Passwort vergessen: danach kommt wieder die Passwortabfrage.
+        st.gate = None;
+    })
+}
+
+/// Hat der Stick ein Start-Passwort? (neue Sticks immer)
+#[wasm_bindgen]
+pub fn stick_has_gate() -> R<bool> {
+    with(|st| Ok(public_of(&header_of(st, 0)?).map_err(jerr)?.gate.is_some()))
+}
+
+/// Wurde das Start-Passwort in dieser Sitzung schon richtig eingegeben?
+#[wasm_bindgen]
+pub fn stick_gate_is_open() -> bool {
+    ST.with(|s| s.borrow().gate.is_some())
+}
+
+/// Prüft das Start-Passwort mit dem Manifest (`intro/intro.bin`). `false` = falsch.
+#[wasm_bindgen]
+pub fn stick_gate_open(password: &str, manifest: &[u8]) -> R<bool> {
+    let gp = with(|st| {
+        public_of(&header_of(st, 0)?)
+            .map_err(jerr)?
+            .gate
+            .ok_or_else(|| jerr("Dieser Stick hat kein Start-Passwort."))
+    })?;
+    let key = gate::gate_key(&gp, password).map_err(jerr)?;
+    match gate::open_manifest(&key, manifest) {
+        Ok(m) => with(|st| {
+            st.gate = Some((key, m));
+            Ok(true)
+        }),
+        Err(rv_core::Error::WrongKey) => Ok(false),
+        Err(e) => Err(jerr(e)),
+    }
+}
+
+#[derive(Serialize)]
+struct ManifestView {
+    text: String,
+    video: Option<VideoView>,
+}
+
+#[derive(Serialize)]
+struct VideoView {
+    file: String,
+    ext: String,
+}
+
+/// Intro-Text und Video-Datei aus dem Manifest (`null` ohne Start-Passwort).
+#[wasm_bindgen]
+pub fn stick_manifest() -> R<JsValue> {
+    with(|st| match &st.gate {
+        None => Ok(JsValue::NULL),
+        Some((_, m)) => to_js(&ManifestView {
+            text: m.text.clone(),
+            video: m.video.as_ref().map(|v| VideoView {
+                file: gate::asset_name(&v.file).to_string(),
+                ext: v
+                    .ext
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect(),
+            }),
+        }),
+    })
+}
+
+fn gate_key_of(st: &State) -> R<SecretKey> {
+    st.gate
+        .as_ref()
+        .map(|(k, _)| k.clone())
+        .ok_or_else(|| jerr("Bitte zuerst das Passwort eingeben."))
+}
+
+/// Entschlüsselt ein Rätselbild.
+#[wasm_bindgen]
+pub fn asset_open(name: &str, data: &[u8]) -> R<Vec<u8>> {
+    with(|st| {
+        gate::open_bytes(&gate_key_of(st)?, name, data)
+            .map_err(|_| jerr("Ein Rätselbild ist beschädigt."))
+    })
+}
+
+/// Beginnt das blockweise Entschlüsseln einer großen Datei (Intro-Video). Danach wie beim
+/// Tresor `fs_read_header`, `fs_read_chunk`, `fs_read_end` mit dem Handle.
+#[wasm_bindgen]
+pub fn asset_read_begin(name: &str) -> R<JsValue> {
+    with(|st| {
+        let o = gate::asset_opener(&gate_key_of(st)?, name);
+        st.next_handle += 1;
+        let h = st.next_handle;
+        st.openers.insert(h, o);
+        to_js(&ReadStart {
+            handle: h,
+            blob: gate::asset_name(name).to_string(),
+            size: 0.0,
+            header_len: BlobOpener::HEADER_LEN,
+        })
     })
 }
 
@@ -461,11 +706,24 @@ struct RiddleView {
 pub fn stick_riddle() -> R<JsValue> {
     with(|st| {
         let public = public_of(&header_of(st, 0)?).map_err(jerr)?;
+        if public.gate.is_some() && st.gate.is_none() {
+            return Err(jerr("Bitte zuerst das Passwort eingeben."));
+        }
+        let m = st.gate.as_ref().map(|(_, m)| m);
+        let text_of = |i: usize, t: &str| -> String {
+            m.and_then(|m| m.questions.get(i).cloned())
+                .unwrap_or_else(|| t.to_string())
+        };
+        let hint_of = |i: usize, t: &str| -> String {
+            m.and_then(|m| m.hints.get(i).cloned())
+                .unwrap_or_else(|| t.to_string())
+        };
         let file = |n: &str| n.rsplit(['/', '\\']).next().unwrap_or("").to_string();
         let stations = public
             .stations
             .iter()
-            .map(|s| match &s.kind {
+            .enumerate()
+            .map(|(i, s)| match &s.kind {
                 StationKind::ImageSequence {
                     images,
                     pick,
@@ -474,18 +732,18 @@ pub fn stick_riddle() -> R<JsValue> {
                     images: images.iter().map(|i| file(i)).collect(),
                     pick: *pick,
                     ordered: *ordered,
-                    hint: s.hint.clone(),
+                    hint: hint_of(i, &s.hint),
                 },
                 StationKind::ImagePoint { image, cols, rows } => StationView::ImagePoint {
                     image: file(image),
                     cols: *cols,
                     rows: *rows,
-                    hint: s.hint.clone(),
+                    hint: hint_of(i, &s.hint),
                 },
                 StationKind::Question { text, words, .. } => StationView::Question {
-                    text: text.clone(),
+                    text: text_of(i, text),
                     words: *words,
-                    hint: s.hint.clone(),
+                    hint: hint_of(i, &s.hint),
                 },
             })
             .collect();
@@ -582,12 +840,18 @@ pub fn stick_unlock(
             });
         }
         let known = st.known.clone();
-        let res = unlock_level(
+        let gate = if public_of(&base).map_err(jerr)?.gate.is_some() {
+            Some(gate_key_of(st)?)
+        } else {
+            None
+        };
+        let res = unlock_level_gated(
             &header,
             level,
             &known,
             &inputs,
             thesaurus(st)?,
+            gate.as_ref(),
             &mut |done, total| {
                 let _ = progress.call2(
                     &JsValue::NULL,
@@ -610,7 +874,9 @@ pub fn stick_unlock(
                     }
                     let h = header_of(st, j)?;
                     let refs: Vec<&SecretKey> = secrets[..end].iter().collect();
-                    let m = h.unlock(SlotKind::Riddle, &combine(&refs)).map_err(jerr)?;
+                    let m = h
+                        .unlock(SlotKind::Riddle, &combine_gated(gate.as_ref(), &refs))
+                        .map_err(jerr)?;
                     let idx = st.levels[j].index.clone();
                     st.vaults[j] = Some(VaultCore::open(h, m, &idx).map_err(jerr)?);
                 }

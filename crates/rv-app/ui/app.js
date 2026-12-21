@@ -99,7 +99,7 @@ const GRIDS = { fein: [16, 10], mittel: [12, 8], grob: [8, 6] };
 const C = {
   step: 0,
   target: null, targetInfo: null,
-  title: "", introText: "", video: null,
+  title: "", introText: "", video: null, password: "", password2: "",
   stations: [],     // {type, ...}
   previews: {},     // Pfad -> Data-URL
   result: null, creating: false, progress: { step: "", pct: 0 }, error: null, limitOn: false, limitMax: 5,
@@ -116,6 +116,7 @@ function levelEnds() {
 }
 function levelOf(idx) { return levelEnds().filter((e) => e <= idx).length; }
 const STEPS = ["Stick", "Intro", "Stationen", "Stärke", "Schreiben"];
+const MAX_WORDS = 8, MIN_IMAGES = 2, MAX_IMAGES = 25;
 
 async function preview(path) {
   if (!C.previews[path]) C.previews[path] = await invoke("image_preview", { path, max: 700 });
@@ -184,12 +185,31 @@ function viewTarget() {
 }
 
 // --- Schritt 2: Intro ---
+function introValid() { return C.title.trim().length > 0 && C.password === C.password2; }
+
+function passwordBubbles() {
+  return C.password.trim()
+    ? bubbles([["+", "Video, Bilder, Fragen und Hinweise sieht nur, wer das Passwort kennt."],
+        ["+", "Das Passwort ist zusätzlich zum Rätsel nötig: Wer alle Antworten kennt, kommt ohne Passwort trotzdem nicht hinein."],
+        ["-", "Passwort vergessen = Rätsel unlösbar. Dann hilft nur noch der Notfall-Code."]])
+    : bubbles([["-", "Ohne Passwort: Auf dem Stick sind Video und Bilder zwar verschlüsselt (im Explorer nicht zu öffnen), aber jeder, der Start.html öffnet und nur Enter drückt, sieht sie."],
+        ["+", "Die Passwortabfrage erscheint trotzdem – Fremde wissen nicht, dass es leer ist."]]);
+}
+
 function viewIntro() {
+  const pw2 = h("input", { type: "password", value: C.password2, autocomplete: "new-password", placeholder: "Passwort wiederholen",
+    oninput: (e) => { C.password2 = e.target.value; mismatch.hidden = C.password === C.password2; setNext(introValid()); } });
+  const mismatch = h("div", { class: "small", style: "color:var(--bad)", hidden: C.password === C.password2 }, "Die beiden Passwörter sind verschieden.");
+  const pwBubbles = h("div", {}, passwordBubbles());
+  const pw1 = h("input", { type: "password", value: C.password, autocomplete: "new-password", placeholder: "leer lassen = ohne Passwort",
+    oninput: (e) => { C.password = e.target.value; mismatch.hidden = C.password === C.password2; pwBubbles.replaceChildren(passwordBubbles()); setNext(introValid()); } });
   return h("div", { class: "panel" },
     h("h2", {}, "Startbildschirm"),
-    h("p", { class: "muted" }, "Das sieht jeder, der den Stick startet, noch vor dem Rätsel. Nichts davon ist verschlüsselt."),
+    h("p", { class: "muted" }, "Beim Start fragt der Stick zuerst nach dem Passwort. Danach kommen Intro-Text und Video, dann das Rätsel. Ohne Passwort sichtbar ist nur der Titel; Text, Video, Bilder und Fragen liegen verschlüsselt auf dem Stick."),
+    h("label", {}, "Start-Passwort (optional, wird immer abgefragt)"),
+    h("div", { class: "row" }, h("div", { class: "grow" }, pw1), h("div", { class: "grow" }, pw2)), mismatch, pwBubbles,
     h("label", {}, "Titel"),
-    h("input", { type: "text", value: C.title, placeholder: "z. B. Für Lisa", oninput: (e) => { C.title = e.target.value; setNext(C.title.trim().length > 0); } }),
+    h("input", { type: "text", value: C.title, placeholder: "z. B. Für Lisa", oninput: (e) => { C.title = e.target.value; setNext(introValid()); } }),
     h("label", {}, "Text"),
     h("textarea", { oninput: (e) => C.introText = e.target.value, placeholder: "Begrüßung, Anleitung oder ein erster Hinweis …" }, C.introText),
     h("label", {}, "Video (optional, am besten MP4 mit H.264)"),
@@ -200,7 +220,7 @@ function viewIntro() {
       } }, C.video ? "Anderes Video" : "Video wählen"),
       C.video ? h("code", {}, C.video) : h("span", { class: "muted" }, "kein Video"),
       C.video ? h("button", { class: "link", onclick: () => { C.video = null; renderCreator(); } }, "entfernen") : null),
-    navButtons(C.title.trim().length > 0));
+    navButtons(introValid()));
 }
 
 // --- Schritt 3: Stationen ---
@@ -216,27 +236,37 @@ async function stationEditor(st, idx) {
 
   if (st.type === "image_sequence") {
     const srcs = await Promise.all(st.images.map(preview));
+    const n = st.images.length;
     return h("div", { class: "panel station" }, head("Bilder anklicken"),
-      h("p", { class: "muted small" }, "Füge 8 bis 30 Bilder hinzu und klicke dann die richtigen an." + (st.ordered ? " Die Reihenfolge zählt." : "")),
+      h("p", { class: "muted small" }, `Wie viele Bilder, bestimmst du: ${MIN_IMAGES} bis ${MAX_IMAGES}. Klicke dann die richtigen an (beliebig viele).` + (st.ordered ? " Die Reihenfolge zählt." : "")),
       h("div", { class: "row" },
-        h("button", { onclick: async () => {
+        h("button", { disabled: n >= MAX_IMAGES, onclick: async () => {
           const ps = await invoke("pick_files", { kind: "image", multiple: true });
-          for (const p of ps) if (!st.images.includes(p)) st.images.push(p);
+          let skipped = 0;
+          for (const p of ps) {
+            if (st.images.includes(p)) continue;
+            if (st.images.length >= MAX_IMAGES) { skipped++; continue; }
+            st.images.push(p);
+          }
+          st.skipped = skipped;
           rerender();
-        } }, "Bilder hinzufügen"),
+        } }, n >= MAX_IMAGES ? "Maximum erreicht" : "Bilder hinzufügen"),
         h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.ordered, onchange: (e) => { st.ordered = e.target.checked; rerender(); } }), "Reihenfolge zählt"),
-        h("span", { class: "muted small" }, `${st.images.length} Bilder, ${st.solution.length} richtig gewählt`)),
+        h("span", { class: "muted small" }, `${n} von max. ${MAX_IMAGES} Bildern, ${st.solution.length} richtig gewählt`)),
+      st.skipped ? msg("warn", `${st.skipped} Bild(er) nicht übernommen: höchstens ${MAX_IMAGES} Bilder pro Station.`) : null,
+      n > 0 && n < MIN_IMAGES ? msg("warn", `Mindestens ${MIN_IMAGES} Bilder nötig.`) : null,
       h("div", { style: "margin-top:10px" }, imagePicker({
         images: srcs, selection: st.solution, ordered: st.ordered,
         onToggle: (i) => { const p = st.solution.indexOf(i); p >= 0 ? st.solution.splice(p, 1) : st.solution.push(i); rerender(); },
         onRemove: (i) => { st.images.splice(i, 1); st.solution = st.solution.filter((x) => x !== i).map((x) => x > i ? x - 1 : x); rerender(); },
       })),
       bubbles([
-        st.images.length < 8 ? ["-", "Weniger als 8 Bilder sind leicht zu erraten."] : ["+", `${st.images.length} Bilder zur Auswahl.`],
-        st.images.length < 16 ? ["+", "Mehr Bilder (16 oder mehr) erhöhen die Sicherheit deutlich."] : null,
+        n < 6 ? ["-", `Nur ${n} Bilder: sehr leicht zu erraten.`] : n < 12 ? ["-", `${n} Bilder: eher leicht zu erraten.`] : ["+", `${n} Bilder zur Auswahl.`],
+        n < 16 ? ["+", "Mehr Bilder (16 bis 25) erhöhen die Sicherheit deutlich."] : null,
         st.ordered ? ["+", "Reihenfolge zählt: viel mehr Möglichkeiten."] : ["-", "Ohne Reihenfolge gibt es weniger Möglichkeiten."],
         st.solution.length < 3 ? ["-", "Mindestens 3 richtige Bilder empfohlen."] : ["+", `${st.solution.length} richtige Bilder.`],
       ]),
+      await stationMeter(st),
       hint);
   }
 
@@ -284,11 +314,16 @@ async function stationEditor(st, idx) {
 
   const answerRows = st.answers.map((a, i) => {
     const inf = infos[i];
-    const bad = inf.words.length === 0 ? "kein Schlüsselwort erkannt" : inf.words.length > 3 ? "mehr als 3 Schlüsselwörter" : null;
+    const nw = inf.words.length;
+    const bad = nw === 0 ? "kein Schlüsselwort erkannt" : nw > MAX_WORDS ? `mehr als ${MAX_WORDS} Schlüsselwörter` : null;
+    // Je mehr Schlüsselwörter, desto unsicherer, dass die Antwort später genau so getroffen wird.
+    const risk = nw >= 6 ? ["risk3", `▼▼ ${nw} Wörter: riskant – alle müssen später in der Antwort stehen`]
+      : nw >= 4 ? ["risk2", `▼ ${nw} Wörter: schwerer zu treffen`] : null;
     return h("div", { class: "answer" },
       h("div", { class: "row" },
-        h("span", { class: "chip" + (bad ? " bad" : " ok") }, a.concept),
+        h("span", { class: "chip" + (bad ? " bad" : risk ? " " + risk[0] : " ok") }, a.concept),
         bad ? h("span", { class: "small", style: "color:var(--bad)" }, bad) : h("span", { class: "muted small" }, "erkannt: " + inf.words.join(" + ")),
+        !bad && risk ? h("span", { class: "small " + risk[0] + "-text" }, risk[1]) : null,
         st.mode === "synonyms" && inf.words.length === 1 && inf.synsets.length > 0
           ? h("select", { style: "width:auto;max-width:420px", onchange: (e) => {
                 if (e.target.value === "") a.own = true; else { a.own = false; a.key = e.target.value; }
@@ -328,7 +363,7 @@ async function stationEditor(st, idx) {
   box.append(
     h("label", {}, "Frage"),
     h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => { st.text = e.target.value; setNext(C.stations.length > 0 && C.stations.every(stationValid)); } }),
-    h("label", {}, "Richtige Antworten (je 1–3 Schlüsselwörter; weitere Antworten = eigene Synonyme)"),
+    h("label", {}, `Richtige Antworten (je 1–${MAX_WORDS} Schlüsselwörter; weitere Antworten = eigene Synonyme)`),
     ...answerRows,
     h("div", { class: "row", style: "margin-top:6px" }, h("div", { class: "grow" }, addInput), h("button", { onclick: addAnswer }, "Hinzufügen")),
     h("label", {}, "Wie streng?"),
@@ -337,12 +372,30 @@ async function stationEditor(st, idx) {
     bubbles([
       multi ? ["-", "Mehrere Antworten: Diese Frage kann für sich allein geknackt werden und zählt kaum zur Sicherheit."] : ["+", "Genau eine Antwort: Die Frage zählt voll."],
       st.mode === "synonyms" ? ["-", "Synonyme machen das Raten etwas leichter."] : null,
-      st.words >= 2 && !multi ? ["+", "Mehrere Schlüsselwörter in einer Antwort machen das Raten viel schwerer."] : null,
+      st.words >= 2 && !multi ? ["+", "Mehrere Schlüsselwörter in einer Antwort machen das Raten schwerer."] : null,
+      st.words >= 4 ? ["-", `Bis zu ${st.words} Schlüsselwörter: Alle müssen später in der Antwort vorkommen. Mit jedem weiteren Wort wird es unsicherer, dass du (oder der Empfänger) die Antwort genau trifft. Das Entsperren dauert außerdem länger.`] : null,
+      st.words >= 4 ? ["-", "Ab dem 4. Wort steigt die Sicherheit nur noch wenig, weil die Wörter einer Antwort zusammenhängen."] : null,
       ["+", "Am besten: Antworten, die nur wenige kennen und die nirgends im Internet stehen."],
     ]),
+    await stationMeter(st),
     h("label", {}, "Antwort testen"), test, testOut,
     ...hint);
   return box;
+}
+
+// Kleine Stärkeanzeige je Station (gegen Fremde). Zeigt, wie sich Bildzahl und Schlüsselwörter auswirken.
+async function stationMeter(st) {
+  if (!stationValid(st)) return null;
+  try {
+    const s = await invoke("strength", { stations: [toReq(st)], levels: null });
+    const bits = s.per_station[0] || 0;
+    const pct = Math.min(100, bits / 40 * 100);
+    const color = bits < 10 ? "var(--bad)" : bits < 20 ? "var(--warn)" : "var(--ok)";
+    return h("div", { class: "station-meter" },
+      h("span", { class: "small muted" }, "Diese Station allein:"),
+      h("div", { class: "meter small-meter" }, h("div", { style: `width:${pct}%;background:${color}` })),
+      h("span", { class: "small" }, `~${bits.toFixed(0)} Bit`));
+  } catch { return null; }
 }
 
 function bubbles(items) {
@@ -351,9 +404,9 @@ function bubbles(items) {
 }
 
 function stationValid(st) {
-  if (st.type === "image_sequence") return st.images.length >= 2 && st.solution.length >= 1;
+  if (st.type === "image_sequence") return st.images.length >= MIN_IMAGES && st.images.length <= MAX_IMAGES && st.solution.length >= 1;
   if (st.type === "image_point") return !!(st.image && st.point);
-  return st.text.trim() && st.answers.length > 0 && st.answers.every((a) => a.key && a.words >= 1 && a.words <= 3);
+  return st.text.trim() && st.answers.length > 0 && st.answers.every((a) => a.key && a.words >= 1 && a.words <= MAX_WORDS);
 }
 
 async function viewStations() {
@@ -409,7 +462,7 @@ function meter(bits, rating) {
 
 async function viewStrength() {
   const ends = levelEnds();
-  const s = await invoke("strength", { stations: C.stations.map(toReq), levels: ends.length ? ends : null });
+  const s = await invoke("strength", { stations: C.stations.map(toReq), levels: ends.length ? ends : null, password: C.password });
   const labels = C.stations.map((st, i) => `Station ${i + 1}: ${st.type === "question" ? "Frage" : st.type === "image_point" ? "Stelle im Bild" : "Bilder"}`);
   return h("div", { class: "panel" },
     h("h2", {}, "Wie sicher ist das Rätsel?"),
@@ -425,6 +478,10 @@ async function viewStrength() {
         h("div", { class: "small muted" }, "Gegen Fremde"), meter(l.strangers_bits, l.strangers_rating),
         h("div", { class: "small muted" }, "Gegen Bekannte"), meter(l.acquaintances_bits, l.acquaintances_rating),
         l.acquaintances_bits < 30 ? bubbles([["-", "Diese Ebene ist für sich allein schwach. Hier nur weniger wichtige Daten ablegen oder Stationen ergänzen."]]) : null))) : null,
+    h("h3", { style: "margin-top:16px" }, "Start-Passwort"),
+    C.password.trim()
+      ? h("p", { class: "small" }, `Gesetzt (grob ~${Math.round(s.password_bits)} Bit). Zusätzliche Hürde vor dem Rätsel; oben nicht eingerechnet.`)
+      : msg("warn", "Kein Start-Passwort: Wer Start.html öffnet, sieht Video, Bilder und Fragen. Auf dem Stick selbst sind sie trotzdem verschlüsselt."),
     h("details", { style: "margin-top:12px" }, h("summary", { class: "muted" }, "Einzelwerte"),
       h("ul", {}, s.per_station.map((b, i) => h("li", {}, `${labels[i]}: ~${b.toFixed(1)} Bit`)))),
     h("p", { class: "small muted", style: "margin-top:12px" }, "Tipp: Fragen, deren Antworten in sozialen Netzwerken stehen, zählen praktisch nichts."),
@@ -475,7 +532,8 @@ function viewWrite() {
     h("ul", {},
       h("li", {}, "Ziel: ", h("code", {}, C.target)),
       h("li", {}, `${C.stations.length} Stationen` + (levelEnds().length ? `, ${levelEnds().length} Ebenen` : "")),
-      h("li", {}, C.video ? "Intro mit Video" : "Intro ohne Video")),
+      h("li", {}, C.video ? "Intro mit Video (verschlüsselt)" : "Intro ohne Video"),
+      h("li", {}, C.password.trim() ? "Start-Passwort gesetzt" : "Start-Passwort leer (wird trotzdem abgefragt)")),
     h("div", { class: "panel", style: "background:var(--panel2)" },
       h("h3", {}, "Versuche"),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: C.limitOn, onchange: (e) => { C.limitOn = e.target.checked; renderCreator(); } }), "Anzahl der Versuche begrenzen"),
@@ -494,7 +552,7 @@ function viewWrite() {
         C.creating = true; C.error = null; renderCreator();
         try {
           C.result = await invoke("create_stick", { req: {
-            target: C.target, title: C.title, intro_text: C.introText, video: C.video, stations: C.stations.map(toReq),
+            target: C.target, title: C.title, intro_text: C.introText, video: C.video, password: C.password, stations: C.stations.map(toReq),
             attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds() } });
         } catch (e) { C.error = errText(e); }
         C.creating = false; renderCreator();
@@ -527,8 +585,17 @@ async function refreshLevels() { S.open = await invoke("stick_levels").catch(() 
 function startLevel(k) { S.level = k; S.cur = levelRange()[0]; S.unlockMsg = null; S.phase = "riddle"; renderStick(); }
 
 async function startStick() {
+  S.error = null; S.stations = null; S.intro = null;
+  // Zuerst immer das Start-Passwort (neue Sticks). Alte Sticks ohne Passwort gehen direkt weiter.
+  S.gate = await invoke("stick_gate").catch(() => ({ sealed: false, open: false, title: "" }));
+  if (S.gate.sealed && !S.gate.open) { S.phase = "gate"; S.gateMsg = null; return renderStick(); }
+  await loadStickContent();
+}
+
+async function loadStickContent() {
   S.phase = "intro"; S.error = null;
-  S.intro = await invoke("stick_intro");
+  mount(h("div", { class: "center muted" }, "Lade …"));
+  S.intro = await invoke("stick_intro").catch((e) => { S.error = errText(e); return {}; });
   S.attempts = await invoke("stick_attempts").catch(() => null);
   renderStick();
   const view = await invoke("stick_riddle").catch((e) => { S.error = errText(e); return { stations: [], levels: [0] }; });
@@ -542,10 +609,37 @@ async function startStick() {
 }
 
 function renderStick() {
+  if (S.phase === "gate") return mount(viewGate());
   if (S.phase === "intro") return mount(viewIntroScreen());
   if (S.phase === "riddle") return viewRiddle().then((v) => mount(v));
   if (S.phase === "recovery") return mount(viewRecovery());
   if (S.phase === "files") return viewFiles().then((v) => mount(v));
+}
+
+function viewGate() {
+  const g = S.gate || {};
+  const inp = h("input", { type: "password", autocomplete: "off", placeholder: "Passwort", style: "font-size:18px;max-width:360px" });
+  const out = h("div", {}, S.gateMsg);
+  const go = h("button", { class: "primary", style: "font-size:17px;padding:12px 26px", onclick: async () => {
+    go.disabled = true; inp.disabled = true;
+    out.replaceChildren(h("p", { class: "muted" }, "Prüfe Passwort …"));
+    try {
+      const ok = await invoke("stick_gate_open", { password: inp.value });
+      if (ok) { S.gateMsg = null; return loadStickContent(); }
+      out.replaceChildren(msg("err", "Das Passwort stimmt nicht."));
+    } catch (e) { out.replaceChildren(msg("err", errText(e))); }
+    go.disabled = false; inp.disabled = false; inp.select(); inp.focus();
+  } }, "Weiter");
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter" && !go.disabled) go.click(); });
+  setTimeout(() => inp.focus(), 0);
+  return h("div", { class: "wrap intro" },
+    h("h1", { style: "font-size:32px;margin-top:20px" }, g.title || "riddle-vault"),
+    h("div", { class: "panel", style: "text-align:center" },
+      h("p", {}, "Bitte das Passwort eingeben."),
+      h("div", { class: "row", style: "justify-content:center" }, inp),
+      h("div", { class: "row", style: "justify-content:center;margin-top:12px" }, go),
+      out),
+    h("p", { style: "margin-top:30px" }, h("button", { class: "link small", onclick: () => { S.phase = "recovery"; renderStick(); } }, "Notfall-Code verwenden")));
 }
 
 function viewIntroScreen() {
@@ -663,7 +757,7 @@ function viewRecovery() {
   return h("div", { class: "wrap" }, h("div", { class: "panel" },
     h("h2", {}, "Mit Notfall-Code öffnen"),
     h("p", { class: "muted" }, "Groß-/Kleinschreibung und Bindestriche sind egal."), inp, out,
-    h("div", { class: "row spread", style: "margin-top:12px" }, h("button", { onclick: () => { S.phase = "intro"; renderStick(); } }, "← Zurück"), go)));
+    h("div", { class: "row spread", style: "margin-top:12px" }, h("button", { onclick: () => { if (S.gate && S.gate.sealed && !S.intro) startStick(); else { S.phase = "intro"; renderStick(); } } }, "← Zurück"), go)));
 }
 
 // --- Datei-Browser ---
@@ -697,7 +791,7 @@ async function viewFiles() {
     h("td", {}, (f.is_dir ? "📁 " : "📄 ") + f.name), h("td", {}, f.is_dir ? "" : fmtSize(f.size)), h("td", { class: "muted small" }, fmtDate(f.modified))));
   return h("div", { class: "wrap" },
     h("div", { class: "row spread" }, h("h1", {}, (S.intro && S.intro.title) || "Tresor"),
-      h("button", { onclick: async () => { await invoke("stick_lock"); await refreshLevels(); S.attempts = await invoke("stick_attempts").catch(() => null); S.phase = "intro"; S.sel.clear(); renderStick(); } }, "🔒 Sperren")),
+      h("button", { onclick: async () => { await invoke("stick_lock"); await refreshLevels(); S.attempts = await invoke("stick_attempts").catch(() => null); S.sel.clear(); startStick(); } }, "🔒 Sperren")),
     S.levels.length > 1 ? h("div", { class: "row tabs" },
       S.levels.map((_, k) => h("button", { class: k === S.fsLevel ? "primary" : "", disabled: !S.open[k],
         onclick: () => { S.fsLevel = k; S.cwd = "/"; S.sel.clear(); renderStick(); } }, (S.open[k] ? "" : "🔒 ") + `Ebene ${k + 1}`)),

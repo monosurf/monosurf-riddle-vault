@@ -1,10 +1,11 @@
 //! Ersteller-Assistent: Stick vorbereiten, Rätsel bauen, Tresor anlegen.
 
 use crate::common::*;
-use rv_core::crypto::{random_array, SecretKey};
+use rv_core::crypto::SecretKey;
 use rv_core::{Header, KdfParams, RecoveryCode, SlotKind, Vault};
+use rv_riddle::gate::{self, Manifest, VideoRef};
 use rv_riddle::{
-    answer_would_match, build_levels, estimate_levels, estimate_strength, question_keys,
+    answer_would_match, build_levels_gated, estimate_levels, estimate_strength, question_keys,
     AnswerMode, BuildOptions, Solution, StationKind, StationSpec,
 };
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,7 @@ pub fn test_answer(mode: AnswerMode, words: u8, keys: Vec<String>, text: String)
         text: String::new(),
         mode,
         words,
+        sizes: vec![],
     };
     answer_would_match(&kind, &keys, &text, thesaurus())
 }
@@ -122,6 +124,7 @@ impl StationReq {
                 text: text.clone(),
                 mode: *mode,
                 words: *words,
+                sizes: vec![],
             },
         }
     }
@@ -143,10 +146,16 @@ pub struct StrengthInfo {
     acquaintances_rating: &'static str,
     per_station: Vec<f64>,
     levels: Vec<LevelStrength>,
+    /// Grobe Stärke des Start-Passworts (0 = leer). Zählt nicht zum Rätsel.
+    password_bits: f64,
 }
 
 #[tauri::command]
-pub fn strength(stations: Vec<StationReq>, levels: Option<Vec<usize>>) -> StrengthInfo {
+pub fn strength(
+    stations: Vec<StationReq>,
+    levels: Option<Vec<usize>>,
+    password: Option<String>,
+) -> StrengthInfo {
     let kinds: Vec<StationKind> = stations.iter().map(|s| s.kind_for_estimate()).collect();
     let answers: Vec<usize> = stations
         .iter()
@@ -179,6 +188,7 @@ pub fn strength(stations: Vec<StationReq>, levels: Option<Vec<usize>>) -> Streng
         acquaintances_bits: b.total_bits,
         acquaintances_rating: b.rating,
         per_station: a.per_station,
+        password_bits: gate::password_bits(password.as_deref().unwrap_or("")),
     }
 }
 
@@ -188,6 +198,9 @@ pub struct CreateReq {
     pub title: String,
     pub intro_text: String,
     pub video: Option<String>,
+    /// Start-Passwort (darf leer sein, wird trotzdem abgefragt).
+    #[serde(default)]
+    pub password: String,
     pub stations: Vec<StationReq>,
     #[serde(default)]
     pub attempts: Option<rv_riddle::AttemptPolicy>,
@@ -260,6 +273,53 @@ fn copy_with_progress<R: Runtime>(
     Ok(())
 }
 
+/// Verschlüsselt eine Datei blockweise mit dem Tor-Schlüssel (für das Intro-Video).
+fn seal_with_progress<R: Runtime>(
+    src: &Path,
+    dest: &Path,
+    gate_key: &SecretKey,
+    app: &AppHandle<R>,
+    step: &str,
+    from: f64,
+    to: f64,
+) -> CmdResult<()> {
+    use rv_core::vault::CHUNK_SIZE;
+    use std::io::{Read, Write};
+    let total = std::fs::metadata(src).map_err(err)?.len();
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let mut sealer = gate::asset_sealer(gate_key, &name);
+    let mut r = std::fs::File::open(src).map_err(err)?;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(dest).map_err(err)?);
+    w.write_all(&sealer.header_bytes()).map_err(err)?;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut done = 0u64;
+    loop {
+        // Block ganz füllen (read liefert evtl. weniger)
+        let mut n = 0;
+        while n < CHUNK_SIZE {
+            let k = r.read(&mut buf[n..]).map_err(err)?;
+            if k == 0 {
+                break;
+            }
+            n += k;
+        }
+        done += n as u64;
+        let last = done >= total || n < CHUNK_SIZE;
+        w.write_all(&sealer.seal_chunk(&buf[..n], last).map_err(err)?)
+            .map_err(err)?;
+        emit(
+            app,
+            step,
+            from + (to - from) * done as f64 / total.max(1) as f64,
+        );
+        if last {
+            break;
+        }
+    }
+    w.flush().map_err(err)?;
+    Ok(())
+}
+
 fn ext_of(p: &Path) -> String {
     p.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -318,9 +378,13 @@ pub struct CreateResult {
     pub launchers: Vec<String>,
 }
 
+/// Baut die Stationen. Bilder werden verschlüsselt gespeichert; Fragetexte und Hinweise
+/// kommen ins verschlüsselte Manifest (in den Rätseldaten bleiben sie leer).
 fn build_specs<R: Runtime>(
     stations: &[StationReq],
     riddle_dir: &Path,
+    gate_key: &SecretKey,
+    manifest: &mut Manifest,
     app: &AppHandle<R>,
 ) -> CmdResult<Vec<StationSpec>> {
     let total_images: usize = stations
@@ -334,8 +398,10 @@ fn build_specs<R: Runtime>(
         .max(1);
     let mut done = 0usize;
     let mut store = |src: &str| -> CmdResult<String> {
-        let name = format!("{}.jpg", hex::encode(random_array::<8>()));
-        reencode_image(Path::new(src), &riddle_dir.join(&name))?;
+        let name = gate::random_asset_name();
+        let jpeg = reencode_image_bytes(Path::new(src))?;
+        let sealed = gate::seal_bytes(gate_key, &name, &jpeg).map_err(err)?;
+        std::fs::write(riddle_dir.join(&name), sealed).map_err(err)?;
         done += 1;
         emit(
             app,
@@ -346,13 +412,26 @@ fn build_specs<R: Runtime>(
     };
     let mut specs = Vec::new();
     for s in stations {
+        let (question, hint) = match s {
+            StationReq::Question { text, hint, .. } => (text.clone(), hint.clone()),
+            StationReq::ImageSequence { hint, .. } | StationReq::ImagePoint { hint, .. } => {
+                (String::new(), hint.clone())
+            }
+        };
+        if let StationReq::Question { text, .. } = s {
+            if text.trim().is_empty() {
+                return Err("Eine Frage hat keinen Text.".into());
+            }
+        }
+        manifest.questions.push(question);
+        manifest.hints.push(hint);
         specs.push(match s {
             StationReq::ImageSequence {
                 images,
                 pick,
                 ordered,
                 solution,
-                hint,
+                ..
             } => {
                 let names = images
                     .iter()
@@ -364,7 +443,7 @@ fn build_specs<R: Runtime>(
                         pick: *pick,
                         ordered: *ordered,
                     },
-                    hint: hint.clone(),
+                    hint: String::new(),
                     solution: Solution::ImageSequence(solution.clone()),
                 }
             }
@@ -374,29 +453,26 @@ fn build_specs<R: Runtime>(
                 rows,
                 x,
                 y,
-                hint,
+                ..
             } => StationSpec {
                 kind: StationKind::ImagePoint {
                     image: store(image)?,
                     cols: *cols,
                     rows: *rows,
                 },
-                hint: hint.clone(),
+                hint: String::new(),
                 solution: Solution::ImagePoint { x: *x, y: *y },
             },
             StationReq::Question {
-                text,
-                mode,
-                words,
-                keys,
-                hint,
+                mode, words, keys, ..
             } => StationSpec {
                 kind: StationKind::Question {
-                    text: text.clone(),
+                    text: String::new(),
                     mode: *mode,
                     words: *words,
+                    sizes: vec![],
                 },
-                hint: hint.clone(),
+                hint: String::new(),
                 solution: Solution::Question(keys.clone()),
             },
         });
@@ -432,27 +508,44 @@ pub fn create_stick_blocking<R: Runtime>(
     std::fs::create_dir_all(&riddle_dir).map_err(err)?;
     std::fs::create_dir_all(&intro_dir).map_err(err)?;
 
-    let specs = build_specs(&req.stations, &riddle_dir, app)?;
-
-    // Intro
-    let mut intro = IntroConfig {
-        title: req.title.clone(),
+    // Start-Passwort: daraus der Schlüssel für Bilder, Video, Texte (und ein Teil des Rätsel-Slots).
+    emit(app, "Passwort verarbeiten", 0.03);
+    let (gate_public, gate_key) = gate::new_gate(&req.password).map_err(err)?;
+    let mut manifest = Manifest {
         text: req.intro_text.clone(),
+        ..Manifest::default()
+    };
+    let specs = build_specs(&req.stations, &riddle_dir, &gate_key, &mut manifest, app)?;
+
+    // Intro: öffentlich nur der Titel, alles andere verschlüsselt.
+    let intro = IntroConfig {
+        title: req.title.clone(),
+        text: String::new(),
         video: None,
+        sealed: true,
     };
     if let Some(v) = req.video.as_ref().filter(|v| !v.is_empty()) {
         let src = PathBuf::from(v);
-        let name = format!("intro.{}", ext_of(&src));
-        copy_with_progress(
+        let name = gate::random_asset_name();
+        seal_with_progress(
             &src,
             &intro_dir.join(&name),
+            &gate_key,
             app,
-            "Intro-Video kopieren",
+            "Intro-Video verschlüsseln",
             0.2,
             0.6,
         )?;
-        intro.video = Some(name);
+        manifest.video = Some(VideoRef {
+            file: name,
+            ext: ext_of(&src),
+        });
     }
+    std::fs::write(
+        intro_dir.join(gate::MANIFEST_FILE),
+        gate::seal_manifest(&gate_key, &manifest).map_err(err)?,
+    )
+    .map_err(err)?;
     std::fs::write(
         intro_dir.join(INTRO_FILE),
         serde_json::to_vec_pretty(&intro).map_err(err)?,
@@ -484,7 +577,15 @@ pub fn create_stick_blocking<R: Runtime>(
         attempts: req.attempts,
         ..BuildOptions::default()
     };
-    build_levels(&mut headers, &masters, &specs, &ends, opts).map_err(err)?;
+    build_levels_gated(
+        &mut headers,
+        &masters,
+        &specs,
+        &ends,
+        opts,
+        Some((&gate_public, &gate_key)),
+    )
+    .map_err(err)?;
     emit(app, "Tresor anlegen", 0.85);
     for (k, (h, m)) in headers.into_iter().zip(masters).enumerate() {
         let dir = level_dir(&target, k);
@@ -515,7 +616,7 @@ fn readme_text(title: &str) -> String {
 mod tests {
     use super::*;
     use rv_core::Header;
-    use rv_riddle::{unlock, Input, UnlockResult};
+    use rv_riddle::{public_of, unlock_level_gated, Input, LevelResult};
 
     fn make_image(path: &Path, shade: u8) {
         let img = image::RgbImage::from_fn(64, 48, |x, y| {
@@ -546,6 +647,7 @@ mod tests {
             title: "Test".into(),
             intro_text: "Hallo".into(),
             video: Some(src.join("intro.mp4").display().to_string()),
+            password: "Leuchtturm".into(),
             stations: vec![
                 StationReq::ImageSequence {
                     images: imgs.clone(),
@@ -575,15 +677,39 @@ mod tests {
         };
         let res = create_stick_blocking(app.handle(), req).unwrap();
         assert!(!res.launchers.is_empty());
-        assert!(stick.join("intro").join("intro.json").is_file());
-        assert!(stick.join("intro").join("intro.mp4").is_file());
+        let intro_dir = stick.join("intro");
+        assert!(intro_dir.join("intro.json").is_file());
+        assert!(intro_dir.join("intro.bin").is_file());
+        // intro.json, intro.bin (Manifest), verschlüsseltes Video
+        assert_eq!(std::fs::read_dir(&intro_dir).unwrap().count(), 3);
         assert_eq!(std::fs::read_dir(stick.join("assets")).unwrap().count(), 11);
         assert!(is_stick_root(&stick));
-
-        // Metadaten der Bilder: neu kodiert als JPEG
-        for e in std::fs::read_dir(stick.join("assets")).unwrap() {
+        // Öffentlich ist nur der Titel; Text, Video und Fragen sind nirgends im Klartext.
+        let public_intro = std::fs::read_to_string(intro_dir.join("intro.json")).unwrap();
+        assert!(!public_intro.contains("Hallo"));
+        let header_txt = std::fs::read_to_string(level_dir(&stick, 0).join("header.json")).unwrap();
+        assert!(!header_txt.contains("Wo?"));
+        for e in std::fs::read_dir(&intro_dir).unwrap() {
             let b = std::fs::read(e.unwrap().path()).unwrap();
-            assert_eq!(&b[..2], &[0xFF, 0xD8]);
+            assert!(!b.windows(17).any(|w| w == b"kein echtes video"));
+        }
+
+        // Bilder: verschlüsselt (kein JPEG), mit dem Passwort wieder JPEG ohne Metadaten
+        let h0 = Header::load(&level_dir(&stick, 0)).unwrap();
+        let gp = public_of(&h0).unwrap().gate.unwrap();
+        let gk = gate::gate_key(&gp, "Leuchtturm").unwrap();
+        let manifest = std::fs::read(intro_dir.join("intro.bin")).unwrap();
+        let m = gate::open_manifest(&gk, &manifest).unwrap();
+        assert_eq!(m.text, "Hallo");
+        assert_eq!(m.questions[1], "Wo?");
+        assert!(gate::open_manifest(&gate::gate_key(&gp, "falsch").unwrap(), &manifest).is_err());
+        for e in std::fs::read_dir(stick.join("assets")).unwrap() {
+            let e = e.unwrap();
+            let b = std::fs::read(e.path()).unwrap();
+            assert_ne!(&b[..2], &[0xFF, 0xD8]);
+            let name = e.file_name().to_string_lossy().to_string();
+            let jpeg = gate::open_bytes(&gk, &name, &b).unwrap();
+            assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
         }
 
         assert!(level_dir(&stick, 1).join("header.json").is_file());
@@ -594,8 +720,18 @@ mod tests {
             Input::Question("an der Ostsee war das".into()),
             Input::ImagePoint { x: 0.41, y: 0.59 },
         ];
-        let r = unlock(&h, &inputs, thesaurus(), &mut |_, _| {}).unwrap();
-        let UnlockResult::Unlocked(master) = r else {
+        let r = unlock_level_gated(
+            &h,
+            1,
+            &[],
+            &inputs,
+            thesaurus(),
+            Some(&gk),
+            &mut |_, _| {},
+            &mut || true,
+        )
+        .unwrap();
+        let LevelResult::Unlocked { master, .. } = r else {
             panic!("Rätsel sollte aufgehen")
         };
         let mut v = Vault::open(&vault_dir, h, master).unwrap();
@@ -612,6 +748,7 @@ mod tests {
             title: String::new(),
             intro_text: String::new(),
             video: None,
+            password: String::new(),
             stations: vec![StationReq::Question {
                 text: "?".into(),
                 mode: AnswerMode::Exact,

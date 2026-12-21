@@ -19,6 +19,14 @@ use serde::{Deserialize, Serialize};
 
 pub const RIDDLE_VERSION: u32 = 1;
 
+/// Höchstzahl der Schlüsselwörter einer Antwort.
+pub const MAX_WORDS: u8 = 8;
+/// Bild-Stationen: so viele Bilder sind erlaubt.
+pub const MIN_IMAGES: usize = 2;
+pub const MAX_IMAGES: usize = 25;
+/// Höchstzahl der Kandidaten einer Station beim Entsperren (jeder kostet ein Argon2).
+pub const MAX_CANDIDATES: usize = 160;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AnswerMode {
@@ -41,11 +49,15 @@ pub enum StationKind {
     /// Eine Stelle in einem Bild antippen. Das Bild wird in `cols` × `rows` Felder geteilt.
     ImagePoint { image: String, cols: u32, rows: u32 },
     /// Frage in normalen Worten beantworten. `words`: höchste Anzahl Schlüsselwörter
-    /// einer richtigen Antwort (1–3).
+    /// einer richtigen Antwort (1–[`MAX_WORDS`]).
     Question {
         text: String,
         mode: AnswerMode,
         words: u8,
+        /// Ab 4 Schlüsselwörtern: Wortanzahlen der hinterlegten Antworten. Beim Entsperren
+        /// werden nur Wortgruppen dieser Größen probiert (sonst zu viele Kombinationen).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sizes: Vec<u8>,
     },
 }
 
@@ -70,6 +82,9 @@ pub struct RiddlePublic {
     pub stations: Vec<Station>,
     /// Höchstzahl der Kombinationen, die beim Entsperren probiert werden.
     pub max_combinations: usize,
+    /// Start-Passwort (neue Sticks). Fehlt bei alten Sticks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<crate::gate::GatePublic>,
     /// Optionales Versuchslimit für das ganze Rätsel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<AttemptPolicy>,
@@ -260,6 +275,14 @@ pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> V
             }
             out
         }
+        (
+            StationKind::Question {
+                mode, words, sizes, ..
+            },
+            Input::Question(text),
+        ) if *words > 3 => {
+            long_answer_candidates(&content_words(text), *mode, *words, sizes, thesaurus)
+        }
         (StationKind::Question { mode, words, .. }, Input::Question(text)) => {
             let w = content_words(text);
             let syn = *mode == AnswerMode::Synonyms;
@@ -308,6 +331,105 @@ pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> V
     }
 }
 
+/// Alle Teilmengen der Größe `k` (Wörter sortiert verbunden, wie bei `canonical_phrase`).
+/// Bricht ab, sobald `out` mehr als [`MAX_CANDIDATES`] Einträge hat (Antwort zu lang).
+fn subsets(w: &[String], k: usize, out: &mut Vec<String>) {
+    fn rec(w: &[String], k: usize, start: usize, cur: &mut Vec<String>, out: &mut Vec<String>) {
+        if out.len() > MAX_CANDIDATES {
+            return;
+        }
+        if cur.len() == k {
+            let mut c = cur.clone();
+            c.sort();
+            out.push(c.join(" "));
+            return;
+        }
+        for i in start..w.len() {
+            if w.len() - i < k - cur.len() {
+                break;
+            }
+            cur.push(w[i].clone());
+            rec(w, k, i + 1, cur, out);
+            cur.pop();
+        }
+    }
+    if k == 0 || k > w.len() {
+        return;
+    }
+    rec(w, k, 0, &mut Vec::new(), out);
+}
+
+/// Kandidaten für Antworten mit mehr als 3 Schlüsselwörtern: nur Wortgruppen der
+/// hinterlegten Größen; im Synonym-Modus zusätzlich Einzelwörter/Paare im Thesaurus.
+fn long_answer_candidates(
+    w: &[String],
+    mode: AnswerMode,
+    words: u8,
+    sizes: &[u8],
+    thesaurus: &Thesaurus,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |k: String, out: &mut Vec<String>| {
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    };
+    if mode == AnswerMode::Synonyms {
+        let mut units = w.to_vec();
+        subsets(w, 2, &mut units);
+        for u in units {
+            for k in thesaurus.keys_for_canonical(&u) {
+                push(k, &mut out);
+            }
+        }
+    }
+    let all: Vec<u8> = (1..=words).collect();
+    let sizes = if sizes.is_empty() { &all[..] } else { sizes };
+    // Größte Gruppen zuerst: lange Antworten sind wahrscheinlicher gemeint.
+    let mut sz: Vec<u8> = sizes.to_vec();
+    sz.sort_unstable_by(|a, b| b.cmp(a));
+    sz.dedup();
+    for k in sz {
+        let mut units = Vec::new();
+        subsets(w, k as usize, &mut units);
+        for u in units {
+            push(format!("stem:{u}"), &mut out);
+        }
+        if out.len() > MAX_CANDIDATES {
+            break;
+        }
+    }
+    out
+}
+
+/// Anzahl Schlüsselwörter eines Lösungsschlüssels (`stem:a b c` → 3; Synonymgruppen → 1).
+pub fn key_words(key: &str) -> usize {
+    match key.split_once(':') {
+        Some(("stem", k)) => k.split(' ').filter(|x| !x.is_empty()).count(),
+        Some((_, k)) if !k.is_empty() => 1,
+        _ => 0,
+    }
+}
+
+/// Wortanzahlen für [`StationKind::Question::sizes`] (nur ab 4 Schlüsselwörtern gesetzt).
+pub fn question_sizes(words: u8, keys: &[String]) -> Vec<u8> {
+    if words <= 3 {
+        return vec![];
+    }
+    let mut v: Vec<u8> = keys
+        .iter()
+        .filter(|k| k.starts_with("stem:"))
+        .map(|k| key_words(k) as u8)
+        .filter(|&n| n > 0)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    if v.is_empty() {
+        v.push(1);
+    }
+    v
+}
+
 /// Prüft ohne Kryptografie, ob ein Beispielsatz zur hinterlegten Lösung passen würde
 /// (für den Ersteller-Assistenten: „Antwort testen“).
 pub fn answer_would_match(
@@ -316,7 +438,21 @@ pub fn answer_would_match(
     text: &str,
     thesaurus: &Thesaurus,
 ) -> bool {
-    candidates(kind, &Input::Question(text.to_string()), thesaurus)
+    let kind = match kind {
+        StationKind::Question {
+            text: t,
+            mode,
+            words,
+            sizes,
+        } if sizes.is_empty() => StationKind::Question {
+            text: t.clone(),
+            mode: *mode,
+            words: *words,
+            sizes: question_sizes(*words, keys),
+        },
+        k => k.clone(),
+    };
+    candidates(&kind, &Input::Question(text.to_string()), thesaurus)
         .iter()
         .any(|c| keys.contains(c))
 }
@@ -343,10 +479,25 @@ fn tag_of(secret: &SecretKey, bits: u8) -> u32 {
 
 /// Kombiniertes Geheimnis für den Rätsel-Slot aus Stationsgeheimnissen (öffentlich für Ebenen).
 pub fn combine(secrets: &[&SecretKey]) -> [u8; 32] {
+    combine_gated(None, secrets)
+}
+
+/// Wie [`combine`], mit Start-Passwort: `gate` ist der Tor-Schlüssel (siehe [`crate::gate`]).
+pub fn combine_gated(gate: Option<&SecretKey>, secrets: &[&SecretKey]) -> [u8; 32] {
     let parts: Vec<&[u8]> = secrets.iter().map(|s| s.as_bytes().as_slice()).collect();
-    let mut all: Vec<&[u8]> = vec![b"rv/riddle-combine/v1"];
-    all.extend(parts);
-    sha256(&all)
+    match gate {
+        None => {
+            let mut all: Vec<&[u8]> = vec![b"rv/riddle-combine/v1"];
+            all.extend(parts);
+            sha256(&all)
+        }
+        Some(g) => {
+            let r = crate::gate::riddle_secret(g);
+            let mut all: Vec<&[u8]> = vec![b"rv/riddle-combine/v2", r.as_bytes()];
+            all.extend(parts);
+            sha256(&all)
+        }
+    }
 }
 
 fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
@@ -360,6 +511,9 @@ fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
             },
             Solution::ImageSequence(sel),
         ) => {
+            if images.len() < MIN_IMAGES || images.len() > MAX_IMAGES {
+                return bad("Eine Bild-Station braucht 2 bis 25 Bilder");
+            }
             if *pick == 0 || *pick > images.len() || sel.len() != *pick {
                 return bad("Anzahl der Bilder passt nicht");
             }
@@ -379,8 +533,9 @@ fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
                 return bad("Bildpunkt ungültig");
             }
         }
-        (StationKind::Question { words, text, .. }, Solution::Question(keys)) => {
-            if text.trim().is_empty() || keys.is_empty() || !(1..=3).contains(words) {
+        // Der Fragetext darf leer sein: Bei Sticks mit Start-Passwort steht er verschlüsselt im Manifest.
+        (StationKind::Question { words, .. }, Solution::Question(keys)) => {
+            if keys.is_empty() || !(1..=MAX_WORDS).contains(words) {
                 return bad("Frage ungültig");
             }
             for key in keys {
@@ -423,6 +578,18 @@ pub fn build_levels(
     specs: &[StationSpec],
     level_ends: &[usize],
     opts: BuildOptions,
+) -> Result<(), RiddleError> {
+    build_levels_gated(headers, masters, specs, level_ends, opts, None)
+}
+
+/// Wie [`build_levels`], mit Start-Passwort: Tor-Parameter und -Schlüssel (siehe [`crate::gate`]).
+pub fn build_levels_gated(
+    headers: &mut [Header],
+    masters: &[SecretKey],
+    specs: &[StationSpec],
+    level_ends: &[usize],
+    opts: BuildOptions,
+    gate: Option<(&crate::gate::GatePublic, &SecretKey)>,
 ) -> Result<(), RiddleError> {
     if specs.is_empty() {
         return Err(RiddleError::Invalid("keine Stationen".into()));
@@ -486,8 +653,19 @@ pub fn build_levels(
         }
         // Reihenfolge der Slots verrät nichts (sortiert nach Inhalt).
         slots.sort();
+        let kind = match &spec.kind {
+            StationKind::Question {
+                text, mode, words, ..
+            } => StationKind::Question {
+                text: text.clone(),
+                mode: *mode,
+                words: *words,
+                sizes: question_sizes(*words, &materials),
+            },
+            k => k.clone(),
+        };
         stations.push(Station {
-            kind: spec.kind.clone(),
+            kind,
             hint: spec.hint.clone(),
             salt: hex::encode(salt),
             tag_bits,
@@ -502,6 +680,7 @@ pub fn build_levels(
         stations,
         max_combinations: opts.max_combinations,
         attempts: opts.attempts,
+        gate: gate.map(|(p, _)| p.clone()),
         levels: if level_ends.len() > 1 {
             level_ends.to_vec()
         } else {
@@ -512,7 +691,12 @@ pub fn build_levels(
     for ((header, master), &end) in headers.iter_mut().zip(masters).zip(level_ends) {
         header.riddle = json.clone();
         let refs: Vec<&SecretKey> = secrets[..end].iter().collect();
-        header.set_slot(master, SlotKind::Riddle, &combine(&refs), opts.riddle_kdf)?;
+        header.set_slot(
+            master,
+            SlotKind::Riddle,
+            &combine_gated(gate.map(|(_, k)| k), &refs),
+            opts.riddle_kdf,
+        )?;
     }
     Ok(())
 }
@@ -664,13 +848,50 @@ pub fn unlock_level(
     progress: &mut dyn FnMut(usize, usize),
     before_attempt: &mut dyn FnMut() -> bool,
 ) -> Result<LevelResult, RiddleError> {
+    unlock_level_gated(
+        header,
+        level,
+        known,
+        inputs,
+        thesaurus,
+        None,
+        progress,
+        before_attempt,
+    )
+}
+
+/// Wie [`unlock_level`]; `gate` ist der Tor-Schlüssel aus dem Start-Passwort
+/// (Pflicht bei Sticks mit Passwort, sonst `None`).
+#[allow(clippy::too_many_arguments)]
+pub fn unlock_level_gated(
+    header: &Header,
+    level: usize,
+    known: &[SecretKey],
+    inputs: &[Input],
+    thesaurus: &Thesaurus,
+    gate: Option<&SecretKey>,
+    progress: &mut dyn FnMut(usize, usize),
+    before_attempt: &mut dyn FnMut() -> bool,
+) -> Result<LevelResult, RiddleError> {
     let public = public_of(header)?;
+    let gate = match (&public.gate, gate) {
+        (Some(_), None) => return Err(RiddleError::Invalid("Start-Passwort fehlt".into())),
+        (None, _) => None,
+        (Some(_), g) => g,
+    };
     let ends = public.level_ends();
     let end = *ends
         .get(level)
         .ok_or_else(|| RiddleError::Invalid("Ebene".into()))?;
     if known.len() + inputs.len() != end {
         return Err(RiddleError::Invalid("Anzahl der Eingaben".into()));
+    }
+    // Zu lange Antworten erzeugen zu viele Wortgruppen (je ein Argon2): erst kürzen lassen.
+    for (st, inp) in public.stations[known.len()..].iter().zip(inputs) {
+        let n = candidates(&st.kind, inp, thesaurus).len();
+        if n > MAX_CANDIDATES {
+            return Ok(LevelResult::TooManyCombinations { combinations: n });
+        }
     }
     let per_station = filtered_candidates_from(&public, known.len(), inputs, thesaurus)?;
     if per_station.iter().any(|c| c.is_empty()) {
@@ -702,7 +923,7 @@ pub fn unlock_level(
     for n in 0..total {
         let mut combo: Vec<&SecretKey> = known.iter().collect();
         combo.extend(idx.iter().zip(&per_station).map(|(&i, c)| &c[i]));
-        match header.unlock(SlotKind::Riddle, &combine(&combo)) {
+        match header.unlock(SlotKind::Riddle, &combine_gated(gate, &combo)) {
             Ok(master) => {
                 let secrets = combo.into_iter().cloned().collect();
                 return Ok(LevelResult::Unlocked { master, secrets });
@@ -759,7 +980,7 @@ pub fn estimate_strength(kinds: &[StationKind], answers: &[usize], question_bits
             // Mehrere Antworten: Station einzeln knackbar, trägt praktisch nichts bei.
             StationKind::Question { .. } if answers.get(i).copied().unwrap_or(1) > 1 => 1.0,
             StationKind::Question { words, mode, .. } => {
-                let base = question_bits * *words as f64;
+                let base = question_word_bits(*words, question_bits);
                 if *mode == AnswerMode::Synonyms {
                     base - 1.5
                 } else {
@@ -781,6 +1002,13 @@ pub fn estimate_strength(kinds: &[StationKind], answers: &[usize], question_bits
         total_bits: total,
         rating,
     }
+}
+
+/// Ratbarkeit einer Antwort mit `words` Schlüsselwörtern. Die Wörter einer Antwort hängen
+/// zusammen (ein Satz, ein Name): Ab dem 4. Wort zählt jedes nur noch 40 %.
+pub fn question_word_bits(words: u8, question_bits: f64) -> f64 {
+    let w = words as f64;
+    question_bits * w.min(3.0) + question_bits * 0.4 * (w - 3.0).max(0.0)
 }
 
 /// Stärke je Ebene: Weil eine geöffnete Ebene bestätigt, dass ihre Stationen stimmen,

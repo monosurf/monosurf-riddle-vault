@@ -36,6 +36,7 @@ fn main() {
                 text: "Wo waren wir 2019 im Urlaub?".into(),
                 mode: AnswerMode::Exact,
                 words: 1,
+                sizes: vec![],
             },
             hint: String::new(),
             solution: Solution::Question(vec![

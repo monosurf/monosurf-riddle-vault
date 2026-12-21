@@ -116,7 +116,7 @@
   const blobToDataUrl = (b) => new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
 
   // ---------------------------------------------------------------- Stick-Zustand
-  const S = { root: null, levels: 0, urls: [], openUrls: [] };
+  const S = { root: null, levels: 0, urls: [], openUrls: [], videoUrl: null };
   function revoke(list) { list.splice(0).forEach((u) => URL.revokeObjectURL(u)); }
 
   async function loadStick(dir) {
@@ -130,8 +130,15 @@
       levels.push({ header, index: await readBytes(d, "index.bin") });
     }
     await call("stick_load", [levels]);
-    revoke(S.urls); revoke(S.openUrls);
+    forgetDecrypted();
     S.root = dir; S.levels = levels.length;
+  }
+  // Entschlüsselte Bilder/Video/Dateien aus dem Speicher werfen.
+  function forgetDecrypted() { revoke(S.urls); revoke(S.openUrls); if (S.videoUrl) { URL.revokeObjectURL(S.videoUrl); S.videoUrl = null; } }
+  async function introConfig() {
+    const d = await tryDir(root(), INTRO);
+    try { return { dir: d, cfg: JSON.parse(new TextDecoder().decode(await readBytes(d, "intro.json"))) }; }
+    catch { return { dir: d, cfg: {} }; }
   }
   function root() { if (!S.root) throw "Kein Stick geöffnet"; return S.root; }
   async function vaultDir(level) { return getDir(root(), levelDir(level)); }
@@ -176,9 +183,12 @@
   // Eine Datei aus dem Tresor entschlüsseln; `sink(bytes)` erhält die Blöcke der Reihe nach.
   async function readFile(level, path, sink, onBytes) {
     const rs = await call("fs_read_begin", [level, path]);
+    const data = await getDir(await vaultDir(level), "data");
+    await readBlob(rs, await (await data.getFileHandle(rs.blob)).getFile(), sink, onBytes);
+  }
+  // Verschlüsselte Datei (Tresor-Blob oder Intro-Video) blockweise entschlüsseln.
+  async function readBlob(rs, blob, sink, onBytes) {
     try {
-      const data = await getDir(await vaultDir(level), "data");
-      const blob = await (await data.getFileHandle(rs.blob)).getFile();
       const hdr = new Uint8Array(await blob.slice(0, rs.header_len).arrayBuffer());
       const ctl = await call("fs_read_header", [rs.handle, hdr]);
       let off = rs.header_len, n = 0, done = 0;
@@ -191,7 +201,7 @@
         if (last) break;
         off = end; n++;
       }
-      if (done !== rs.size) throw "Datei beschädigt (Größe passt nicht).";
+      if (rs.size && done !== rs.size) throw "Datei beschädigt (Größe passt nicht).";
     } finally { call("fs_read_end", [rs.handle]); }
   }
 
@@ -263,7 +273,7 @@
     lookup_concept: ({ concept }) => call("lookup_concept", [concept]),
     test_answer: ({ mode, words, keys, text }) => call("test_answer", [mode, words, keys, text]),
     analyze_answer: ({ text }) => call("analyze_answer", [text]),
-    strength: ({ stations, levels }) => call("strength", [stations.map(stripStation), levels || null]),
+    strength: ({ stations, levels, password }) => call("strength", [stations.map(stripStation), levels || null, password == null ? null : password]),
 
     async create_stick({ req }) {
       const target = lookup(req.target);
@@ -273,14 +283,17 @@
       if (exists || (await tryDir(target, "cache")) || (await tryDir(target, "vault"))) throw "Auf diesem Stick liegt bereits ein Tresor. Bitte einen leeren Stick oder Ordner wählen.";
       if (!req.stations.length) throw "Mindestens eine Station ist nötig.";
       const p = (step, pct) => emit("create-progress", { step, pct });
-      p("Ordner anlegen", 0.02);
+      p("Passwort verarbeiten", 0.02);
+      // Start-Passwort (darf leer sein): verschlüsselt Bilder, Video, Texte.
+      await call("gate_new", [req.password || ""]);
       const riddleDir = await getDir(target, RIDDLE, true);
       const introDir = await getDir(target, INTRO, true);
       const total = Math.max(1, req.stations.reduce((n, s) => n + (s.type === "image_sequence" ? s.images.length : s.type === "image_point" ? 1 : 0), 0));
       let done = 0;
       const store = async (t) => {
         const name = await call("random_image_name");
-        await writeBytes(riddleDir, name, await toJpeg(lookup(t), 1600, 0.88));
+        const jpeg = new Uint8Array(await (await toJpeg(lookup(t), 1600, 0.88)).arrayBuffer());
+        await writeBytes(riddleDir, name, await call("asset_seal", [name, jpeg], null, [jpeg.buffer]));
         p("Rätselbilder speichern", 0.05 + 0.15 * (++done) / total);
         return name;
       };
@@ -290,18 +303,30 @@
         else if (s.type === "image_point") stations.push({ ...s, image: await store(s.image) });
         else stations.push(s);
       }
-      const intro = { title: req.title, text: req.intro_text, video: null };
+      // Öffentlich bleibt nur der Titel; Text, Video, Fragen und Hinweise sind verschlüsselt.
+      const intro = { title: req.title, text: "", video: null, sealed: true };
+      let video = null;
       if (req.video) {
         const f = lookup(req.video);
-        const name = "intro." + (extOf(f.name) || "mp4");
-        p("Intro-Video kopieren", 0.2);
+        const name = await call("random_image_name");
+        const ws = await call("asset_seal_begin", [name]);
         const w = await (await introDir.getFileHandle(name, { create: true })).createWritable();
-        await f.stream().pipeTo(w);
-        intro.video = name;
+        try {
+          await w.write(ws.header);
+          for (let off = 0; ; off += ws.chunk_size) {
+            const end = Math.min(off + ws.chunk_size, f.size), last = end >= f.size;
+            const pt = new Uint8Array(await f.slice(off, end).arrayBuffer());
+            await w.write(await call("asset_seal_chunk", [ws.handle, pt, last], null, [pt.buffer]));
+            p("Intro-Video verschlüsseln", 0.2 + 0.4 * (f.size ? end / f.size : 1));
+            if (last) break;
+          }
+          await w.close();
+        } catch (e) { try { await w.abort(); } catch { /* egal */ } await removeEntry(introDir, name); throw e; }
+        video = { file: name, ext: extOf(f.name) || "mp4" };
       }
       await writeBytes(introDir, "intro.json", new TextEncoder().encode(JSON.stringify(intro, null, 2)));
       p("Schlüssel berechnen (dauert ein paar Sekunden)", 0.65);
-      const r = await call("build_vaults", [{ stations, attempts: req.attempts || null, levels: req.levels || [] }]);
+      const r = await call("build_vaults", [{ stations, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", video }]);
       p("Tresor anlegen", 0.85);
       for (const d of r.dirs) await dirAt(target, d);
       for (const f of r.files) await writePath(target, f.path, f.data);
@@ -314,10 +339,34 @@
 
     async open_stick({ path }) { await loadStick(lookup(path)); },
 
+    async stick_gate() {
+      const { cfg } = await introConfig();
+      const sealed = !!cfg.sealed && (await call("stick_has_gate"));
+      return { title: cfg.title || "", sealed, open: await call("stick_gate_is_open") };
+    },
+
+    async stick_gate_open({ password }) {
+      const { dir } = await introConfig();
+      const m = dir && (await readBytes(dir, "intro.bin"));
+      if (!m) throw "Auf dem Stick fehlt intro/intro.bin – der Stick ist beschädigt.";
+      return call("stick_gate_open", [password || "", m], null, [m.buffer]);
+    },
+
     async stick_intro() {
-      const d = await getDir(root(), INTRO).catch(() => null);
-      let cfg = {};
-      try { cfg = JSON.parse(new TextDecoder().decode(await readBytes(d, "intro.json"))); } catch { /* ohne Intro */ }
+      const { dir: d, cfg } = await introConfig();
+      const m = await call("stick_manifest");
+      if (m) {
+        // Video einmal entschlüsseln (nur im Arbeitsspeicher, bis zum Sperren).
+        if (m.video && !S.videoUrl) {
+          const f = await tryFile(d, m.video.file);
+          if (f) {
+            const parts = [];
+            await readBlob(await call("asset_read_begin", [m.video.file]), f, (b) => { parts.push(b); });
+            S.videoUrl = URL.createObjectURL(new Blob(parts, { type: MIME[m.video.ext] || "video/mp4" }));
+          }
+        }
+        return { title: cfg.title || "", text: m.text || "", video_path: S.videoUrl };
+      }
       let video_path = null;
       if (cfg.video && d) {
         const f = await tryFile(d, cfg.video.split(/[\\/]/).pop());
@@ -329,10 +378,16 @@
     async stick_riddle() {
       const v = await call("stick_riddle");
       const rd = await getDir(root(), RIDDLE);
+      const sealed = await call("stick_gate_is_open");
       const url = async (n) => {
         const f = await tryFile(rd, n);
         if (!f) throw `Rätselbild ${n} fehlt auf dem Stick.`;
-        const u = URL.createObjectURL(f); S.urls.push(u); return u;
+        let blob = f;
+        if (sealed) {
+          const ct = new Uint8Array(await f.arrayBuffer());
+          blob = new Blob([await call("asset_open", [n, ct], null, [ct.buffer])], { type: "image/jpeg" });
+        }
+        const u = URL.createObjectURL(blob); S.urls.push(u); return u;
       };
       for (const s of v.stations) {
         if (s.type === "image_sequence") s.images = await Promise.all(s.images.map(url));
@@ -364,7 +419,7 @@
     },
 
     stick_levels: () => call("stick_levels"),
-    async stick_lock() { await call("stick_lock"); revoke(S.openUrls); },
+    async stick_lock() { await call("stick_lock"); forgetDecrypted(); },
 
     fs_list: ({ level, dir }) => call("fs_list", [level, dir]),
     async fs_stats({ level }) { return { total_size: await call("fs_total_size", [level]) }; },

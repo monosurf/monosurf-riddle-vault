@@ -5,7 +5,8 @@ use rv_core::crypto::SecretKey;
 use rv_core::SlotKind;
 use rv_core::{EntryKind, Header, RecoveryCode, Vault};
 use rv_riddle::attempts::{self, AttemptState};
-use rv_riddle::{combine, public_of, unlock_level, Input, LevelResult, StationKind};
+use rv_riddle::gate::{self, Manifest};
+use rv_riddle::{combine_gated, public_of, unlock_level_gated, Input, LevelResult, StationKind};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -19,6 +20,8 @@ pub struct AppState {
     /// Stationsgeheimnisse der bereits gelösten Stationen (für die nächste Ebene).
     pub known: Mutex<Vec<SecretKey>>,
     pub temp_dir: Mutex<Option<PathBuf>>,
+    /// Tor-Schlüssel aus dem Start-Passwort und das damit geöffnete Manifest.
+    pub gate: Mutex<Option<(SecretKey, Manifest)>>,
 }
 
 /// Anzahl der Ebenen auf dem Stick (Ordner vault, vault-2, …).
@@ -36,6 +39,46 @@ fn level_count(root: &Path) -> usize {
 fn clear_vaults(state: &AppState) {
     state.vaults.lock().unwrap().clear();
     state.known.lock().unwrap().clear();
+}
+
+fn intro_config(root: &Path) -> IntroConfig {
+    std::fs::read(root.join(INTRO_DIR).join(INTRO_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn gate_key(state: &AppState) -> Option<SecretKey> {
+    state.gate.lock().unwrap().as_ref().map(|(k, _)| k.clone())
+}
+
+/// Manifest (verschlüsselte Texte), falls der Stick ein Start-Passwort hat.
+/// Fehler, wenn das Passwort noch nicht eingegeben wurde.
+fn manifest(state: &AppState, root: &Path) -> CmdResult<Option<Manifest>> {
+    if !intro_config(root).sealed {
+        return Ok(None);
+    }
+    state
+        .gate
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|(_, m)| Some(m.clone()))
+        .ok_or_else(|| "Bitte zuerst das Passwort eingeben.".to_string())
+}
+
+/// Ordner für temporäre Klartext-Kopien (wird beim Sperren/Beenden gelöscht).
+fn temp_dir(state: &AppState) -> CmdResult<PathBuf> {
+    let mut g = state.temp_dir.lock().unwrap();
+    if g.is_none() {
+        let d = std::env::temp_dir().join(format!(
+            "riddle-vault-{}",
+            hex::encode(rv_core::crypto::random_array::<6>())
+        ));
+        std::fs::create_dir_all(&d).map_err(err)?;
+        *g = Some(d);
+    }
+    Ok(g.clone().unwrap())
 }
 
 fn store_vault(state: &AppState, level: usize, v: Vault) {
@@ -90,8 +133,56 @@ pub fn set_root(app: &AppHandle, state: &AppState, p: PathBuf) -> CmdResult<()> 
         .asset_protocol_scope()
         .allow_directory(p.join(INTRO_DIR), false);
     clear_vaults(state);
+    *state.gate.lock().unwrap() = None;
     *state.root.lock().unwrap() = Some(p);
     Ok(())
+}
+
+#[derive(Serialize)]
+pub struct GateInfo {
+    title: String,
+    /// Stick hat ein Start-Passwort (neue Sticks immer).
+    sealed: bool,
+    /// Passwort wurde in dieser Sitzung schon eingegeben.
+    open: bool,
+}
+
+#[tauri::command]
+pub fn stick_gate(state: State<AppState>) -> CmdResult<GateInfo> {
+    let root = state.root()?;
+    let cfg = intro_config(&root);
+    Ok(GateInfo {
+        title: cfg.title,
+        sealed: cfg.sealed,
+        open: state.gate.lock().unwrap().is_some(),
+    })
+}
+
+/// Prüft das Start-Passwort. `false` = falsch.
+#[tauri::command]
+pub async fn stick_gate_open<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    password: String,
+) -> CmdResult<bool> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let root = state.root()?;
+        let header = Header::load(&vault_base(&root)).map_err(err)?;
+        let public = public_of(&header).map_err(err)?;
+        let gp = public.gate.ok_or("Dieser Stick hat kein Start-Passwort.")?;
+        let key = gate::gate_key(&gp, &password).map_err(err)?;
+        let data = std::fs::read(root.join(INTRO_DIR).join(gate::MANIFEST_FILE)).map_err(err)?;
+        match gate::open_manifest(&key, &data) {
+            Ok(m) => {
+                *state.gate.lock().unwrap() = Some((key, m));
+                Ok(true)
+            }
+            Err(rv_core::Error::WrongKey) => Ok(false),
+            Err(e) => Err(err(e)),
+        }
+    })
+    .await
+    .map_err(err)?
 }
 
 #[derive(Serialize)]
@@ -103,12 +194,42 @@ pub struct IntroInfo {
 }
 
 #[tauri::command]
-pub fn stick_intro(state: State<AppState>) -> CmdResult<IntroInfo> {
+pub async fn stick_intro(app: AppHandle) -> CmdResult<IntroInfo> {
+    tauri::async_runtime::spawn_blocking(move || stick_intro_blocking(&app))
+        .await
+        .map_err(err)?
+}
+
+fn stick_intro_blocking(app: &AppHandle) -> CmdResult<IntroInfo> {
+    let state = app.state::<AppState>();
     let root = state.root()?;
-    let cfg: IntroConfig = std::fs::read(root.join(INTRO_DIR).join(INTRO_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let cfg = intro_config(&root);
+    if let Some(m) = manifest(&state, &root)? {
+        // Video in eine temporäre Datei entschlüsseln (nur bis zum Sperren/Beenden).
+        let mut video_path = None;
+        if let (Some(v), Some(key)) = (&m.video, gate_key(&state)) {
+            let src = root.join(INTRO_DIR).join(gate::asset_name(&v.file));
+            if src.is_file() {
+                let dir = temp_dir(&state)?;
+                let ext: String = v
+                    .ext
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                let dest = dir.join(format!("intro.{ext}"));
+                if !dest.is_file() {
+                    decrypt_file(&key, &src, &dest)?;
+                }
+                let _ = app.asset_protocol_scope().allow_directory(&dir, false);
+                video_path = Some(dest.display().to_string());
+            }
+        }
+        return Ok(IntroInfo {
+            title: cfg.title,
+            text: m.text,
+            video_path,
+        });
+    }
     let video_path = cfg
         .video
         .map(|v| {
@@ -154,21 +275,73 @@ pub struct RiddleView {
     levels: Vec<usize>,
 }
 
+/// Entschlüsselt eine mit dem Tor-Schlüssel verschlüsselte Datei blockweise.
+fn decrypt_file(key: &SecretKey, src: &Path, dest: &Path) -> CmdResult<()> {
+    use std::io::{Read, Write};
+    let name = src.file_name().unwrap_or_default().to_string_lossy();
+    let mut o = gate::asset_opener(key, &name);
+    let total = std::fs::metadata(src).map_err(err)?.len();
+    let mut r = std::io::BufReader::new(std::fs::File::open(src).map_err(err)?);
+    let mut hdr = vec![0u8; rv_core::vault::BlobOpener::HEADER_LEN];
+    r.read_exact(&mut hdr).map_err(err)?;
+    let ctl = o.read_header(&hdr).map_err(err)?;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(dest).map_err(err)?);
+    let mut left = total - hdr.len() as u64;
+    let mut buf = vec![0u8; ctl];
+    let mut n = 0u32;
+    loop {
+        let len = (ctl as u64).min(left) as usize;
+        r.read_exact(&mut buf[..len]).map_err(err)?;
+        left -= len as u64;
+        let last = left == 0;
+        w.write_all(&o.open_chunk(&buf[..len], n, last).map_err(err)?)
+            .map_err(err)?;
+        if last {
+            break;
+        }
+        n += 1;
+    }
+    w.flush().map_err(err)
+}
+
 #[tauri::command]
 pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
     let root = state.root()?;
+    let m = manifest(&state, &root)?;
+    let key = gate_key(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let header = Header::load(&vault_base(&root)).map_err(err)?;
         let public = public_of(&header).map_err(err)?;
         let levels = public.level_ends();
         let img = |name: &str| -> CmdResult<String> {
             let file = Path::new(name).file_name().ok_or("Bildname ungültig")?;
-            image_data_url(&riddle_dir(&root).join(file), 1600)
+            let path = riddle_dir(&root).join(file);
+            match (&m, &key) {
+                (Some(_), Some(k)) => {
+                    let data = std::fs::read(&path).map_err(err)?;
+                    let jpeg = gate::open_bytes(k, &file.to_string_lossy(), &data)
+                        .map_err(|_| "Ein Rätselbild ist beschädigt.".to_string())?;
+                    Ok(jpeg_data_url(&jpeg))
+                }
+                _ => image_data_url(&path, 1600),
+            }
+        };
+        // Texte: bei Sticks mit Passwort aus dem Manifest
+        let text_of = |i: usize, public_text: &str| -> String {
+            m.as_ref()
+                .and_then(|m| m.questions.get(i).cloned())
+                .unwrap_or_else(|| public_text.to_string())
+        };
+        let hint_of = |i: usize, public_hint: &str| -> String {
+            m.as_ref()
+                .and_then(|m| m.hints.get(i).cloned())
+                .unwrap_or_else(|| public_hint.to_string())
         };
         public
             .stations
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(i, s)| {
                 Ok(match &s.kind {
                     StationKind::ImageSequence {
                         images,
@@ -178,18 +351,18 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
                         images: images.iter().map(|i| img(i)).collect::<CmdResult<_>>()?,
                         pick: *pick,
                         ordered: *ordered,
-                        hint: s.hint.clone(),
+                        hint: hint_of(i, &s.hint),
                     },
                     StationKind::ImagePoint { image, cols, rows } => StationView::ImagePoint {
                         image: img(image)?,
                         cols: *cols,
                         rows: *rows,
-                        hint: s.hint.clone(),
+                        hint: hint_of(i, &s.hint),
                     },
                     StationKind::Question { text, words, .. } => StationView::Question {
-                        text: text.clone(),
+                        text: text_of(i, text),
                         words: *words,
-                        hint: s.hint.clone(),
+                        hint: hint_of(i, &s.hint),
                     },
                 })
             })
@@ -236,6 +409,7 @@ fn open_lower_levels(
     state: &AppState,
     level: usize,
     secrets: &[SecretKey],
+    gate: Option<&SecretKey>,
 ) -> CmdResult<()> {
     let header0 = Header::load(&vault_base(&root)).map_err(err)?;
     let ends = public_of(&header0).map_err(err)?.level_ends();
@@ -252,7 +426,9 @@ fn open_lower_levels(
         let dir = level_dir(root, j);
         let h = Header::load(&dir).map_err(err)?;
         let refs: Vec<&SecretKey> = secrets[..end].iter().collect();
-        let master = h.unlock(SlotKind::Riddle, &combine(&refs)).map_err(err)?;
+        let master = h
+            .unlock(SlotKind::Riddle, &combine_gated(gate, &refs))
+            .map_err(err)?;
         store_vault(state, j, Vault::open(&dir, h, master).map_err(err)?);
     }
     Ok(())
@@ -290,12 +466,19 @@ pub async fn stick_unlock<R: tauri::Runtime>(
             });
         }
         let known: Vec<SecretKey> = state.known.lock().unwrap().clone();
-        let res = unlock_level(
+        let public = public_of(&base_header).map_err(err)?;
+        let gate = if public.gate.is_some() {
+            Some(gate_key(&state).ok_or("Bitte zuerst das Passwort eingeben.")?)
+        } else {
+            None
+        };
+        let res = unlock_level_gated(
             &header,
             level,
             &known,
             &inputs,
             thesaurus(),
+            gate.as_ref(),
             &mut |done, total| {
                 let _ = app.emit("unlock-progress", UnlockProgress { done, total });
             },
@@ -311,7 +494,7 @@ pub async fn stick_unlock<R: tauri::Runtime>(
                     level,
                     Vault::open(&dir, header, master).map_err(err)?,
                 );
-                open_lower_levels(&root, &state, level, &secrets)?;
+                open_lower_levels(&root, &state, level, &secrets, gate.as_ref())?;
                 *state.known.lock().unwrap() = secrets;
                 UnlockReply::Unlocked
             }
@@ -583,18 +766,7 @@ pub async fn fs_export(
 pub async fn fs_open(app: AppHandle, level: usize, path: String) -> CmdResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let tmp = {
-            let mut g = state.temp_dir.lock().unwrap();
-            if g.is_none() {
-                let d = std::env::temp_dir().join(format!(
-                    "riddle-vault-{}",
-                    hex::encode(rv_core::crypto::random_array::<6>())
-                ));
-                std::fs::create_dir_all(&d).map_err(err)?;
-                *g = Some(d);
-            }
-            g.clone().unwrap()
-        };
+        let tmp = temp_dir(&state)?;
         let name = path.rsplit('/').next().unwrap_or("datei").to_string();
         let sub = tmp.join(hex::encode(rv_core::crypto::random_array::<4>()));
         std::fs::create_dir_all(&sub).map_err(err)?;
@@ -648,6 +820,8 @@ fn wipe_dir(d: &Path) {
 #[tauri::command]
 pub fn stick_lock(state: State<AppState>) {
     clear_vaults(&state);
+    // Auch das Start-Passwort vergessen: danach erscheint wieder die Passwortabfrage.
+    *state.gate.lock().unwrap() = None;
     wipe_temp(&state);
 }
 
@@ -679,6 +853,7 @@ mod tests {
             title: "T".into(),
             intro_text: String::new(),
             video: None,
+            password: String::new(),
             stations: vec![
                 StationReq::ImageSequence {
                     images: imgs.clone(),
@@ -710,6 +885,13 @@ mod tests {
         let state = app.state::<AppState>();
         *state.root.lock().unwrap() = Some(stick.clone());
         let h = app.handle().clone();
+        // Leeres Start-Passwort: ohne Eingabe kein Entsperren, falsches Passwort abgelehnt.
+        assert!(tauri::async_runtime::block_on(stick_unlock(h.clone(), 0, vec![])).is_err());
+        assert!(!tauri::async_runtime::block_on(stick_gate_open(h.clone(), "x".into())).unwrap());
+        assert!(tauri::async_runtime::block_on(stick_gate_open(h.clone(), "".into())).unwrap());
+        let gate_again = || {
+            assert!(tauri::async_runtime::block_on(stick_gate_open(h.clone(), " ".into())).unwrap())
+        };
         let unlock = |level: usize, inputs: Vec<InputReq>| {
             tauri::async_runtime::block_on(stick_unlock(h.clone(), level, inputs)).unwrap()
         };
@@ -742,6 +924,7 @@ mod tests {
 
         stick_lock(app.state::<AppState>());
         assert_eq!(lv(), vec![false, false]);
+        gate_again();
         // Direkt die oberste Ebene: alle Stationen auf einmal, öffnet auch Ebene 1.
         assert!(matches!(
             unlock(1, vec![seq(), q("an der Ostsee"), pt()]),

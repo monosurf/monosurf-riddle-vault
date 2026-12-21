@@ -23,7 +23,7 @@ button:disabled { opacity: .45; cursor: default; }
 button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
 button.danger { border-color: var(--bad); color: var(--bad); }
 button.link { background: none; border: none; color: var(--accent); padding: 0; text-decoration: underline; }
-input[type=text], textarea, select { font: inherit; width: 100%; padding: 9px 11px; border-radius: 8px;
+input[type=text], input[type=password], textarea, select { font: inherit; width: 100%; padding: 9px 11px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--bg); color: var(--text); }
 textarea { min-height: 90px; resize: vertical; }
 label { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 13px; }
@@ -92,3 +92,8 @@ table.files tr:hover td { background: var(--panel2); }
 .level-mark { margin: 6px 0 10px; padding: 8px 12px; border: 1px dashed var(--line, #444); border-radius: 8px; }
 .level-mark.on { border-style: solid; border-color: var(--ok); font-weight: 600; }
 .tabs { margin: 10px 0 4px; }
+.chip.risk2 { border-color: var(--warn); color: var(--warn); } .chip.risk3 { border-color: var(--bad); color: var(--bad); }
+.risk2-text { color: var(--warn); } .risk3-text { color: var(--bad); }
+.station-meter { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.station-meter .small-meter { width: 160px; margin: 0; }
+[hidden] { display: none !important; }

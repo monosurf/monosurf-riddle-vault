@@ -11,13 +11,14 @@ Browser lassen sich mit der Desktop-App öffnen und umgekehrt.
    Rechtsklick → *Öffnen mit* → *Microsoft Edge*.
 3. *Stick / Ordner wählen* → den Stick auswählen → *Dateien bearbeiten* erlauben.
    Lehnt der Browser das ganze Laufwerk ab, auf dem Stick einen Ordner (z. B. `Tresor`) anlegen und den wählen.
-4. Intro, Stationen, Stärke, Schreiben – wie in der Desktop-App. Notfall-Code ausdrucken.
+4. Intro (mit Start-Passwort, darf leer bleiben), Stationen, Stärke, Schreiben – wie in der Desktop-App.
+   Notfall-Code ausdrucken. Intro-Video, Rätselbilder, Intro-Text und Fragen werden verschlüsselt auf den Stick geschrieben.
 
 Auf den Stick kommt `Start.html`, das Startprogramm für den Browser.
 
 ## Stick öffnen
 `Start.html` auf dem Stick doppelt anklicken → *Stick öffnen* → den Stick (bzw. den Ordner mit `Start.html`)
-wählen → *Dateien bearbeiten* erlauben → Rätsel lösen.
+wählen → *Dateien bearbeiten* erlauben → Passwort eingeben (bei leerem Passwort nur *Weiter*) → Rätsel lösen.
 
 Im Tresor: *+ Dateien* verschlüsselt Dateien auf den Stick, *Exportieren* speichert sie entschlüsselt in einen
 Ordner, *Öffnen* zeigt eine Datei in einem neuen Tab (nur im Arbeitsspeicher, bis 1 GB).

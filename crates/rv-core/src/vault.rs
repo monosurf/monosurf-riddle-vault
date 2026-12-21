@@ -395,6 +395,22 @@ pub struct BlobSealer {
 }
 
 impl BlobSealer {
+    /// Blob mit eigenem Schlüssel (außerhalb eines Tresors, z. B. für Rätselbilder).
+    /// `id` geht als AAD ein: Ein Blob lässt sich nicht unter anderem Namen unterschieben.
+    pub fn with_key(key: SecretKey, id: &str) -> BlobSealer {
+        BlobSealer {
+            key,
+            id: id.to_string(),
+            prefix: random_array(),
+            counter: 0,
+            done: false,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -441,6 +457,16 @@ pub struct BlobOpener {
 
 impl BlobOpener {
     pub const HEADER_LEN: usize = BLOB_HEADER_LEN;
+
+    /// Gegenstück zu [`BlobSealer::with_key`].
+    pub fn with_key(key: SecretKey, id: &str) -> BlobOpener {
+        BlobOpener {
+            key,
+            id: id.to_string(),
+            prefix: None,
+            chunk: 0,
+        }
+    }
 
     /// Liest den Blob-Kopf. Gibt die Länge eines vollen verschlüsselten Blocks zurück.
     pub fn read_header(&mut self, hdr: &[u8]) -> Result<usize> {

@@ -25,6 +25,7 @@ fn specs(t: &Thesaurus) -> Vec<StationSpec> {
                 text: "Wo waren wir 2019?".into(),
                 mode: AnswerMode::Exact,
                 words: 1,
+                sizes: vec![],
             },
             hint: String::new(),
             solution: Solution::Question(vec![
@@ -36,6 +37,7 @@ fn specs(t: &Thesaurus) -> Vec<StationSpec> {
                 text: "Womit sind wir gefahren?".into(),
                 mode: AnswerMode::Synonyms,
                 words: 1,
+                sizes: vec![],
             },
             hint: String::new(),
             solution: Solution::Question(vec![syn("Auto")]),
@@ -45,6 +47,7 @@ fn specs(t: &Thesaurus) -> Vec<StationSpec> {
                 text: "Wie hieß Opa?".into(),
                 mode: AnswerMode::Exact,
                 words: 2,
+                sizes: vec![],
             },
             hint: String::new(),
             solution: Solution::Question(vec![question_keys("Karl Weber", AnswerMode::Exact, t)
@@ -174,6 +177,7 @@ fn too_many_combinations_reported() {
             text: "?".into(),
             mode: AnswerMode::Exact,
             words: 2,
+            sizes: vec![],
         },
         hint: String::new(),
         solution: Solution::Question(vec![question_keys(c, AnswerMode::Exact, &t)[0].clone()]),
@@ -254,6 +258,7 @@ fn answer_test_helper() {
         text: "?".into(),
         mode: AnswerMode::Synonyms,
         words: 1,
+        sizes: vec![],
     };
     let key = question_keys("Auto", AnswerMode::Synonyms, &t)[0].clone();
     assert!(answer_would_match(
@@ -282,6 +287,7 @@ fn real_thesaurus_if_present() {
         text: "?".into(),
         mode: AnswerMode::Synonyms,
         words: 1,
+        sizes: vec![],
     };
     let auto = t.synsets_for("Auto");
     assert!(!auto.is_empty());
@@ -321,6 +327,7 @@ fn multiple_answers_and_three_words() {
                 text: "Wo waren wir?".into(),
                 mode: AnswerMode::Exact,
                 words: 1,
+                sizes: vec![],
             },
             hint: String::new(),
             solution: Solution::Question(vec![ex("Ostsee"), ex("Rügen"), ex("Binz")]),
@@ -330,6 +337,7 @@ fn multiple_answers_and_three_words() {
                 text: "Wer war dabei?".into(),
                 mode: AnswerMode::Exact,
                 words: 3,
+                sizes: vec![],
             },
             hint: String::new(),
             solution: Solution::Question(vec![ex("Anna Karl Weber")]),
@@ -547,6 +555,7 @@ fn own_synonyms_in_synonym_mode() {
         text: "?".into(),
         mode: AnswerMode::Synonyms,
         words: 1,
+        sizes: vec![],
     };
     let syn = question_keys("Auto", AnswerMode::Synonyms, &t)[0].clone();
     let own = question_keys("Trabbi", AnswerMode::Exact, &t)[0].clone();
@@ -576,6 +585,7 @@ fn own_synonym_unlocks_vault() {
             text: "Womit?".into(),
             mode: AnswerMode::Synonyms,
             words: 1,
+            sizes: vec![],
         },
         hint: String::new(),
         solution: Solution::Question(vec![
@@ -587,5 +597,121 @@ fn own_synonym_unlocks_vault() {
     for (txt, ok) in [("unser Trabbi", true), ("Pkw", true), ("Fahrrad", false)] {
         let got = try_unlock(&h, &t, &[Input::Question(txt.into())]).is_some();
         assert_eq!(got, ok, "{txt}");
+    }
+}
+
+/// Antworten mit mehr als 3 Schlüsselwörtern: alle Wörter nötig, Reihenfolge und Füllwörter egal.
+#[test]
+fn long_answers_with_many_keywords() {
+    let t = Thesaurus::from_text(THES);
+    let key = question_keys(
+        "Rügen Kap Arkona Leuchtturm Sonnenaufgang",
+        AnswerMode::Exact,
+        &t,
+    )[0]
+    .clone();
+    assert_eq!(key_words(&key), 5);
+    let master = SecretKey::random();
+    let mut h = Header::new();
+    let specs = vec![StationSpec {
+        kind: StationKind::Question {
+            text: "Wo und wann?".into(),
+            mode: AnswerMode::Exact,
+            words: 5,
+            sizes: vec![],
+        },
+        hint: String::new(),
+        solution: Solution::Question(vec![key]),
+    }];
+    build(&mut h, &master, &specs, BuildOptions::for_tests()).unwrap();
+    let ok = "Beim Sonnenaufgang am Leuchtturm vom Kap Arkona auf Rügen";
+    assert!(try_unlock(&h, &t, &[Input::Question(ok.into())]).is_some());
+    // Ein Wort fehlt → falsch
+    let missing = "Sonnenaufgang am Leuchtturm auf Rügen";
+    assert!(try_unlock(&h, &t, &[Input::Question(missing.into())]).is_none());
+    // Viel zu lang → kürzer fassen
+    let long: String = (0..30).map(|i| format!("wort{i} ")).collect();
+    let r = unlock(&h, &[Input::Question(long)], &t, &mut |_, _| {}).unwrap();
+    assert!(matches!(r, UnlockResult::TooManyCombinations { .. }));
+    // Mehr als 8 Schlüsselwörter werden beim Erstellen abgelehnt
+    let nine = question_keys("a1 b2 c3 d4 e5 f6 g7 h8 i9", AnswerMode::Exact, &t)[0].clone();
+    let bad = vec![StationSpec {
+        kind: StationKind::Question {
+            text: "?".into(),
+            mode: AnswerMode::Exact,
+            words: 9,
+            sizes: vec![],
+        },
+        hint: String::new(),
+        solution: Solution::Question(vec![nine]),
+    }];
+    assert!(build(&mut Header::new(), &master, &bad, BuildOptions::for_tests()).is_err());
+}
+
+/// Bild-Stationen: 2 bis 25 Bilder.
+#[test]
+fn image_count_limits() {
+    let master = SecretKey::random();
+    for (n, ok) in [(1, false), (2, true), (25, true), (26, false)] {
+        let specs = vec![StationSpec {
+            kind: StationKind::ImageSequence {
+                images: imgs(n),
+                pick: 1,
+                ordered: false,
+            },
+            hint: String::new(),
+            solution: Solution::ImageSequence(vec![0]),
+        }];
+        let r = build(
+            &mut Header::new(),
+            &master,
+            &specs,
+            BuildOptions::for_tests(),
+        );
+        assert_eq!(r.is_ok(), ok, "{n} Bilder");
+    }
+}
+
+/// Start-Passwort: ohne bzw. mit falschem Tor-Schlüssel kein Entsperren, auch mit richtigen Antworten.
+#[test]
+fn gate_password_required() {
+    let t = Thesaurus::from_text(THES);
+    let master = SecretKey::random();
+    let (gp, gk) = gate::new_gate_with("Leuchtturm", KdfParams::TEST).unwrap();
+    let mut h = Header::new();
+    let ends = [specs(&t).len()];
+    build_levels_gated(
+        std::slice::from_mut(&mut h),
+        std::slice::from_ref(&master),
+        &specs(&t),
+        &ends,
+        BuildOptions::for_tests(),
+        Some((&gp, &gk)),
+    )
+    .unwrap();
+    let pubr = public_of(&h).unwrap();
+    assert_eq!(pubr.gate.as_ref(), Some(&gp));
+    let run = |g: Option<&SecretKey>| {
+        unlock_level_gated(
+            &h,
+            0,
+            &[],
+            &good_inputs(),
+            &t,
+            g,
+            &mut |_, _| {},
+            &mut || true,
+        )
+    };
+    assert!(run(None).is_err());
+    let wrong = gate::gate_key(&gp, "Leuchtturn").unwrap();
+    assert!(matches!(
+        run(Some(&wrong)).unwrap(),
+        LevelResult::Failed { .. }
+    ));
+    let right = gate::gate_key(&gp, "Leuchtturm").unwrap();
+    match run(Some(&right)).unwrap() {
+        LevelResult::Unlocked { master: m, .. } => assert_eq!(m.as_bytes(), master.as_bytes()),
+        _ => panic!("sollte entsperren"),
     }
 }
