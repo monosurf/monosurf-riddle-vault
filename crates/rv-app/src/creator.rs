@@ -111,6 +111,19 @@ pub enum StationReq {
         case: bool,
     },
     /// Ort auf der Karte; `radius` in Metern, `view`: Start-Ausschnitt beim Rätsel.
+    /// Ort im eigenen Bild (offline-Karte); `radius` als Anteil der Bildbreite,
+    /// `aspect` = Bildhöhe / Bildbreite.
+    ImageRadius {
+        image: String,
+        x: f32,
+        y: f32,
+        radius: f32,
+        aspect: f32,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        hint: String,
+    },
     /// Auswahlfrage: `options` vorgegeben, `solution` = Indizes der richtigen.
     Choice {
         #[serde(default)]
@@ -153,6 +166,11 @@ impl StationReq {
                 image: String::new(),
                 cols: *cols,
                 rows: *rows,
+            },
+            StationReq::ImageRadius { radius, aspect, .. } => StationKind::ImageRadius {
+                image: String::new(),
+                cell: *radius,
+                aspect: *aspect,
             },
             StationReq::Choice {
                 options,
@@ -527,7 +545,7 @@ fn build_specs<R: Runtime>(
         .iter()
         .map(|s| match s {
             StationReq::ImageSequence { images, .. } => images.len(),
-            StationReq::ImagePoint { .. } => 1,
+            StationReq::ImagePoint { .. } | StationReq::ImageRadius { .. } => 1,
             _ => 0,
         })
         .sum::<usize>()
@@ -551,6 +569,7 @@ fn build_specs<R: Runtime>(
         let (question, hint) = match s {
             StationReq::Question { text, hint, .. }
             | StationReq::GeoPoint { text, hint, .. }
+            | StationReq::ImageRadius { text, hint, .. }
             | StationReq::Choice { text, hint, .. } => (text.clone(), hint.clone()),
             StationReq::ImageSequence { hint, .. } | StationReq::ImagePoint { hint, .. } => {
                 (String::new(), hint.clone())
@@ -610,6 +629,22 @@ fn build_specs<R: Runtime>(
                     image: store(image)?,
                     cols: *cols,
                     rows: *rows,
+                },
+                hint: String::new(),
+                solution: Solution::ImagePoint { x: *x, y: *y },
+            },
+            StationReq::ImageRadius {
+                image,
+                x,
+                y,
+                radius,
+                aspect,
+                ..
+            } => StationSpec {
+                kind: StationKind::ImageRadius {
+                    image: store(image)?,
+                    cell: *radius,
+                    aspect: *aspect,
                 },
                 hint: String::new(),
                 solution: Solution::ImagePoint { x: *x, y: *y },

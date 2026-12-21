@@ -53,6 +53,13 @@ pub enum StationKind {
     /// Ort auf einer Weltkarte antippen. `cell`: Kantenlänge eines Rasterfelds in
     /// Web-Mercator-Metern (EPSG:3857), siehe [`geo_cell_for`].
     GeoPoint { cell: f64 },
+    /// Ort in einem eigenen Bild (z. B. Karten-Screenshot, offline) mit Radius.
+    /// `cell`: Feldgröße als Anteil der Bildbreite (= Radius), `aspect`: Höhe / Breite.
+    ImageRadius {
+        image: String,
+        cell: f32,
+        aspect: f32,
+    },
     /// Auswahlfrage: aus `count` vorgegebenen Antworten genau `pick` richtige anklicken.
     /// Frage und Antworttexte stehen bei Sticks mit Start-Passwort im Manifest.
     Choice {
@@ -286,6 +293,38 @@ fn geo_cell(lat: f64, lon: f64, cell: f64) -> (i64, i64) {
     ((x / cell).floor() as i64, (y / cell).floor() as i64)
 }
 
+/// Alle Rasterfelder, die höchstens ein Feld (= Radius) vom Punkt entfernt sind, nächste
+/// zuerst: Ein Klick bis zum Radius neben dem Ziel zählt sicher, bis etwa doppelt so weit
+/// manchmal.
+fn near_cells(prefix: &str, x: f64, y: f64, cell: f64) -> Vec<String> {
+    let (hx, hy) = ((x / cell).floor() as i64, (y / cell).floor() as i64);
+    let gap = |v: f64, i: i64| -> f64 {
+        let (lo, hi) = (i as f64 * cell, (i + 1) as f64 * cell);
+        (lo - v).max(v - hi).max(0.0)
+    };
+    let mut near: Vec<(f64, i64, i64)> = Vec::new();
+    for ix in hx - 1..=hx + 1 {
+        for iy in hy - 1..=hy + 1 {
+            let d = gap(x, ix).hypot(gap(y, iy));
+            if d <= cell {
+                near.push((d, ix, iy));
+            }
+        }
+    }
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.iter()
+        .map(|(_, ix, iy)| format!("{prefix}:{ix},{iy}"))
+        .collect()
+}
+
+/// Bildpunkt (relativ 0–1) in Einheiten der Bildbreite, damit Felder quadratisch sind.
+fn image_radius_xy(x: f32, y: f32, aspect: f32) -> (f64, f64) {
+    (
+        x.clamp(0.0, 1.0) as f64,
+        y.clamp(0.0, 1.0) as f64 * aspect as f64,
+    )
+}
+
 fn choice_material(sorted: &[usize]) -> String {
     let joined: Vec<String> = sorted.iter().map(|i| i.to_string()).collect();
     format!("mc:{}", joined.join(","))
@@ -366,31 +405,18 @@ pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> V
             vec![choice_material(&s)]
         }
         (StationKind::GeoPoint { cell }, Input::GeoPoint { lat, lon }) => {
-            // Alle Felder, die höchstens ein Feld (= Radius) vom Klick entfernt sind: Ein
-            // Klick bis zum Radius neben dem Ziel zählt sicher, bis etwa doppelt so weit
-            // manchmal. Nächste Felder zuerst.
             if !(lat.is_finite() && lon.is_finite() && *cell >= 1.0) {
                 return vec![];
             }
             let (x, y) = geo_mercator(*lat, *lon);
-            let (hx, hy) = geo_cell(*lat, *lon, *cell);
-            let gap = |v: f64, i: i64| -> f64 {
-                let (lo, hi) = (i as f64 * cell, (i + 1) as f64 * cell);
-                (lo - v).max(v - hi).max(0.0)
-            };
-            let mut near: Vec<(f64, i64, i64)> = Vec::new();
-            for ix in hx - 1..=hx + 1 {
-                for iy in hy - 1..=hy + 1 {
-                    let d = gap(x, ix).hypot(gap(y, iy));
-                    if d <= *cell {
-                        near.push((d, ix, iy));
-                    }
-                }
+            near_cells("geo", x, y, *cell)
+        }
+        (StationKind::ImageRadius { cell, aspect, .. }, Input::ImagePoint { x, y }) => {
+            if !(x.is_finite() && y.is_finite() && *cell > 0.0) {
+                return vec![];
             }
-            near.sort_by(|a, b| a.0.total_cmp(&b.0));
-            near.iter()
-                .map(|(_, ix, iy)| format!("geo:{ix},{iy}"))
-                .collect()
+            let (x, y) = image_radius_xy(*x, *y, *aspect);
+            near_cells("ir", x, y, *cell as f64)
         }
         (
             StationKind::Question {
@@ -712,6 +738,15 @@ fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
                 return bad("Antwort-Index außerhalb");
             }
         }
+        (StationKind::ImageRadius { cell, aspect, .. }, Solution::ImagePoint { x, y }) => {
+            if !(0.001..=0.5).contains(cell)
+                || !(0.05..=20.0).contains(aspect)
+                || !(0.0..=1.0).contains(x)
+                || !(0.0..=1.0).contains(y)
+            {
+                return bad("Ort im Bild ungültig");
+            }
+        }
         (StationKind::GeoPoint { cell }, Solution::GeoPoint { lat, lon }) => {
             if !(1.0..=1e7).contains(cell)
                 || !(-85.0..=85.0).contains(lat)
@@ -806,12 +841,21 @@ pub fn build_levels_gated(
                 let joined: Vec<String> = s.iter().map(|i| i.to_string()).collect();
                 vec![format!("img:{}", joined.join(","))]
             }
-            Solution::ImagePoint { x, y } => {
-                let StationKind::ImagePoint { cols, rows, .. } = &spec.kind else {
-                    unreachable!()
-                };
-                vec![format!("pt:{},{}", cell_of(*x, *cols), cell_of(*y, *rows))]
-            }
+            Solution::ImagePoint { x, y } => match &spec.kind {
+                StationKind::ImagePoint { cols, rows, .. } => {
+                    vec![format!("pt:{},{}", cell_of(*x, *cols), cell_of(*y, *rows))]
+                }
+                StationKind::ImageRadius { cell, aspect, .. } => {
+                    let (px, py) = image_radius_xy(*x, *y, *aspect);
+                    let c = *cell as f64;
+                    vec![format!(
+                        "ir:{},{}",
+                        (px / c).floor() as i64,
+                        (py / c).floor() as i64
+                    )]
+                }
+                _ => unreachable!(),
+            },
             Solution::Choice(sel) => {
                 let mut s = sel.clone();
                 s.sort_unstable();
@@ -838,9 +882,9 @@ pub fn build_levels_gated(
         } else {
             match spec.kind {
                 StationKind::ImageSequence { .. } | StationKind::Choice { .. } => 0,
-                StationKind::ImagePoint { .. } | StationKind::GeoPoint { .. } => {
-                    opts.tag_bits_point
-                }
+                StationKind::ImagePoint { .. }
+                | StationKind::GeoPoint { .. }
+                | StationKind::ImageRadius { .. } => opts.tag_bits_point,
                 StationKind::Question { .. } => opts.tag_bits_question,
             }
             .min(6)
@@ -1196,6 +1240,10 @@ pub fn estimate_strength(kinds: &[StationKind], answers: &[usize], question_bits
             StationKind::ImagePoint { cols, rows, .. } => ((*cols * *rows) as f64).log2() - 1.0,
             // Ort: Fremde suchen etwa in Deutschland (3,6e11 m²), Bekannte im eigenen Umfeld
             // (~1e9 m²). Trefferfläche ≈ 8 Felder (Radius ≤ Feld ≤ Radius·Streckung).
+            // Ort im Bild: Trefferfläche ≈ 8 Felder von der Bildfläche (Breite 1 × aspect).
+            StationKind::ImageRadius { cell, aspect, .. } => {
+                (*aspect as f64 / (8.1 * (*cell as f64).powi(2))).log2()
+            }
             // Auswahlfrage: reine Ratechance, z. B. 1 aus 4 = 2 Bit, 3 aus 10 ≈ 6,9 Bit.
             StationKind::Choice {
                 count,

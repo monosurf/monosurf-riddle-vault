@@ -278,6 +278,12 @@ pub enum StationView {
         hint: String,
         view: MapView,
     },
+    /// Ort im eigenen Bild
+    ImageRadius {
+        image: String,
+        text: String,
+        hint: String,
+    },
     /// Auswahlfrage; `pick` 0 = Anzahl richtiger wird nicht verraten
     Choice {
         text: String,
@@ -384,6 +390,11 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
                     StationKind::Question { text, words, .. } => StationView::Question {
                         text: text_of(i, text),
                         words: *words,
+                        hint: hint_of(i, &s.hint),
+                    },
+                    StationKind::ImageRadius { image, .. } => StationView::ImageRadius {
+                        image: img(image)?,
+                        text: text_of(i, ""),
                         hint: hint_of(i, &s.hint),
                     },
                     StationKind::Choice {

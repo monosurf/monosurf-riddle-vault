@@ -311,7 +311,7 @@
       await call("gate_new", [req.password || ""]);
       const riddleDir = await getDir(target, RIDDLE, true);
       const introDir = await getDir(target, INTRO, true);
-      const total = Math.max(1, req.stations.reduce((n, s) => n + (s.type === "image_sequence" ? s.images.length : s.type === "image_point" ? 1 : 0), 0));
+      const total = Math.max(1, req.stations.reduce((n, s) => n + (s.type === "image_sequence" ? s.images.length : (s.type === "image_point" || s.type === "image_radius") ? 1 : 0), 0));
       let done = 0;
       const store = async (t) => {
         const name = await call("random_image_name");
@@ -323,7 +323,7 @@
       const stations = [];
       for (const s of req.stations) {
         if (s.type === "image_sequence") { const images = []; for (const i of s.images) images.push(await store(i)); stations.push({ ...s, images }); }
-        else if (s.type === "image_point") stations.push({ ...s, image: await store(s.image) });
+        else if (s.type === "image_point" || s.type === "image_radius") stations.push({ ...s, image: await store(s.image) });
         else stations.push(s);
       }
       // Öffentlich bleibt nur der Titel; Text, Video, Fragen und Hinweise sind verschlüsselt.
@@ -419,7 +419,7 @@
       };
       for (const s of v.stations) {
         if (s.type === "image_sequence") s.images = await Promise.all(s.images.map(url));
-        if (s.type === "image_point") s.image = await url(s.image);
+        if (s.type === "image_point" || s.type === "image_radius") s.image = await url(s.image);
       }
       return v;
     },
@@ -527,6 +527,7 @@
   // Felder, die nur die Oberfläche braucht, vor dem Rechnen entfernen.
   function stripStation(s) {
     if (s.type === "image_sequence") return { type: s.type, images: s.images, pick: s.pick, ordered: s.ordered, solution: s.solution || [], hint: s.hint || "" };
+    if (s.type === "image_radius") return { type: s.type, image: s.image || "", x: s.x || 0, y: s.y || 0, radius: s.radius || 0.03, aspect: s.aspect || 1, text: s.text || "", hint: s.hint || "" };
     if (s.type === "image_point") return { type: s.type, image: s.image || "", cols: s.cols, rows: s.rows, x: s.x || 0, y: s.y || 0, hint: s.hint || "" };
     if (s.type === "choice") return { type: s.type, text: s.text || "", options: s.options || [], solution: s.solution || [], hidden: !!s.hidden, hint: s.hint || "" };
     if (s.type === "geo_point") return { type: s.type, lat: s.lat || 0, lon: s.lon || 0, radius: s.radius || 100, text: s.text || "", hint: s.hint || "", view: s.view || null };

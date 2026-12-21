@@ -210,6 +210,19 @@ pub enum StationReq {
         #[serde(default)]
         case: bool,
     },
+    /// Ort im eigenen Bild (offline-Karte); `radius` als Anteil der Bildbreite,
+    /// `aspect` = Bildhöhe / Bildbreite.
+    ImageRadius {
+        image: String,
+        x: f32,
+        y: f32,
+        radius: f32,
+        aspect: f32,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        hint: String,
+    },
     /// Auswahlfrage: `options` vorgegeben, `solution` = Indizes der richtigen.
     Choice {
         #[serde(default)]
@@ -270,6 +283,16 @@ impl StationReq {
                 sizes: vec![],
                 case: *case,
             },
+            StationReq::ImageRadius {
+                image,
+                radius,
+                aspect,
+                ..
+            } => StationKind::ImageRadius {
+                image: image.clone(),
+                cell: *radius,
+                aspect: *aspect,
+            },
             StationReq::Choice {
                 options,
                 solution,
@@ -297,6 +320,9 @@ impl StationReq {
             }
             StationReq::Question { keys, hint, .. } => (hint, Solution::Question(keys.clone())),
             StationReq::Choice { solution, hint, .. } => (hint, Solution::Choice(solution.clone())),
+            StationReq::ImageRadius { x, y, hint, .. } => {
+                (hint, Solution::ImagePoint { x: *x, y: *y })
+            }
             StationReq::GeoPoint { lat, lon, hint, .. } => (
                 hint,
                 Solution::GeoPoint {
@@ -524,7 +550,8 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
                 }
                 (text.clone(), hint.clone())
             }
-            StationReq::GeoPoint { text, hint, .. } => (text.clone(), hint.clone()),
+            StationReq::GeoPoint { text, hint, .. }
+            | StationReq::ImageRadius { text, hint, .. } => (text.clone(), hint.clone()),
             StationReq::Choice {
                 text,
                 options,
@@ -796,6 +823,12 @@ enum StationView {
         hint: String,
         view: MapView,
     },
+    /// Ort im eigenen Bild
+    ImageRadius {
+        image: String,
+        text: String,
+        hint: String,
+    },
     /// Auswahlfrage; `pick` 0 = Anzahl richtiger wird nicht verraten
     Choice {
         text: String,
@@ -854,6 +887,11 @@ pub fn stick_riddle() -> R<JsValue> {
                 StationKind::Question { text, words, .. } => StationView::Question {
                     text: text_of(i, text),
                     words: *words,
+                    hint: hint_of(i, &s.hint),
+                },
+                StationKind::ImageRadius { image, .. } => StationView::ImageRadius {
+                    image: file(image),
+                    text: text_of(i, ""),
                     hint: hint_of(i, &s.hint),
                 },
                 StationKind::Choice {

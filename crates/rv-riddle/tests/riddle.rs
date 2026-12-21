@@ -921,3 +921,41 @@ fn choice_station() {
         .is_err());
     }
 }
+
+/// Ort im eigenen Kartenbild (offline): Klicks innerhalb des Radius öffnen.
+#[test]
+fn image_radius_station() {
+    let t = Thesaurus::from_text(THES);
+    let (x, y, aspect, r) = (0.62f32, 0.35f32, 0.75f32, 0.03f32);
+    let master = SecretKey::random();
+    let mut h = Header::new();
+    let specs = vec![StationSpec {
+        kind: StationKind::ImageRadius {
+            image: "a.bin".into(),
+            cell: r,
+            aspect,
+        },
+        hint: String::new(),
+        solution: Solution::ImagePoint { x, y },
+    }];
+    build(&mut h, &master, &specs, BuildOptions::for_tests()).unwrap();
+    // Versatz in Bildbreiten; y-Anteil in Bildhöhe umrechnen
+    let off = |dx: f32, dy: f32| Input::ImagePoint {
+        x: x + dx,
+        y: y + dy / aspect,
+    };
+    let d = r * 0.95;
+    let q = d / std::f32::consts::SQRT_2;
+    for inp in [
+        off(0.0, 0.0),
+        off(d, 0.0),
+        off(-d, 0.0),
+        off(0.0, d),
+        off(0.0, -d),
+        off(q, -q),
+    ] {
+        assert!(try_unlock(&h, &t, &[inp.clone()]).is_some(), "{inp:?}");
+    }
+    assert!(try_unlock(&h, &t, &[off(r * 3.5, 0.0)]).is_none());
+    assert!(try_unlock(&h, &t, &[off(0.0, r * 3.5)]).is_none());
+}

@@ -93,11 +93,14 @@ function pointPicker({ src, cols, rows, point, showGrid, onPick }) {
 }
 
 // ---------- Weltkarte (OpenStreetMap-Daten, ohne Bibliothek) ----------
-// Kacheln von CARTO (OSM-Daten, ohne Schlüssel; funktioniert auch aus Start.html ohne Webserver),
-// ersatzweise direkt von OpenStreetMap. Der Anbieter sieht nur den angezeigten Ausschnitt, nie den Klick.
+// Kartenkacheln ohne Schlüssel (OpenStreetMap-Daten). Lädt eine Quelle nicht, wird automatisch die nächste
+// probiert; man kann sie auch von Hand wählen. CARTO entfällt (zeigt seit 2026 „API KEY REQUIRED“).
+// Der Anbieter sieht nur den angezeigten Ausschnitt, nie den Klick.
 const TILES = [
-  { url: (z, x, y) => `https://${"abcd"[(x + y) % 4]}.basemaps.cartocdn.com/rastertiles/voyager/${z}/${x}/${y}.png`, attr: "© OpenStreetMap-Mitwirkende © CARTO" },
-  { url: (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png`, attr: "© OpenStreetMap-Mitwirkende" },
+  { name: "OpenStreetMap Deutschland", url: (z, x, y) => `https://tile.openstreetmap.de/${z}/${x}/${y}.png`, attr: "© OpenStreetMap-Mitwirkende" },
+  { name: "OpenTopoMap", url: (z, x, y) => `https://${"abc"[(x + y) % 3]}.tile.opentopomap.org/${z}/${x}/${y}.png`, attr: "© OpenStreetMap-Mitwirkende, SRTM | © OpenTopoMap (CC-BY-SA)", maxZoom: 17 },
+  { name: "OSM Humanitär", url: (z, x, y) => `https://${"abc"[(x + y) % 3]}.tile.openstreetmap.fr/hot/${z}/${x}/${y}.png`, attr: "© OpenStreetMap-Mitwirkende, Tiles: HOT / OSM France" },
+  { name: "OpenStreetMap", url: (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png`, attr: "© OpenStreetMap-Mitwirkende" },
 ];
 const MAP_DEFAULT = { lat: 51, lon: 10, zoom: 5 };
 let tileProvider = 0;
@@ -121,7 +124,9 @@ function geoMap({ view, point, radius, onPick, search = true }) {
   const over = h("div", { class: "map-over" });
   const status = h("div", { class: "map-status", hidden: true });
   const attr = h("div", { class: "map-attr" }, TILES[tileProvider].attr);
-  const box = h("div", { class: "map" }, tiles, over, status, attr);
+  const source = h("select", { class: "map-source", title: "Kartenquelle", onchange: (e) => { tileProvider = +e.target.value; fails = 0; loaded = 0; attr.textContent = TILES[tileProvider].attr; draw(); } },
+    TILES.map((t, i) => h("option", { value: i, selected: i === tileProvider }, t.name)));
+  const box = h("div", { class: "map" }, tiles, over, status, attr, source);
   let fails = 0, loaded = 0;
   const size = () => [box.clientWidth || 600, box.clientHeight || 380];
   const draw = () => {
@@ -137,8 +142,8 @@ function geoMap({ view, point, radius, onPick, search = true }) {
         img.addEventListener("load", () => { loaded++; status.hidden = true; });
         img.addEventListener("error", () => {
           fails++;
-          if (!loaded && fails >= 3 && tileProvider < TILES.length - 1) { tileProvider++; fails = 0; attr.textContent = TILES[tileProvider].attr; draw(); }
-          else if (!loaded && fails >= 3) { status.hidden = false; status.textContent = "Karte lädt nicht. Ohne Internet bleibt sie grau – Klicken geht trotzdem."; }
+          if (!loaded && fails >= 3 && tileProvider < TILES.length - 1) { tileProvider++; fails = 0; attr.textContent = TILES[tileProvider].attr; source.value = tileProvider; draw(); }
+          else if (!loaded && fails >= 3) { status.hidden = false; status.textContent = "Karte lädt nicht (kein Internet oder Kartendienst gesperrt). Tipp: Kartenbild-Modus geht offline."; }
         });
         imgs.push(img);
       }
@@ -157,7 +162,7 @@ function geoMap({ view, point, radius, onPick, search = true }) {
     }
   };
   const zoomAt = (d, mx, my) => {
-    const z2 = Math.max(2, Math.min(18, view.zoom + d));
+    const z2 = Math.max(2, Math.min(TILES[tileProvider].maxZoom || 18, view.zoom + d));
     if (z2 === view.zoom) return;
     const [w, hgt] = size();
     const [cx, cy] = worldPx(view.lat, view.lon, view.zoom);
@@ -169,7 +174,7 @@ function geoMap({ view, point, radius, onPick, search = true }) {
   };
   let drag = null;
   box.addEventListener("pointerdown", (e) => {
-    if (e.target.closest("button,input,.map-attr")) return;
+    if (e.target.closest("button,input,select,.map-attr")) return;
     drag = { x: e.clientX, y: e.clientY, moved: 0, start: worldPx(view.lat, view.lon, view.zoom) };
     box.setPointerCapture(e.pointerId);
   });
@@ -226,6 +231,7 @@ function geoMap({ view, point, radius, onPick, search = true }) {
 const GRIDS = { fein: [16, 10], mittel: [12, 8], grob: [8, 6] };
 const GEO_RADII = [25, 50, 100, 200, 500, 1000, 2000, 5000];
 const MIN_CHOICES = 2, MAX_CHOICES = 12;
+const IMG_RADII = [1, 2, 3, 5, 8, 12];
 function binom(n, k) { let r = 1; for (let i = 1; i <= k; i++) r = r * (n - k + i) / i; return Math.round(r); }
 
 const C = {
@@ -481,10 +487,43 @@ async function stationEditor(st, idx) {
   if (st.type === "geo_point") {
     st.view = st.view || { ...MAP_DEFAULT };
     const r = st.radius;
-    return h("div", { class: "panel station" }, head("Ort auf der Karte"),
+    const modeSwitch = h("div", { class: "row", style: "margin-bottom:10px" },
+      h("label", { class: "check" }, h("input", { type: "radio", name: `gm${idx}`, checked: st.mode !== "online", onchange: () => { st.mode = "image"; st.point = null; rerender(); } }), "Eigenes Kartenbild (offline)"),
+      h("label", { class: "check" }, h("input", { type: "radio", name: `gm${idx}`, checked: st.mode === "online", onchange: () => { st.mode = "online"; st.point = null; rerender(); } }), "Online-Karte (OpenStreetMap, braucht Internet)"));
+    const question = [h("label", {}, "Frage oder Aufgabe (optional)"),
+      h("input", { type: "text", value: st.text, placeholder: "z. B. Wo haben wir uns das erste Mal getroffen?", oninput: (e) => st.text = e.target.value })];
+    if (st.mode !== "online") {
+      const rp = st.rpct || 3;
+      const src = st.image ? await preview(st.image) : null;
+      let picker = null;
+      if (src) {
+        picker = pointPicker({ src, cols: 1, rows: 1, point: st.point && { x: st.point.x, y: st.point.y }, showGrid: false, onPick: (p) => { st.point = p; rerender(); } });
+        const img = picker.querySelector("img");
+        const setAspect = () => { if (img.naturalWidth) st.aspect = img.naturalHeight / img.naturalWidth; };
+        img.addEventListener("load", setAspect); setAspect();
+        if (st.point) picker.append(h("div", { class: "img-circle", style: `left:${st.point.x * 100}%;top:${st.point.y * 100}%;width:${2 * rp}%` }));
+      }
+      return h("div", { class: "panel station" }, head("Ort auf der Karte"), modeSwitch,
+        h("p", { class: "muted small" }, "Mach einen Screenshot einer Karte (z. B. aus Google Maps oder OpenStreetMap), lade ihn hier hoch und klicke den richtigen Ort an. Das Bild liegt verschlüsselt auf dem Stick, beim Lösen braucht man kein Internet. Ein Klick im Kreis zählt immer, bis etwa doppelt so weit manchmal auch."),
+        question,
+        h("div", { class: "row", style: "margin:10px 0" },
+          h("button", { onclick: async () => { const [p] = await invoke("pick_files", { kind: "image", multiple: false }); if (p) { st.image = p; st.point = null; st.aspect = null; rerender(); } } }, st.image ? "Anderes Kartenbild" : "Kartenbild wählen"),
+          h("label", {}, "Radius"),
+          h("select", { style: "width:auto", onchange: (e) => { st.rpct = +e.target.value; rerender(); } },
+            IMG_RADII.map((v) => h("option", { value: v, selected: v === rp }, `${String(v).replace(".", ",")} % der Bildbreite`)))),
+        picker,
+        st.image && !st.point ? msg("warn", "Noch keinen Ort angeklickt.") : null,
+        bubbles([
+          rp <= 2 ? ["+", "Kleiner Kreis: schwer zu erraten. Man muss aber genau treffen."] : rp >= 8 ? ["-", "Großer Kreis: leicht zu raten."] : ["+", "Mittlerer Kreis: guter Kompromiss."],
+          ["+", "Funktioniert ohne Internet; niemand sieht, welche Gegend gezeigt wird."],
+          ["-", "Ein großer Ausschnitt (ganzes Land) mit kleinem Kreis ist sicherer als ein Stadtplan, auf dem nur wenige Stellen in Frage kommen."],
+        ]),
+        await stationMeter(st),
+        hint);
+    }
+    return h("div", { class: "panel station" }, head("Ort auf der Karte"), modeSwitch,
       h("p", { class: "muted small" }, "Suche oder verschiebe die Karte, zoome hinein und klicke den richtigen Ort an. Beim Rätsel zählt jeder Klick innerhalb des Kreises; knapp außerhalb (bis etwa doppelt so weit) manchmal auch."),
-      h("label", {}, "Frage oder Aufgabe (optional)"),
-      h("input", { type: "text", value: st.text, placeholder: "z. B. Wo haben wir uns das erste Mal getroffen?", oninput: (e) => st.text = e.target.value }),
+      question,
       h("div", { class: "row", style: "margin:10px 0" },
         h("label", {}, "Radius"),
         h("select", { style: "width:auto", onchange: (e) => { st.radius = +e.target.value; rerender(); } },
@@ -654,7 +693,7 @@ function bubbles(items) {
 function stationValid(st) {
   if (st.type === "image_sequence") return st.images.length >= MIN_IMAGES && st.images.length <= MAX_IMAGES && st.solution.length >= 1;
   if (st.type === "image_point") return !!(st.image && st.point);
-  if (st.type === "geo_point") return !!st.point;
+  if (st.type === "geo_point") return st.mode === "online" ? !!st.point : !!(st.image && st.point && st.aspect);
   if (st.type === "choice") return st.text.trim() && st.options.length >= MIN_CHOICES && st.options.every((o) => o.trim())
     && st.solution.length >= 1 && st.solution.length < st.options.length;
   return st.text.trim() && st.answers.length > 0 && st.answers.every((a) => a.key && a.words >= 1 && Math.max(a.words, a.altWords || 0) <= MAX_WORDS);
@@ -683,7 +722,7 @@ async function viewStations() {
         h("button", { onclick: () => add({ type: "image_sequence", images: [], solution: [], ordered: true }) }, "+ Bilder anklicken"),
         h("button", { onclick: () => add({ type: "image_point", image: null, point: null, grid: "mittel" }) }, "+ Stelle im Bild"),
         h("button", { onclick: () => add({ type: "choice", text: "", options: ["", "", "", "", "", "", "", ""], solution: [], hidden: true }) }, "+ Auswahlfrage"),
-        h("button", { onclick: () => add({ type: "geo_point", text: "", point: null, radius: 100, start: "europe" }) }, "+ Ort auf Karte")),
+        h("button", { onclick: () => add({ type: "geo_point", mode: "image", image: null, rpct: 3, text: "", point: null, radius: 100, start: "europe" }) }, "+ Ort auf Karte")),
       h("label", { class: "check", style: "margin-top:12px" },
         h("input", { type: "checkbox", checked: C.shuffle, onchange: (e) => { C.shuffle = e.target.checked; } }),
         "Bilder auf dem Stick bei jedem Start in neuer Reihenfolge zeigen (schützt vor Mitgucken: Wer zuschaut, kann sich keine Positionen merken)"),
@@ -709,6 +748,10 @@ function toReq(st) {
   }
   if (st.type === "choice")
     return { type: st.type, text: st.text, options: st.options.map((o) => o.trim()), solution: st.solution, hidden: !!st.hidden, hint: st.hint };
+  if (st.type === "geo_point" && st.mode !== "online") {
+    const p = st.point || { x: 0.5, y: 0.5 };
+    return { type: "image_radius", image: st.image || "", x: p.x, y: p.y, radius: (st.rpct || 3) / 100, aspect: st.aspect || 1, text: st.text || "", hint: st.hint };
+  }
   if (st.type === "geo_point") {
     const view = st.start === "world" ? { lat: 30, lon: 10, zoom: 2 } : st.start === "here" && st.startView ? st.startView : null;
     const p = st.point || { lat: 0, lon: 0 };
@@ -809,8 +852,9 @@ function coachTips() {
       if (c < 100) tips.push(`${label(i)}: Auswahlfrage mit nur ${c} Möglichkeiten. Mehr Antworten (8–12) und mehrere richtige nehmen.`);
       if (!st.hidden) tips.push(`${label(i)}: „Nicht verraten, wie viele richtig sind“ einschalten.`);
     }
-    if (st.type === "geo_point" && st.radius >= 1000) tips.push(`${label(i)}: Radius ${fmtMeters(st.radius)} ist groß. 100–200 m sind deutlich schwerer zu raten.`);
-    if (st.type === "geo_point" && st.start === "here") tips.push(`${label(i)}: Der Start-Ausschnitt der Karte verrät die Gegend.`);
+    if (st.type === "geo_point" && st.mode !== "online" && (st.rpct || 3) >= 8) tips.push(`${label(i)}: Kreis kleiner machen (2–3 % der Bildbreite).`);
+    if (st.type === "geo_point" && st.mode === "online" && st.radius >= 1000) tips.push(`${label(i)}: Radius ${fmtMeters(st.radius)} ist groß. 100–200 m sind deutlich schwerer zu raten.`);
+    if (st.type === "geo_point" && st.mode === "online" && st.start === "here") tips.push(`${label(i)}: Der Start-Ausschnitt der Karte verrät die Gegend.`);
   });
   if (n < 4) tips.push(`Nur ${n} Station(en). 6 bis 8 Stationen sind deutlich sicherer.`);
   if (!imgSt.length) tips.push("Mindestens eine Bild-Station mit vielen Bildern einbauen: Bilder kann man nicht im Internet nachschlagen.");
@@ -985,7 +1029,7 @@ async function loadStickContent() {
   if (note) note.replaceChildren(...levelNote());
   S.inputs = S.stations.map((st) =>
     st.type === "image_sequence" ? { type: st.type, selection: [] } :
-    st.type === "image_point" ? { type: st.type, point: null } :
+    st.type === "image_point" || st.type === "image_radius" ? { type: "image_point", point: null } :
     st.type === "choice" ? { type: st.type, selection: [] } :
     st.type === "geo_point" ? { type: st.type, point: null, view: { ...MAP_DEFAULT, ...(st.view || {}) } } : { type: "question", text: "" });
 }
@@ -1072,7 +1116,7 @@ function attemptsNote() {
 
 function answered(st, inp) {
   if (st.type === "image_sequence") return inp.selection.length === st.pick;
-  if (st.type === "image_point" || st.type === "geo_point") return !!inp.point;
+  if (st.type === "image_point" || st.type === "geo_point" || st.type === "image_radius") return !!inp.point;
   if (st.type === "choice") return st.pick ? inp.selection.length === st.pick : inp.selection.length > 0;
   return inp.text.trim().length > 0;
 }
@@ -1095,6 +1139,10 @@ async function viewRiddle() {
   } else if (st.type === "image_point") {
     body = h("div", {}, h("p", {}, "Tippe die richtige Stelle an."),
       pointPicker({ src: st.image, cols: st.cols, rows: st.rows, point: inp.point, showGrid: false, onPick: (p) => { inp.point = p; renderStick(); } }));
+  } else if (st.type === "image_radius") {
+    body = h("div", {}, h("h2", {}, st.text || "Wo ist es?"),
+      h("p", { class: "muted small" }, "Klicke den richtigen Ort im Bild an."),
+      pointPicker({ src: st.image, cols: 1, rows: 1, point: inp.point, showGrid: false, onPick: (p) => { inp.point = p; renderStick(); } }));
   } else if (st.type === "choice") {
     const order = (S.order && S.order[S.cur]) || st.options.map((_, i) => i);
     body = h("div", {}, h("h2", {}, st.text),

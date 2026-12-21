@@ -51,9 +51,10 @@ Unter Windows startet nichts automatisch, `Start.exe` muss einmal doppelt angekl
 
 Ort auf Karte: Gespeichert wird nur ein Rasterfeld (Web-Mercator, Feldgröße = Radius) als Schlüsselmaterial, nie die
 Koordinate. Beim Lösen werden die Felder im Umkreis eines Radius um den Klick probiert: Ein Klick bis zum Radius neben
-dem Ziel zählt immer, bis etwa zum doppelten Radius manchmal. Die Karte braucht Internet (Kacheln von CARTO bzw.
-OpenStreetMap, Suche über Photon/Nominatim); der Anbieter sieht den angezeigten Ausschnitt, nicht den Klick.
-what3words wurde verworfen: geschlossener Dienst, braucht einen Online-Schlüssel.
+dem Ziel zählt immer, bis etwa zum doppelten Radius manchmal. Die Online-Karte braucht Internet (Kacheln von OSM Deutschland,
+OpenTopoMap, OSM France oder OpenStreetMap ohne Schlüssel, Suche über Photon/Nominatim); der Anbieter sieht den angezeigten Ausschnitt, nicht den Klick.
+Offline-Variante: eigenes Kartenbild (Screenshot), Ort anklicken, Radius in Prozent der Bildbreite; das Bild liegt
+verschlüsselt auf dem Stick, gleiche Rasterlogik wie online. what3words wurde verworfen: geschlossener Dienst, braucht einen Online-Schlüssel.
 
 Empfehlung: mindestens 6 bis 8 Stationen, davon 2 mit Bildern. Beim Erstellen zeigt eine Stärkeanzeige, wie stark das Rätsel ist, und warnt bei zu schwachen Kombinationen.
 
