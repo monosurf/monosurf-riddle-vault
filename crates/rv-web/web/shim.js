@@ -298,6 +298,7 @@
     lookup_concept: ({ concept }) => call("lookup_concept", [concept]),
     test_answer: ({ mode, words, keys, text, caseSensitive }) => call("test_answer", [mode, words, keys, text, !!caseSensitive]),
     analyze_answer: ({ text }) => call("analyze_answer", [text]),
+    check_stations: ({ stations }) => call("check_stations", [stations.map(stripStation)]),
     strength: ({ stations, levels, password }) => call("strength", [stations.map(stripStation), levels || null, password == null ? null : password]),
 
     async create_stick({ req }) {

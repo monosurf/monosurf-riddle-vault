@@ -285,6 +285,39 @@ pub struct StrengthInfo {
     password_bits: f64,
 }
 
+/// Prüft jede Station; je Station `None` (in Ordnung) oder ein Hinweis.
+#[tauri::command]
+pub fn check_stations(stations: Vec<StationReq>) -> Vec<Option<String>> {
+    stations
+        .iter()
+        .map(|s| {
+            let solution = match s {
+                StationReq::ImageSequence { solution, .. } => {
+                    Solution::ImageSequence(solution.clone())
+                }
+                StationReq::ImagePoint { x, y, .. } | StationReq::ImageRadius { x, y, .. } => {
+                    Solution::ImagePoint { x: *x, y: *y }
+                }
+                StationReq::Question { keys, .. } => Solution::Question(keys.clone()),
+                StationReq::Choice { solution, .. } => Solution::Choice(solution.clone()),
+                StationReq::Places { places, .. } => {
+                    Solution::Places(places.iter().map(|p| (p.a, p.b)).collect())
+                }
+                StationReq::GeoPoint { lat, lon, .. } => Solution::GeoPoint {
+                    lat: *lat,
+                    lon: *lon,
+                },
+            };
+            rv_riddle::check_station(&StationSpec {
+                kind: s.kind_for_estimate(),
+                hint: String::new(),
+                solution,
+            })
+            .err()
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub fn strength(
     stations: Vec<StationReq>,

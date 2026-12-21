@@ -47,9 +47,13 @@ Unter Windows startet nichts automatisch, `Start.exe` muss einmal doppelt angekl
 | Bildpunkt | Eine Stelle in einem Foto antippen (Raster mit Toleranz) | ~10 Bit |
 | Frage | In normalen Worten antworten | ~10–25 Bit gegen Fremde, weniger gegen Bekannte |
 | Auswahlfrage | 2–12 Antworten vorgegeben, die richtigen anklicken (Anzahl optional verborgen) | 8 aus 12, 3 richtig: ~8 Bit; verborgen: ~12 Bit; 1 aus 4: nur 2 Bit |
-| Ort auf Karte | Ort auf einer OpenStreetMap-Karte anklicken, Radius 25 m–5 km | 200 m: ~19 Bit gegen Fremde, deutlich weniger, wenn man die Gegend kennt |
+| Ortsrätsel | 1–8 Orte auf Kartenbild (offline) oder Online-Karte, je eigener Radius, k von n müssen stimmen | je Ort wie unten; k von n ≈ Summe der k schwächsten Orte minus Prüfwerte |
 
-Ort auf Karte: Gespeichert wird nur ein Rasterfeld (Web-Mercator, Feldgröße = Radius) als Schlüsselmaterial, nie die
+Ortsrätsel: Das Stationsgeheimnis wird per Shamir (GF(256)) in n Anteile geteilt, k reichen. Jeder Anteil ist mit dem
+Rasterfeld seines Orts verschlüsselt (Argon2 8 MiB je Feld, 3-Bit-Prüfwert je Ort, 8-Bit-Prüfwert der Station).
+Beim Lösen werden Markierungen ohne Zuordnung gesetzt.
+
+Einzelner Ort (ältere Sticks): Gespeichert wird nur ein Rasterfeld (Web-Mercator, Feldgröße = Radius) als Schlüsselmaterial, nie die
 Koordinate. Beim Lösen werden die Felder im Umkreis eines Radius um den Klick probiert: Ein Klick bis zum Radius neben
 dem Ziel zählt immer, bis etwa zum doppelten Radius manchmal. Die Online-Karte braucht Internet (Kacheln von OSM Deutschland,
 OpenTopoMap, OSM France oder OpenStreetMap ohne Schlüssel, Suche über Photon/Nominatim); der Anbieter sieht den angezeigten Ausschnitt, nicht den Klick.

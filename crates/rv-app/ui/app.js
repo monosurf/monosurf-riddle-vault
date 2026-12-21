@@ -282,9 +282,47 @@ async function preview(path) {
   return C.previews[path];
 }
 
+// Bis zu welchem Schritt man springen darf: bis zum ersten unvollständigen.
+function maxStep() {
+  if (!(C.target && C.targetInfo && !C.targetInfo.has_vault)) return 0;
+  if (!introValid()) return 1;
+  if (!(C.stations.length && C.stations.every(stationValid))) return 2;
+  return 4;
+}
 function stepsBar() {
+  const max = C.creating || C.result ? -1 : maxStep();
   return h("div", { class: "steps" }, STEPS.map((s, i) =>
-    h("span", { class: i === C.step ? "on" : i < C.step ? "done" : "" }, `${i + 1}. ${s}`)));
+    h("span", { class: (i === C.step ? "on" : i < C.step ? "done" : "") + (i <= max && i !== C.step ? " jump" : ""),
+      title: i <= max && i !== C.step ? `Zu „${s}“ springen` : null,
+      onclick: i <= max && i !== C.step ? () => { C.step = i; renderCreator(); } : null }, `${i + 1}. ${s}`)));
+}
+// Zur Station springen (im Schritt Stationen)
+function jumpToStation(i) {
+  const go = () => document.getElementById(`st-${i}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (C.step !== 2) { C.step = 2; renderCreator(); setTimeout(go, 300); } else go();
+}
+function stationTitle(st) {
+  return st.type === "question" ? (st.text.trim() ? `Frage: ${st.text.trim().slice(0, 30)}` : "Frage")
+    : st.type === "image_point" ? "Stelle im Bild" : st.type === "places" ? `Ortsrätsel${st.text.trim() ? " „" + st.text.trim() + "“" : ""}`
+    : st.type === "choice" ? (st.text.trim() ? `Auswahl: ${st.text.trim().slice(0, 30)}` : "Auswahlfrage") : "Bilder";
+}
+function stationJumpBar() {
+  if (C.stations.length < 2) return null;
+  return h("div", { class: "jumpbar" }, h("span", { class: "muted small" }, "Springen zu:"),
+    C.stations.map((st, i) => h("button", { class: "small" + (stationValid(st) ? "" : " incomplete"), title: stationValid(st) ? "" : "noch unvollständig", onclick: () => jumpToStation(i) },
+      `${i + 1} ${stationTitle(st)}`)));
+}
+// Prüft alle Stationen wie beim Schreiben und zeigt Hinweise mit Sprung zur Station.
+async function stationProblems() {
+  let res = [];
+  try { res = await invoke("check_stations", { stations: C.stations.map(toReq) }); } catch (e) { return [[-1, errText(e)]]; }
+  return res.map((r, i) => [i, r]).filter(([, r]) => r);
+}
+function problemsBox(problems) {
+  if (!problems.length) return null;
+  return h("div", { class: "msg err" }, h("strong", {}, "Bitte vor dem Schreiben korrigieren:"),
+    h("ul", {}, problems.map(([i, r]) => h("li", {}, i >= 0 ? [`Station ${i + 1} (${stationTitle(C.stations[i])}): ${r} `,
+      h("button", { class: "link small", onclick: () => jumpToStation(i) }, "→ hinspringen")] : r))));
 }
 // Weiter-Knopf nach Eingaben aktualisieren, ohne die Ansicht neu zu zeichnen (Fokus bleibt).
 function setNext(ok) {
@@ -593,7 +631,8 @@ async function stationEditor(st, idx) {
     } else a.key = inf.exact_key;
     // Eigene Synonyme je Schlüsselwort: alle Kombinationen werden zusätzliche richtige Antworten.
     a.extraKeys = []; a.altWords = a.words; a.altCount = 0;
-    const lists = inf.words.map((w, j) => [w, ...splitAlts(a.alts && a.alts[j])]);
+    const altsOn = st.mode === "synonyms" || st.caseSensitive || st.ownOnly;
+    const lists = inf.words.map((w, j) => [w, ...(altsOn ? splitAlts(a.alts && a.alts[j]) : [])]);
     if (lists.some((l) => l.length > 1)) {
       let combos = [[]];
       for (const l of lists) { combos = combos.flatMap((c) => l.map((x) => [...c, x])); if (combos.length > MAX_ALT_COMBOS) break; }
@@ -642,10 +681,10 @@ async function stationEditor(st, idx) {
               inf.synsets.map((sy) => h("option", { value: sy.key, selected: !a.own && sy.key === a.key }, "Synonyme: " + sy.members.slice(0, 6).join(", "))))
           : st.mode === "synonyms" && inf.words.length >= 1 ? h("span", { class: "muted small" }, "(nicht im Thesaurus: zählt nur dieses Wort)") : null,
         h("span", { class: "grow" }),
-        !bad ? h("button", { class: "link small", onclick: () => { a.showAlts = !a.showAlts; rerender(); } },
+        !bad && (st.mode === "synonyms" || st.caseSensitive || st.ownOnly) ? h("button", { class: "link small", onclick: () => { a.showAlts = !a.showAlts; rerender(); } },
           a.altCount ? `Eigene Synonyme (${a.altCount}) ${a.showAlts ? "▴" : "▾"}` : `Eigene Synonyme ${a.showAlts ? "▴" : "▾"}`) : null,
         h("button", { class: "x", title: "entfernen", onclick: () => { st.answers.splice(i, 1); rerender(); } }, "×")),
-      a.showAlts && !bad ? h("div", { class: "alts" },
+      a.showAlts && !bad && (st.mode === "synonyms" || st.caseSensitive || st.ownOnly) ? h("div", { class: "alts" },
         h("p", { class: "muted small" }, "Für jedes Schlüsselwort andere Wörter, die auch gelten sollen (mit Komma trennen). Jede Kombination wird eine weitere richtige Antwort."),
         inf.words.map((w, j) => h("div", { class: "row" },
           h("span", { class: "chip", style: "min-width:110px;text-align:center" }, w), h("span", {}, "="),
@@ -685,9 +724,10 @@ async function stationEditor(st, idx) {
     ...answerRows,
     h("div", { class: "row", style: "margin-top:6px" }, h("div", { class: "grow" }, addInput), h("button", { onclick: addAnswer }, "Hinzufügen")),
     h("label", {}, "Wie streng?"),
-    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "exact" && !st.caseSensitive, onchange: () => { st.mode = "exact"; st.caseSensitive = false; rerender(); } }), "Nur Wortformen („Hunde“ = „Hund“, Groß/klein egal)"),
-    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "synonyms" && !st.caseSensitive, onchange: () => { st.mode = "synonyms"; st.caseSensitive = false; rerender(); } }), "Zusätzlich Synonyme aus dem Thesaurus"),
-    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: !!st.caseSensitive, onchange: () => { st.mode = "exact"; st.caseSensitive = true; rerender(); } }), "Genau wie geschrieben: Groß-/Kleinschreibung und Wortform zählen („Hund“ ≠ „hund“ ≠ „Hunde“)"),
+    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "exact" && !st.caseSensitive && !st.ownOnly, onchange: () => { st.mode = "exact"; st.caseSensitive = false; st.ownOnly = false; rerender(); } }), "Nur dieses Wort („Hunde“ = „Hund“, Groß/klein egal), keine Synonyme"),
+    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "exact" && !st.caseSensitive && !!st.ownOnly, onchange: () => { st.mode = "exact"; st.caseSensitive = false; st.ownOnly = true; st.answers.forEach((a) => a.showAlts = true); rerender(); } }), "Nur meine eigenen Synonyme (ohne Thesaurus): bei jeder Antwort unter „Eigene Synonyme ▾“ eintragen"),
+    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: st.mode === "synonyms" && !st.caseSensitive, onchange: () => { st.mode = "synonyms"; st.caseSensitive = false; st.ownOnly = false; rerender(); } }), "Thesaurus-Synonyme + eigene Synonyme („Auto“ = „Wagen“, „Pkw“ …)"),
+    h("label", { class: "check" }, h("input", { type: "radio", name: "m" + idx, checked: !!st.caseSensitive, onchange: () => { st.mode = "exact"; st.caseSensitive = true; st.ownOnly = false; rerender(); } }), "Genau wie geschrieben: Groß-/Kleinschreibung und Wortform zählen („Hund“ ≠ „hund“ ≠ „Hunde“), eigene Synonyme möglich"),
     bubbles([
       multi ? ["-", "Mehrere Antworten: Diese Frage kann für sich allein geknackt werden und zählt kaum zur Sicherheit."] : ["+", "Genau eine Antwort: Die Frage zählt voll."],
       st.mode === "synonyms" ? ["-", "Synonyme machen das Raten etwas leichter."] : null,
@@ -742,7 +782,7 @@ async function viewStations() {
     if (C.levelsOn && i > 0) editors.push(h("label", { class: "check level-mark" + (st.newLevel ? " on" : "") },
       h("input", { type: "checkbox", checked: st.newLevel, onchange: (e) => { st.newLevel = e.target.checked; renderCreator(); } }),
       st.newLevel ? `Hier beginnt Ebene ${levelOf(i) + 1}` : "Hier eine neue Ebene beginnen"));
-    editors.push(await stationEditor(st, i));
+    editors.push(h("div", { id: `st-${i}`, class: "station-anchor" }, await stationEditor(st, i)));
   }
   const ends = levelEnds();
   const add = (st) => { C.stations.push(Object.assign({ hint: "" }, st)); renderCreator(); };
@@ -768,9 +808,11 @@ async function viewStations() {
         ? `${ends.length} Ebenen. Jede Ebene ist ein eigener Tresor. Wer Ebene 1 löst, sieht nur deren Dateien; eine höhere Ebene öffnet alle darunter mit. Der Notfall-Code öffnet alles.`
         : "Setze zwischen den Stationen einen Haken bei „Hier eine neue Ebene beginnen“.") : null,
       C.levelsOn ? bubbles([["-", "Jede Ebene ist nur so stark wie ihre eigenen Stationen. Eine Ebene mit einer einzigen Frage ist schnell geknackt."],
-        ["+", "Die wichtigsten Daten gehören in die oberste Ebene: Dort zählen alle Stationen zusammen."]]) : null),
+        ["+", "Die wichtigsten Daten gehören in die oberste Ebene: Dort zählen alle Stationen zusammen."]]) : null,
+      stationJumpBar()),
     editors,
-    !allValid && C.stations.length ? msg("warn", "Mindestens eine Station ist noch unvollständig.") : null,
+    !allValid && C.stations.length ? h("div", { class: "msg warn" }, "Noch unvollständig: ",
+      C.stations.map((st, i) => stationValid(st) ? null : h("button", { class: "link small", onclick: () => jumpToStation(i) }, `Station ${i + 1} (${stationTitle(st)})`))) : null,
     navButtons(allValid));
 }
 
@@ -871,7 +913,7 @@ function coachTips() {
       const leak = (t) => all.some((a) => a.length > 2 && (t || "").toLowerCase().includes(a));
       if (leak(st.hint)) tips.push(`${label(i)}: Der Hinweis enthält die Antwort.`);
       if (leak(st.text)) tips.push(`${label(i)}: Die Frage enthält die Antwort.`);
-      if (st.mode === "synonyms" && answers === 1) tips.push(`${label(i)}: „Nur Wortformen“ statt Thesaurus-Synonymen ist etwas strenger.`);
+      if (st.mode === "synonyms" && answers === 1) tips.push(`${label(i)}: „Nur dieses Wort“ statt Thesaurus-Synonymen ist etwas strenger.`);
     }
     if (st.type === "image_sequence") {
       if (st.images.length < 16) tips.push(`${label(i)}: nur ${st.images.length} Bilder. Bis zu 25 sind möglich.`);
@@ -914,9 +956,11 @@ function meter(bits, rating) {
 async function viewStrength() {
   const ends = levelEnds();
   const s = await invoke("strength", { stations: C.stations.map(toReq), levels: ends.length ? ends : null, password: C.password });
+  const problems = await stationProblems();
   const labels = C.stations.map((st, i) => `Station ${i + 1}: ${st.type === "question" ? "Frage" : st.type === "image_point" ? "Stelle im Bild" : st.type === "places" ? `Ortsrätsel${st.text.trim() ? " „" + st.text.trim() + "“" : ""}` : st.type === "choice" ? "Auswahlfrage" : "Bilder"}`);
   return h("div", { class: "panel" },
     h("h2", {}, "Wie sicher ist das Rätsel?"),
+    problemsBox(problems),
     h("p", { class: "muted" }, "Grobe Schätzung. Wer den Stick kopiert, kann am PC beliebig oft raten. Jeder Versuch kostet etwa eine Sekunde; 60 Bit entsprechen Milliarden Jahren Rechenzeit."),
     ends.length ? h("p", { class: "small" }, "Ganzes Rätsel (oberste Ebene):") : null,
     h("h3", {}, "Gegen Fremde"), meter(s.strangers_bits, s.strangers_rating),
@@ -936,7 +980,7 @@ async function viewStrength() {
     h("details", { style: "margin-top:12px" }, h("summary", { class: "muted" }, "Einzelwerte"),
       h("ul", {}, s.per_station.map((b, i) => h("li", {}, `${labels[i]}: ~${b.toFixed(1)} Bit`)))),
     coachTips(),
-    navButtons(true, "Weiter zum Schreiben →"));
+    navButtons(!problems.length, "Weiter zum Schreiben →"));
 }
 
 // --- Schritt 5: Schreiben ---
@@ -958,7 +1002,8 @@ function formatNote() {
     "Optional: eine Kopie des Stick-Inhalts (bleibt verschlüsselt) an einem zweiten Ort aufbewahren.");
 }
 
-function viewWrite() {
+async function viewWrite() {
+  const problems = C.result || C.creating ? [] : await stationProblems();
   if (C.result) {
     return h("div", { class: "panel" },
       h("h2", {}, "Fertig! Der Stick ist verschlüsselt."),
@@ -996,9 +1041,10 @@ function viewWrite() {
     msg("warn", "Merke dir die Antworten gut. Ohne Rätsel-Lösung oder Notfall-Code sind die Daten nicht wiederherstellbar."),
     formatNote(),
     C.error ? msg("err", C.error) : null,
+    problemsBox(problems),
     h("div", { class: "row spread" },
       h("button", { onclick: () => { C.step--; renderCreator(); } }, "← Zurück"),
-      h("button", { class: "primary", onclick: async () => {
+      h("button", { class: "primary", disabled: problems.length > 0, onclick: async () => {
         if (C.limitOn && !(C.limitMax >= 1 && C.limitMax <= 999)) { C.error = "Bitte eine Versuchsanzahl zwischen 1 und 999 eintragen."; return renderCreator(); }
         C.creating = true; C.error = null; renderCreator();
         try {

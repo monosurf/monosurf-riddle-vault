@@ -153,3 +153,9 @@ ul.coach li { margin: 4px 0; }
 .place-num { width: 26px; height: 26px; border-radius: 50%; color: #fff; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .place-state { font-size: 13px; white-space: nowrap; }
 .ok-text { color: var(--ok); } .warn-text { color: var(--warn); }
+.steps span.jump { cursor: pointer; text-decoration: underline dotted; }
+.steps span.jump:hover { border-color: var(--accent); }
+.jumpbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 12px; }
+.jumpbar button.incomplete { border-color: var(--warn); }
+.jumpbar button.incomplete::after { content: " ●"; color: var(--warn); }
+.station-anchor { scroll-margin-top: 12px; }

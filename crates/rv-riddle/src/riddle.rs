@@ -699,6 +699,14 @@ pub fn combine_gated(gate: Option<&SecretKey>, secrets: &[&SecretKey]) -> [u8; 3
     }
 }
 
+/// Prüft eine Station, ohne etwas zu verschlüsseln (für Hinweise im Ersteller).
+pub fn check_station(spec: &StationSpec) -> Result<(), String> {
+    validate(spec).map_err(|e| match e {
+        RiddleError::Invalid(s) => s,
+        e => e.to_string(),
+    })
+}
+
 fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
     let bad = |s: &str| Err(RiddleError::Invalid(s.into()));
     match (&spec.kind, &spec.solution) {
@@ -883,8 +891,11 @@ pub fn build_levels_gated(
     }
     let mut stations = Vec::new();
     let mut secrets = Vec::new();
-    for spec in specs {
-        validate(spec)?;
+    for (i, spec) in specs.iter().enumerate() {
+        validate(spec).map_err(|e| match e {
+            RiddleError::Invalid(s) => RiddleError::Invalid(format!("Station {}: {s}", i + 1)),
+            e => e,
+        })?;
         if let (
             StationKind::Places {
                 image,

@@ -431,6 +431,17 @@ struct StrengthInfo {
     password_bits: f64,
 }
 
+/// Prüft jede Station; je Station `null` (in Ordnung) oder ein Hinweis.
+#[wasm_bindgen]
+pub fn check_stations(stations: JsValue) -> R<JsValue> {
+    let stations: Vec<StationReq> = from_js(stations)?;
+    let out: Vec<Option<String>> = stations
+        .iter()
+        .map(|s| rv_riddle::check_station(&s.spec()).err())
+        .collect();
+    to_js(&out)
+}
+
 #[wasm_bindgen]
 pub fn strength(stations: JsValue, levels: JsValue, password: Option<String>) -> R<JsValue> {
     let stations: Vec<StationReq> = from_js(stations)?;

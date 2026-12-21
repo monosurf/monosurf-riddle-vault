@@ -59,6 +59,7 @@ fn main() {
             creator::analyze_answer,
             creator::image_preview,
             creator::strength,
+            creator::check_stations,
             creator::inspect_target,
             creator::clear_target,
             creator::create_stick,
