@@ -171,6 +171,9 @@ pub struct Manifest {
     /// Antworttexte je Station (nur bei Auswahlfragen gefüllt).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<Vec<String>>,
+    /// Namen der Orte je Station (nur bei Ortsrätseln; leer = ohne Namen)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub place_labels: Vec<Vec<String>>,
 }
 
 /// Kartenausschnitt beim Start einer Orts-Station.

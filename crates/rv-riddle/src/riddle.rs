@@ -60,6 +60,17 @@ pub enum StationKind {
         cell: f32,
         aspect: f32,
     },
+    /// Ortsrätsel mit bis zu 8 Orten, von denen `need` getroffen werden müssen (siehe
+    /// [`crate::places`]). `image`: Kartenbild (offline), sonst Online-Karte.
+    Places {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<String>,
+        #[serde(default = "one_f32")]
+        aspect: f32,
+        need: usize,
+        places: Vec<crate::places::PlacePub>,
+        kdf: KdfParams,
+    },
     /// Auswahlfrage: aus `count` vorgegebenen Antworten genau `pick` richtige anklicken.
     /// Frage und Antworttexte stehen bei Sticks mit Start-Passwort im Manifest.
     Choice {
@@ -163,6 +174,8 @@ pub enum Solution {
     GeoPoint { lat: f64, lon: f64 },
     /// Indizes der richtigen Antworten einer Auswahlfrage
     Choice(Vec<usize>),
+    /// Orte eines Ortsrätsels: (lat, lon) bzw. relative Bildpunkte (x, y)
+    Places(Vec<(f64, f64)>),
     /// Schlüssel der richtigen Antworten, siehe [`question_keys`]. Mehr als eine Antwort
     /// macht die Station einzeln angreifbar (siehe Konzept).
     Question(Vec<String>),
@@ -183,6 +196,8 @@ pub enum Input {
     },
     /// Angeklickte Antworten einer Auswahlfrage
     Choice(Vec<usize>),
+    /// Markierungen eines Ortsrätsels (ohne Zuordnung zu den Orten)
+    Places(Vec<(f64, f64)>),
     /// Freier Text.
     Question(String),
 }
@@ -323,6 +338,10 @@ fn image_radius_xy(x: f32, y: f32, aspect: f32) -> (f64, f64) {
         x.clamp(0.0, 1.0) as f64,
         y.clamp(0.0, 1.0) as f64 * aspect as f64,
     )
+}
+
+fn one_f32() -> f32 {
+    1.0
 }
 
 fn choice_material(sorted: &[usize]) -> String {
@@ -747,6 +766,45 @@ fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
                 return bad("Ort im Bild ungültig");
             }
         }
+        (
+            StationKind::Places {
+                image,
+                aspect,
+                need,
+                places,
+                ..
+            },
+            Solution::Places(pts),
+        ) => {
+            if places.is_empty() || places.len() > crate::places::MAX_PLACES {
+                return bad("Ein Ortsrätsel braucht 1 bis 8 Orte");
+            }
+            if pts.len() != places.len() {
+                return bad("Nicht jeder Ort ist festgelegt");
+            }
+            if *need == 0 || *need > places.len() {
+                return bad("Anzahl der zu treffenden Orte passt nicht");
+            }
+            let img = image.is_some();
+            if img && !(0.05..=20.0).contains(aspect) {
+                return bad("Kartenbild ungültig");
+            }
+            for (p, (a, b)) in places.iter().zip(pts) {
+                let ok_cell = if img {
+                    (0.001..=0.5).contains(&p.cell)
+                } else {
+                    (1.0..=1e7).contains(&p.cell)
+                };
+                let ok_pt = if img {
+                    (0.0..=1.0).contains(a) && (0.0..=1.0).contains(b)
+                } else {
+                    (-85.0..=85.0).contains(a) && (-180.0..=180.0).contains(b)
+                };
+                if !ok_cell || !ok_pt {
+                    return bad("Ein Ort ist ungültig");
+                }
+            }
+        }
         (StationKind::GeoPoint { cell }, Solution::GeoPoint { lat, lon }) => {
             if !(1.0..=1e7).contains(cell)
                 || !(-85.0..=85.0).contains(lat)
@@ -827,6 +885,47 @@ pub fn build_levels_gated(
     let mut secrets = Vec::new();
     for spec in specs {
         validate(spec)?;
+        if let (
+            StationKind::Places {
+                image,
+                aspect,
+                need,
+                places,
+                ..
+            },
+            Solution::Places(pts),
+        ) = (&spec.kind, &spec.solution)
+        {
+            let kdf = if opts.station_kdf == KdfParams::TEST {
+                KdfParams::TEST
+            } else {
+                crate::places::PLACE_KDF
+            };
+            let salt: [u8; 16] = random_array();
+            let secret = SecretKey::random();
+            let plane: Vec<(f64, f64)> = pts
+                .iter()
+                .map(|&(a, b)| crate::places::plane(image.is_some(), *aspect, a, b))
+                .collect();
+            let cells: Vec<f64> = places.iter().map(|p| p.cell).collect();
+            let sealed = crate::places::seal(&secret, &cells, &plane, *need, &salt, kdf)?;
+            stations.push(Station {
+                kind: StationKind::Places {
+                    image: image.clone(),
+                    aspect: *aspect,
+                    need: *need,
+                    places: sealed,
+                    kdf,
+                },
+                hint: spec.hint.clone(),
+                salt: hex::encode(salt),
+                tag_bits: crate::places::STATION_TAG_BITS,
+                tag: crate::places::station_tag(&secret),
+                slots: vec![],
+            });
+            secrets.push(secret);
+            continue;
+        }
         let materials: Vec<String> = match &spec.solution {
             Solution::ImageSequence(sel) => {
                 let StationKind::ImageSequence { ordered, .. } = &spec.kind else {
@@ -859,6 +958,7 @@ pub fn build_levels_gated(
                 s.sort_unstable();
                 vec![choice_material(&s)]
             }
+            Solution::Places(_) => unreachable!(),
             Solution::GeoPoint { lat, lon } => {
                 let StationKind::GeoPoint { cell } = &spec.kind else {
                     unreachable!()
@@ -879,7 +979,9 @@ pub fn build_levels_gated(
             16
         } else {
             match spec.kind {
-                StationKind::ImageSequence { .. } | StationKind::Choice { .. } => 0,
+                StationKind::ImageSequence { .. }
+                | StationKind::Choice { .. }
+                | StationKind::Places { .. } => 0,
                 StationKind::ImagePoint { .. }
                 | StationKind::GeoPoint { .. }
                 | StationKind::ImageRadius { .. } => opts.tag_bits_point,
@@ -1000,6 +1102,26 @@ pub fn filtered_candidates_from(
             .map(|h| hex::decode(h).ok().and_then(|v| v.try_into().ok()))
             .collect::<Option<_>>()
             .ok_or_else(|| RiddleError::Invalid("Slot".into()))?;
+        if let (
+            StationKind::Places {
+                image,
+                aspect,
+                need,
+                places,
+                kdf,
+            },
+            Input::Places(marks),
+        ) = (&st.kind, inp)
+        {
+            let plane: Vec<(f64, f64)> = marks
+                .iter()
+                .map(|&(a, b)| crate::places::plane(image.is_some(), *aspect, a, b))
+                .collect();
+            per_station.push(crate::places::open(
+                places, *need, st.tag, &plane, &salt, *kdf,
+            )?);
+            continue;
+        }
         let mut keep: Vec<SecretKey> = Vec::new();
         for m in candidates(&st.kind, inp, thesaurus) {
             let k = station_secret(&m, &salt, public.station_kdf)?;
@@ -1238,6 +1360,27 @@ pub fn estimate_strength(kinds: &[StationKind], answers: &[usize], question_bits
             StationKind::ImagePoint { cols, rows, .. } => ((*cols * *rows) as f64).log2() - 1.0,
             // Ort: Fremde suchen etwa in Deutschland (3,6e11 m²), Bekannte im eigenen Umfeld
             // (~1e9 m²). Trefferfläche ≈ 8 Felder (Radius ≤ Feld ≤ Radius·Streckung).
+            // Ortsrätsel: Stärke je Ort wie bei einzelnen Orten, dann k von n (siehe places).
+            StationKind::Places {
+                image,
+                aspect,
+                need,
+                places,
+                ..
+            } => {
+                let area = if image.is_some() {
+                    *aspect as f64
+                } else if question_bits >= 10.0 {
+                    3.6e11
+                } else {
+                    1e9
+                };
+                let bits: Vec<f64> = places
+                    .iter()
+                    .map(|p| (area / (8.1 * p.cell * p.cell)).log2().max(0.0))
+                    .collect();
+                crate::places::strength(&bits, *need)
+            }
             // Ort im Bild: Trefferfläche ≈ 8 Felder von der Bildfläche (Breite 1 × aspect).
             StationKind::ImageRadius { cell, aspect, .. } => {
                 (*aspect as f64 / (8.1 * (*cell as f64).powi(2))).log2()

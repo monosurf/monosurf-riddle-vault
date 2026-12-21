@@ -4,6 +4,7 @@
 pub mod attempts;
 pub mod gate;
 pub mod normalize;
+pub mod places;
 pub mod riddle;
 pub mod thesaurus;
 

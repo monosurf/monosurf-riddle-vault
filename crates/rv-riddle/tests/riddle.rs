@@ -984,3 +984,84 @@ fn synonym_key_with_phrase_counts_as_one_word() {
     assert!(try_unlock(&h, &t, &[Input::Question("baltisches Meer".into())]).is_some());
     assert!(try_unlock(&h, &t, &[Input::Question("an der Ostsee".into())]).is_some());
 }
+
+/// Ortsrätsel mit mehreren Orten: k von n treffen, Markierungen ohne Zuordnung.
+#[test]
+fn places_k_of_n() {
+    let t = Thesaurus::from_text(THES);
+    // Kartenbild: 3 Orte mit eigenem Radius, 2 müssen stimmen
+    let pts = vec![(0.2, 0.3), (0.7, 0.6), (0.5, 0.1)];
+    let cells = [0.02, 0.03, 0.01];
+    let kind = |need| StationKind::Places {
+        image: Some("k.bin".into()),
+        aspect: 0.6,
+        need,
+        places: cells
+            .iter()
+            .map(|&c| places::PlacePub {
+                cell: c,
+                share: String::new(),
+                tag: 0,
+            })
+            .collect(),
+        kdf: KdfParams::TEST,
+    };
+    let master = SecretKey::random();
+    let mut h = Header::new();
+    let specs = vec![StationSpec {
+        kind: kind(2),
+        hint: String::new(),
+        solution: Solution::Places(pts.clone()),
+    }];
+    build(&mut h, &master, &specs, BuildOptions::for_tests()).unwrap();
+    let json = serde_json::to_string(&public_of(&h).unwrap()).unwrap();
+    assert!(!json.contains("0.7") && !json.contains("0.2,"));
+    let ok = |m: Vec<(f64, f64)>| try_unlock(&h, &t, &[Input::Places(m)]).is_some();
+    // zwei richtige (leicht daneben, in beliebiger Reihenfolge)
+    assert!(ok(vec![(0.71, 0.61), (0.21, 0.3)]));
+    // zwei richtige + eine falsche Markierung
+    assert!(ok(vec![(0.9, 0.9), (0.5, 0.1), (0.2, 0.31)]));
+    // alle drei
+    assert!(ok(vec![(0.5, 0.1), (0.7, 0.6), (0.2, 0.3)]));
+    // nur eine richtig
+    assert!(!ok(vec![(0.2, 0.3), (0.9, 0.9)]));
+    // ganz daneben
+    assert!(!ok(vec![(0.4, 0.4), (0.9, 0.2)]));
+    // 1 von 1 auf der Online-Karte
+    let master = SecretKey::random();
+    let mut h = Header::new();
+    let specs = vec![StationSpec {
+        kind: StationKind::Places {
+            image: None,
+            aspect: 1.0,
+            need: 1,
+            places: vec![places::PlacePub {
+                cell: geo_cell_for(150.0, 54.0),
+                share: String::new(),
+                tag: 0,
+            }],
+            kdf: KdfParams::TEST,
+        },
+        hint: String::new(),
+        solution: Solution::Places(vec![(54.0865, 12.1405)]),
+    }];
+    build(&mut h, &master, &specs, BuildOptions::for_tests()).unwrap();
+    assert!(try_unlock(&h, &t, &[Input::Places(vec![(54.0870, 12.1410)])]).is_some());
+    assert!(try_unlock(&h, &t, &[Input::Places(vec![(54.10, 12.1405)])]).is_none());
+    // ungültig: need > n
+    let bad = vec![StationSpec {
+        kind: kind(4),
+        hint: String::new(),
+        solution: Solution::Places(pts),
+    }];
+    assert!(build(
+        &mut Header::new(),
+        &SecretKey::random(),
+        &bad,
+        BuildOptions::for_tests()
+    )
+    .is_err());
+    // Stärke: 2 von 3 schwächer als 3 von 3
+    let s = |need| estimate_strength(&[kind(need)], &[1], 14.0).total_bits;
+    assert!(s(1) < s(2) && s(2) < s(3), "{} {} {}", s(1), s(2), s(3));
+}

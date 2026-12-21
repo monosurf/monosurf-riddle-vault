@@ -223,6 +223,22 @@ pub enum StationReq {
         #[serde(default)]
         hint: String,
     },
+    /// Ortsrätsel mit bis zu 8 Orten. `image`: Kartenbild (offline), sonst Online-Karte.
+    /// Orte: (lat, lon) bzw. relative Bildpunkte; `radius` in Metern bzw. als Anteil der Bildbreite.
+    Places {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        image: Option<String>,
+        #[serde(default = "one_f32")]
+        aspect: f32,
+        need: usize,
+        places: Vec<PlaceReq>,
+        #[serde(default)]
+        view: Option<MapView>,
+        #[serde(default)]
+        hint: String,
+    },
     /// Auswahlfrage: `options` vorgegeben, `solution` = Indizes der richtigen.
     Choice {
         #[serde(default)]
@@ -248,6 +264,45 @@ pub enum StationReq {
         #[serde(default)]
         view: Option<MapView>,
     },
+}
+
+#[derive(Deserialize, Clone)]
+pub struct PlaceReq {
+    pub a: f64,
+    pub b: f64,
+    pub radius: f64,
+    #[serde(default)]
+    pub label: String,
+}
+
+fn one_f32() -> f32 {
+    1.0
+}
+
+fn places_kind(
+    image: &Option<String>,
+    aspect: f32,
+    need: usize,
+    places: &[PlaceReq],
+) -> StationKind {
+    StationKind::Places {
+        image: image.clone(),
+        aspect,
+        need,
+        places: places
+            .iter()
+            .map(|p| rv_riddle::places::PlacePub {
+                cell: if image.is_some() {
+                    p.radius
+                } else {
+                    rv_riddle::geo_cell_for(p.radius, p.a)
+                },
+                share: String::new(),
+                tag: 0,
+            })
+            .collect(),
+        kdf: KdfParams::TEST, // wird beim Bauen gesetzt
+    }
 }
 
 impl StationReq {
@@ -293,6 +348,13 @@ impl StationReq {
                 cell: *radius,
                 aspect: *aspect,
             },
+            StationReq::Places {
+                image,
+                aspect,
+                need,
+                places,
+                ..
+            } => places_kind(image, *aspect, *need, places),
             StationReq::Choice {
                 options,
                 solution,
@@ -320,6 +382,10 @@ impl StationReq {
             }
             StationReq::Question { keys, hint, .. } => (hint, Solution::Question(keys.clone())),
             StationReq::Choice { solution, hint, .. } => (hint, Solution::Choice(solution.clone())),
+            StationReq::Places { places, hint, .. } => (
+                hint,
+                Solution::Places(places.iter().map(|p| (p.a, p.b)).collect()),
+            ),
             StationReq::ImageRadius { x, y, hint, .. } => {
                 (hint, Solution::ImagePoint { x: *x, y: *y })
             }
@@ -551,7 +617,8 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
                 (text.clone(), hint.clone())
             }
             StationReq::GeoPoint { text, hint, .. }
-            | StationReq::ImageRadius { text, hint, .. } => (text.clone(), hint.clone()),
+            | StationReq::ImageRadius { text, hint, .. }
+            | StationReq::Places { text, hint, .. } => (text.clone(), hint.clone()),
             StationReq::Choice {
                 text,
                 options,
@@ -569,8 +636,14 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         };
         manifest.questions.push(q);
         manifest.hints.push(h);
+        manifest.place_labels.push(match s {
+            StationReq::Places { places, .. } => places.iter().map(|p| p.label.clone()).collect(),
+            _ => vec![],
+        });
         manifest.maps.push(match s {
-            StationReq::GeoPoint { view, .. } => Some(view.unwrap_or_default()),
+            StationReq::GeoPoint { view, .. } | StationReq::Places { view, .. } => {
+                Some(view.unwrap_or_default())
+            }
             _ => None,
         });
         manifest.choices.push(match s {
@@ -829,6 +902,16 @@ enum StationView {
         text: String,
         hint: String,
     },
+    /// Ortsrätsel: `image` = Kartenbild (sonst Online-Karte), `labels` = Namen der Orte
+    Places {
+        text: String,
+        image: Option<String>,
+        labels: Vec<String>,
+        count: usize,
+        need: usize,
+        view: MapView,
+        hint: String,
+    },
     /// Auswahlfrage; `pick` 0 = Anzahl richtiger wird nicht verraten
     Choice {
         text: String,
@@ -892,6 +975,27 @@ pub fn stick_riddle() -> R<JsValue> {
                 StationKind::ImageRadius { image, .. } => StationView::ImageRadius {
                     image: file(image),
                     text: text_of(i, ""),
+                    hint: hint_of(i, &s.hint),
+                },
+                StationKind::Places {
+                    image,
+                    need,
+                    places,
+                    ..
+                } => StationView::Places {
+                    text: text_of(i, ""),
+                    image: match image {
+                        Some(i) => Some(file(i)),
+                        None => None,
+                    },
+                    labels: m
+                        .and_then(|m| m.place_labels.get(i).cloned())
+                        .unwrap_or_default(),
+                    count: places.len(),
+                    need: *need,
+                    view: m
+                        .and_then(|m| m.maps.get(i).copied().flatten())
+                        .unwrap_or_default(),
                     hint: hint_of(i, &s.hint),
                 },
                 StationKind::Choice {
@@ -969,6 +1073,7 @@ enum InputReq {
     ImagePoint { x: f32, y: f32 },
     GeoPoint { lat: f64, lon: f64 },
     Choice { selection: Vec<usize> },
+    Places { marks: Vec<(f64, f64)> },
     Question { text: String },
 }
 
@@ -1008,6 +1113,7 @@ pub fn stick_unlock(
             InputReq::ImagePoint { x, y } => Input::ImagePoint { x, y },
             InputReq::GeoPoint { lat, lon } => Input::GeoPoint { lat, lon },
             InputReq::Choice { selection } => Input::Choice(selection),
+            InputReq::Places { marks } => Input::Places(marks),
             InputReq::Question { text } => Input::Question(text),
         })
         .collect();

@@ -124,6 +124,22 @@ pub enum StationReq {
         #[serde(default)]
         hint: String,
     },
+    /// Ortsrätsel mit bis zu 8 Orten. `image`: Kartenbild (offline), sonst Online-Karte.
+    /// Orte: (lat, lon) bzw. relative Bildpunkte; `radius` in Metern bzw. als Anteil der Bildbreite.
+    Places {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        image: Option<String>,
+        #[serde(default = "one_f32")]
+        aspect: f32,
+        need: usize,
+        places: Vec<PlaceReq>,
+        #[serde(default)]
+        view: Option<MapView>,
+        #[serde(default)]
+        hint: String,
+    },
     /// Auswahlfrage: `options` vorgegeben, `solution` = Indizes der richtigen.
     Choice {
         #[serde(default)]
@@ -146,6 +162,45 @@ pub enum StationReq {
         #[serde(default)]
         view: Option<MapView>,
     },
+}
+
+#[derive(Deserialize, Clone)]
+pub struct PlaceReq {
+    pub a: f64,
+    pub b: f64,
+    pub radius: f64,
+    #[serde(default)]
+    pub label: String,
+}
+
+fn one_f32() -> f32 {
+    1.0
+}
+
+fn places_kind(
+    image: &Option<String>,
+    aspect: f32,
+    need: usize,
+    places: &[PlaceReq],
+) -> StationKind {
+    StationKind::Places {
+        image: image.clone(),
+        aspect,
+        need,
+        places: places
+            .iter()
+            .map(|p| rv_riddle::places::PlacePub {
+                cell: if image.is_some() {
+                    p.radius
+                } else {
+                    geo_cell_for(p.radius, p.a)
+                },
+                share: String::new(),
+                tag: 0,
+            })
+            .collect(),
+        kdf: KdfParams::TEST, // wird beim Bauen gesetzt
+    }
 }
 
 impl StationReq {
@@ -172,6 +227,13 @@ impl StationReq {
                 cell: *radius,
                 aspect: *aspect,
             },
+            StationReq::Places {
+                image,
+                aspect,
+                need,
+                places,
+                ..
+            } => places_kind(image, *aspect, *need, places),
             StationReq::Choice {
                 options,
                 solution,
@@ -587,6 +649,7 @@ fn build_specs<R: Runtime>(
         .map(|s| match s {
             StationReq::ImageSequence { images, .. } => images.len(),
             StationReq::ImagePoint { .. } | StationReq::ImageRadius { .. } => 1,
+            StationReq::Places { image, .. } => image.is_some() as usize,
             _ => 0,
         })
         .sum::<usize>()
@@ -611,6 +674,7 @@ fn build_specs<R: Runtime>(
             StationReq::Question { text, hint, .. }
             | StationReq::GeoPoint { text, hint, .. }
             | StationReq::ImageRadius { text, hint, .. }
+            | StationReq::Places { text, hint, .. }
             | StationReq::Choice { text, hint, .. } => (text.clone(), hint.clone()),
             StationReq::ImageSequence { hint, .. } | StationReq::ImagePoint { hint, .. } => {
                 (String::new(), hint.clone())
@@ -623,8 +687,14 @@ fn build_specs<R: Runtime>(
         }
         manifest.questions.push(question);
         manifest.hints.push(hint);
+        manifest.place_labels.push(match s {
+            StationReq::Places { places, .. } => places.iter().map(|p| p.label.clone()).collect(),
+            _ => vec![],
+        });
         manifest.maps.push(match s {
-            StationReq::GeoPoint { view, .. } => Some(view.unwrap_or_default()),
+            StationReq::GeoPoint { view, .. } | StationReq::Places { view, .. } => {
+                Some(view.unwrap_or_default())
+            }
             _ => None,
         });
         manifest.choices.push(match s {
@@ -690,6 +760,23 @@ fn build_specs<R: Runtime>(
                 hint: String::new(),
                 solution: Solution::ImagePoint { x: *x, y: *y },
             },
+            StationReq::Places {
+                image,
+                aspect,
+                need,
+                places,
+                ..
+            } => {
+                let image = match image {
+                    Some(src) => Some(store(src)?),
+                    None => None,
+                };
+                StationSpec {
+                    kind: places_kind(&image, *aspect, *need, places),
+                    hint: String::new(),
+                    solution: Solution::Places(places.iter().map(|p| (p.a, p.b)).collect()),
+                }
+            }
             StationReq::Choice { solution, .. } => StationSpec {
                 kind: s.kind_for_estimate(),
                 hint: String::new(),
@@ -947,9 +1034,37 @@ mod tests {
                     hidden: true,
                     hint: String::new(),
                 },
+                StationReq::Places {
+                    text: "Unsere Lieblingsorte".into(),
+                    image: Some(imgs[1].clone()),
+                    aspect: 0.75,
+                    need: 2,
+                    places: vec![
+                        PlaceReq {
+                            a: 0.2,
+                            b: 0.3,
+                            radius: 0.02,
+                            label: "Eisdiele".into(),
+                        },
+                        PlaceReq {
+                            a: 0.6,
+                            b: 0.5,
+                            radius: 0.03,
+                            label: "Kino".into(),
+                        },
+                        PlaceReq {
+                            a: 0.8,
+                            b: 0.9,
+                            radius: 0.02,
+                            label: String::new(),
+                        },
+                    ],
+                    view: None,
+                    hint: String::new(),
+                },
             ],
             attempts: None,
-            levels: vec![2, 5],
+            levels: vec![2, 6],
         };
         let res = create_stick_blocking(app.handle(), req).unwrap();
         assert!(!res.launchers.is_empty());
@@ -958,7 +1073,7 @@ mod tests {
         assert!(intro_dir.join("intro.bin").is_file());
         // intro.json, intro.bin (Manifest), zwei verschlüsselte Videos
         assert_eq!(std::fs::read_dir(&intro_dir).unwrap().count(), 4);
-        assert_eq!(std::fs::read_dir(stick.join("assets")).unwrap().count(), 11);
+        assert_eq!(std::fs::read_dir(stick.join("assets")).unwrap().count(), 12);
         assert!(is_stick_root(&stick));
         // Öffentlich ist nur der Titel; Text, Video und Fragen sind nirgends im Klartext.
         let public_intro = std::fs::read_to_string(intro_dir.join("intro.json")).unwrap();
@@ -986,9 +1101,18 @@ mod tests {
         assert_eq!(m.questions[1], "Wo?");
         assert_eq!(
             m.maps,
-            vec![None, None, None, Some(MapView::default()), None]
+            vec![
+                None,
+                None,
+                None,
+                Some(MapView::default()),
+                None,
+                Some(MapView::default())
+            ]
         );
         assert_eq!(m.choices[4][2], "Grün");
+        assert_eq!(m.place_labels[5], vec!["Eisdiele", "Kino", ""]);
+        assert!(!header_txt.contains("Eisdiele") && !header_txt.contains("Lieblingsorte"));
         assert!(!header_txt.contains("Grün") && !header_txt.contains("Boot"));
         assert!(!header_txt.contains("54.08") && !header_txt.contains("getroffen"));
         assert!(gate::open_manifest(&gate::gate_key(&gp, "falsch").unwrap(), &manifest).is_err());
@@ -1013,6 +1137,7 @@ mod tests {
                 lon: 12.1420,
             },
             Input::Choice(vec![2]),
+            Input::Places(vec![(0.81, 0.9), (0.6, 0.51)]),
         ];
         let r = unlock_level_gated(
             &h,

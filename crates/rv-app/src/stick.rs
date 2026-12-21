@@ -284,6 +284,16 @@ pub enum StationView {
         text: String,
         hint: String,
     },
+    /// Ortsrätsel: `image` = Kartenbild (sonst Online-Karte), `labels` = Namen der Orte
+    Places {
+        text: String,
+        image: Option<String>,
+        labels: Vec<String>,
+        count: usize,
+        need: usize,
+        view: MapView,
+        hint: String,
+    },
     /// Auswahlfrage; `pick` 0 = Anzahl richtiger wird nicht verraten
     Choice {
         text: String,
@@ -397,6 +407,29 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
                         text: text_of(i, ""),
                         hint: hint_of(i, &s.hint),
                     },
+                    StationKind::Places {
+                        image,
+                        need,
+                        places,
+                        ..
+                    } => StationView::Places {
+                        text: text_of(i, ""),
+                        image: match image {
+                            Some(i) => Some(img(i)?),
+                            None => None,
+                        },
+                        labels: m
+                            .as_ref()
+                            .and_then(|m| m.place_labels.get(i).cloned())
+                            .unwrap_or_default(),
+                        count: places.len(),
+                        need: *need,
+                        view: m
+                            .as_ref()
+                            .and_then(|m| m.maps.get(i).copied().flatten())
+                            .unwrap_or_default(),
+                        hint: hint_of(i, &s.hint),
+                    },
                     StationKind::Choice {
                         count,
                         pick,
@@ -446,6 +479,7 @@ pub enum InputReq {
     ImagePoint { x: f32, y: f32 },
     GeoPoint { lat: f64, lon: f64 },
     Choice { selection: Vec<usize> },
+    Places { marks: Vec<(f64, f64)> },
     Question { text: String },
 }
 
@@ -524,6 +558,7 @@ pub async fn stick_unlock<R: tauri::Runtime>(
                 InputReq::ImagePoint { x, y } => Input::ImagePoint { x, y },
                 InputReq::GeoPoint { lat, lon } => Input::GeoPoint { lat, lon },
                 InputReq::Choice { selection } => Input::Choice(selection),
+                InputReq::Places { marks } => Input::Places(marks),
                 InputReq::Question { text } => Input::Question(text),
             })
             .collect();
