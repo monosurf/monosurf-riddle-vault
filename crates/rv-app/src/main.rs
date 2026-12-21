@@ -60,6 +60,7 @@ fn main() {
             creator::image_preview,
             creator::strength,
             creator::inspect_target,
+            creator::clear_target,
             creator::create_stick,
             dialogs::pick_files,
             dialogs::pick_folder,

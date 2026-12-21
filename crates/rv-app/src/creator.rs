@@ -3,10 +3,10 @@
 use crate::common::*;
 use rv_core::crypto::SecretKey;
 use rv_core::{Header, KdfParams, RecoveryCode, SlotKind, Vault};
-use rv_riddle::gate::{self, Manifest, VideoRef};
+use rv_riddle::gate::{self, Manifest, MapView, VideoRef};
 use rv_riddle::{
-    answer_would_match, build_levels_gated, estimate_levels, estimate_strength, question_keys,
-    AnswerMode, BuildOptions, Solution, StationKind, StationSpec,
+    answer_would_match, build_levels_gated, estimate_levels, estimate_strength, geo_cell_for,
+    question_keys, AnswerMode, BuildOptions, Solution, StationKind, StationSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -110,6 +110,29 @@ pub enum StationReq {
         #[serde(default)]
         case: bool,
     },
+    /// Ort auf der Karte; `radius` in Metern, `view`: Start-Ausschnitt beim Rätsel.
+    /// Auswahlfrage: `options` vorgegeben, `solution` = Indizes der richtigen.
+    Choice {
+        #[serde(default)]
+        text: String,
+        options: Vec<String>,
+        #[serde(default)]
+        solution: Vec<usize>,
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        hint: String,
+    },
+    GeoPoint {
+        lat: f64,
+        lon: f64,
+        radius: f64,
+        #[serde(default)]
+        text: String,
+        hint: String,
+        #[serde(default)]
+        view: Option<MapView>,
+    },
 }
 
 impl StationReq {
@@ -130,6 +153,20 @@ impl StationReq {
                 image: String::new(),
                 cols: *cols,
                 rows: *rows,
+            },
+            StationReq::Choice {
+                options,
+                solution,
+                hidden,
+                ..
+            } => StationKind::Choice {
+                count: options.len(),
+                pick: solution.len(),
+                options: vec![],
+                hidden: *hidden,
+            },
+            StationReq::GeoPoint { lat, radius, .. } => StationKind::GeoPoint {
+                cell: geo_cell_for(*radius, *lat),
             },
             StationReq::Question {
                 text,
@@ -210,7 +247,7 @@ pub fn strength(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct CreateReq {
     pub target: String,
     pub title: String,
@@ -254,6 +291,79 @@ pub struct TargetInfo {
     free_bytes: Option<u64>,
     has_vault: bool,
     entries: usize,
+    /// Anzahl aller Dateien (rekursiv), für die Lösch-Bestätigung
+    files: usize,
+    /// Anzeigename (Ordnername bzw. Laufwerk)
+    name: String,
+}
+
+/// Von Windows verwaltete Ordner im Laufwerksstamm: werden nie gelöscht.
+const SYSTEM_ENTRIES: [&str; 2] = ["System Volume Information", "$RECYCLE.BIN"];
+
+fn count_files(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| !SYSTEM_ENTRIES.contains(&e.file_name().to_string_lossy().as_ref()))
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => count_files(&e.path()),
+            _ => 1,
+        })
+        .sum()
+}
+
+fn display_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+/// Löscht alles in einem Ordner (Schreibschutz-Attribute werden vorher entfernt).
+fn remove_all_in(dir: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let path = e.path();
+        if SYSTEM_ENTRIES.contains(&e.file_name().to_string_lossy().as_ref()) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            remove_all_in(&path)?;
+            std::fs::remove_dir(&path)?;
+        } else {
+            #[allow(clippy::permissions_set_readonly_false)]
+            if meta.permissions().readonly() {
+                let mut perm = meta.permissions();
+                perm.set_readonly(false);
+                let _ = std::fs::set_permissions(&path, perm);
+            }
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Leert einen Stick, auf dem schon ein Tresor liegt. Kein sicheres Löschen: Die Daten
+/// bleiben auf dem Datenträger, bis sie überschrieben werden. `files` muss zur aktuellen
+/// Dateizahl passen (Schutz gegen versehentlich falsches Ziel).
+#[tauri::command]
+pub fn clear_target(path: String, files: usize) -> CmdResult<usize> {
+    let p = PathBuf::from(&path);
+    if !p.is_dir() {
+        return Err("Ordner nicht gefunden".into());
+    }
+    if !is_stick_root(&p) {
+        return Err(
+            "Hier liegt kein Tresor. Leeren ist nur für alte Rätsel-Sticks gedacht.".into(),
+        );
+    }
+    let now = count_files(&p);
+    if now != files {
+        return Err("Der Inhalt hat sich geändert. Bitte den Stick neu wählen.".into());
+    }
+    remove_all_in(&p).map_err(|e| format!("Leeren fehlgeschlagen: {e}"))?;
+    Ok(now)
 }
 
 #[tauri::command]
@@ -267,6 +377,8 @@ pub fn inspect_target(path: String) -> CmdResult<TargetInfo> {
         free_bytes: None,
         has_vault: is_stick_root(&p),
         entries,
+        files: count_files(&p),
+        name: display_name(&p),
     })
 }
 
@@ -437,7 +549,9 @@ fn build_specs<R: Runtime>(
     let mut specs = Vec::new();
     for s in stations {
         let (question, hint) = match s {
-            StationReq::Question { text, hint, .. } => (text.clone(), hint.clone()),
+            StationReq::Question { text, hint, .. }
+            | StationReq::GeoPoint { text, hint, .. }
+            | StationReq::Choice { text, hint, .. } => (text.clone(), hint.clone()),
             StationReq::ImageSequence { hint, .. } | StationReq::ImagePoint { hint, .. } => {
                 (String::new(), hint.clone())
             }
@@ -449,6 +563,19 @@ fn build_specs<R: Runtime>(
         }
         manifest.questions.push(question);
         manifest.hints.push(hint);
+        manifest.maps.push(match s {
+            StationReq::GeoPoint { view, .. } => Some(view.unwrap_or_default()),
+            _ => None,
+        });
+        manifest.choices.push(match s {
+            StationReq::Choice { options, .. } => {
+                if options.iter().any(|o| o.trim().is_empty()) {
+                    return Err("Eine Auswahlfrage hat eine leere Antwort.".into());
+                }
+                options.clone()
+            }
+            _ => vec![],
+        });
         specs.push(match s {
             StationReq::ImageSequence {
                 images,
@@ -486,6 +613,23 @@ fn build_specs<R: Runtime>(
                 },
                 hint: String::new(),
                 solution: Solution::ImagePoint { x: *x, y: *y },
+            },
+            StationReq::Choice { solution, .. } => StationSpec {
+                kind: s.kind_for_estimate(),
+                hint: String::new(),
+                solution: Solution::Choice(solution.clone()),
+            },
+            StationReq::GeoPoint {
+                lat, lon, radius, ..
+            } => StationSpec {
+                kind: StationKind::GeoPoint {
+                    cell: geo_cell_for(*radius, *lat),
+                },
+                hint: String::new(),
+                solution: Solution::GeoPoint {
+                    lat: *lat,
+                    lon: *lon,
+                },
             },
             StationReq::Question {
                 mode,
@@ -712,9 +856,24 @@ mod tests {
                     y: 0.6,
                     hint: String::new(),
                 },
+                StationReq::GeoPoint {
+                    lat: 54.0865,
+                    lon: 12.1405,
+                    radius: 200.0,
+                    text: "Wo haben wir uns getroffen?".into(),
+                    hint: String::new(),
+                    view: None,
+                },
+                StationReq::Choice {
+                    text: "Welche Farbe hatte das Boot?".into(),
+                    options: vec!["Rot".into(), "Blau".into(), "Grün".into(), "Gelb".into()],
+                    solution: vec![2],
+                    hidden: true,
+                    hint: String::new(),
+                },
             ],
             attempts: None,
-            levels: vec![2, 3],
+            levels: vec![2, 5],
         };
         let res = create_stick_blocking(app.handle(), req).unwrap();
         assert!(!res.launchers.is_empty());
@@ -749,6 +908,13 @@ mod tests {
             ("mp4", "webm")
         );
         assert_eq!(m.questions[1], "Wo?");
+        assert_eq!(
+            m.maps,
+            vec![None, None, None, Some(MapView::default()), None]
+        );
+        assert_eq!(m.choices[4][2], "Grün");
+        assert!(!header_txt.contains("Grün") && !header_txt.contains("Boot"));
+        assert!(!header_txt.contains("54.08") && !header_txt.contains("getroffen"));
         assert!(gate::open_manifest(&gate::gate_key(&gp, "falsch").unwrap(), &manifest).is_err());
         for e in std::fs::read_dir(stick.join("assets")).unwrap() {
             let e = e.unwrap();
@@ -766,6 +932,11 @@ mod tests {
             Input::ImageSequence(vec![4, 1, 7]),
             Input::Question("an der Ostsee war das".into()),
             Input::ImagePoint { x: 0.41, y: 0.59 },
+            Input::GeoPoint {
+                lat: 54.0870,
+                lon: 12.1420,
+            },
+            Input::Choice(vec![2]),
         ];
         let r = unlock_level_gated(
             &h,
@@ -809,6 +980,16 @@ mod tests {
             attempts: None,
             levels: vec![],
         };
-        assert!(create_stick_blocking(app.handle(), again).is_err());
+        assert!(create_stick_blocking(app.handle(), again.clone()).is_err());
+
+        // Stick leeren: nur mit passender Dateizahl, danach ist Neu-Anlegen möglich
+        let path = stick.display().to_string();
+        let info = inspect_target(path.clone()).unwrap();
+        assert!(info.has_vault && info.files > 10);
+        assert!(clear_target(path.clone(), info.files + 1).is_err());
+        assert_eq!(clear_target(path.clone(), info.files).unwrap(), info.files);
+        assert_eq!(std::fs::read_dir(&stick).unwrap().count(), 0);
+        assert!(clear_target(path, 0).is_err()); // kein Tresor mehr
+        create_stick_blocking(app.handle(), again).unwrap();
     }
 }

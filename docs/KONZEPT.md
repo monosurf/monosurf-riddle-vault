@@ -46,6 +46,14 @@ Unter Windows startet nichts automatisch, `Start.exe` muss einmal doppelt angekl
 | Bildauswahl | z. B. 6 aus 24 eigenen Bildern in Reihenfolge anklicken | ~27 Bit |
 | Bildpunkt | Eine Stelle in einem Foto antippen (Raster mit Toleranz) | ~10 Bit |
 | Frage | In normalen Worten antworten | ~10–25 Bit gegen Fremde, weniger gegen Bekannte |
+| Auswahlfrage | 2–12 Antworten vorgegeben, die richtigen anklicken (Anzahl optional verborgen) | 8 aus 12, 3 richtig: ~8 Bit; verborgen: ~12 Bit; 1 aus 4: nur 2 Bit |
+| Ort auf Karte | Ort auf einer OpenStreetMap-Karte anklicken, Radius 25 m–5 km | 200 m: ~19 Bit gegen Fremde, deutlich weniger, wenn man die Gegend kennt |
+
+Ort auf Karte: Gespeichert wird nur ein Rasterfeld (Web-Mercator, Feldgröße = Radius) als Schlüsselmaterial, nie die
+Koordinate. Beim Lösen werden die Felder im Umkreis eines Radius um den Klick probiert: Ein Klick bis zum Radius neben
+dem Ziel zählt immer, bis etwa zum doppelten Radius manchmal. Die Karte braucht Internet (Kacheln von CARTO bzw.
+OpenStreetMap, Suche über Photon/Nominatim); der Anbieter sieht den angezeigten Ausschnitt, nicht den Klick.
+what3words wurde verworfen: geschlossener Dienst, braucht einen Online-Schlüssel.
 
 Empfehlung: mindestens 6 bis 8 Stationen, davon 2 mit Bildern. Beim Erstellen zeigt eine Stärkeanzeige, wie stark das Rätsel ist, und warnt bei zu schwachen Kombinationen.
 

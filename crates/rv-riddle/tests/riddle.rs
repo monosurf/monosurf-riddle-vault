@@ -786,3 +786,138 @@ fn case_sensitive_answers() {
         );
     }
 }
+
+/// Ort auf der Karte: Klicks innerhalb des Radius öffnen, weit daneben nicht.
+#[test]
+fn geo_point_radius() {
+    let t = Thesaurus::from_text(THES);
+    let (lat, lon) = (53.8718, 8.7046);
+    for radius in [50.0, 300.0, 5000.0] {
+        let cell = geo_cell_for(radius, lat);
+        let master = SecretKey::random();
+        let mut h = Header::new();
+        let specs = vec![StationSpec {
+            kind: StationKind::GeoPoint { cell },
+            hint: String::new(),
+            solution: Solution::GeoPoint { lat, lon },
+        }];
+        build(&mut h, &master, &specs, BuildOptions::for_tests()).unwrap();
+        let json = serde_json::to_string(&public_of(&h).unwrap()).unwrap();
+        assert!(!json.contains("53.87") && !json.contains("8.70"));
+        let off = |dn: f64, de: f64| Input::GeoPoint {
+            lat: lat + dn / 111_320.0,
+            lon: lon + de / (111_320.0 * lat.to_radians().cos()),
+        };
+        let r = radius * 0.95;
+        let d = r / std::f64::consts::SQRT_2;
+        for inp in [
+            off(0.0, 0.0),
+            off(r, 0.0),
+            off(-r, 0.0),
+            off(0.0, r),
+            off(0.0, -r),
+            off(d, d),
+            off(-d, -d),
+        ] {
+            let k = try_unlock(&h, &t, &[inp.clone()]);
+            assert_eq!(
+                k.map(|k| *k.as_bytes()),
+                Some(*master.as_bytes()),
+                "r={radius} {inp:?}"
+            );
+        }
+        assert!(try_unlock(&h, &t, &[off(radius * 3.5, 0.0)]).is_none());
+        assert!(try_unlock(&h, &t, &[off(0.0, -radius * 3.5)]).is_none());
+    }
+    // Ungültige Orte werden abgelehnt.
+    let bad = vec![StationSpec {
+        kind: StationKind::GeoPoint { cell: 64.0 },
+        hint: String::new(),
+        solution: Solution::GeoPoint {
+            lat: 89.0,
+            lon: 0.0,
+        },
+    }];
+    assert!(build(
+        &mut Header::new(),
+        &SecretKey::random(),
+        &bad,
+        BuildOptions::for_tests()
+    )
+    .is_err());
+}
+
+/// Auswahlfrage: richtige Antworten in beliebiger Reihenfolge; Anzahl optional verborgen.
+#[test]
+fn choice_station() {
+    let t = Thesaurus::from_text(THES);
+    for hidden in [false, true] {
+        let master = SecretKey::random();
+        let mut h = Header::new();
+        let specs = vec![StationSpec {
+            kind: StationKind::Choice {
+                count: 8,
+                pick: 2,
+                options: vec![],
+                hidden,
+            },
+            hint: String::new(),
+            solution: Solution::Choice(vec![5, 1]),
+        }];
+        build(&mut h, &master, &specs, BuildOptions::for_tests()).unwrap();
+        let pubr = public_of(&h).unwrap();
+        let StationKind::Choice { pick, .. } = &pubr.stations[0].kind else {
+            panic!()
+        };
+        assert_eq!(*pick, if hidden { 0 } else { 2 });
+        assert!(try_unlock(&h, &t, &[Input::Choice(vec![1, 5])]).is_some());
+        assert!(try_unlock(&h, &t, &[Input::Choice(vec![5, 1])]).is_some());
+        assert!(try_unlock(&h, &t, &[Input::Choice(vec![1, 4])]).is_none());
+        assert!(try_unlock(&h, &t, &[Input::Choice(vec![1, 5, 6])]).is_none());
+        assert!(try_unlock(&h, &t, &[Input::Choice(vec![1])]).is_none());
+    }
+    let s = |pick, hidden| {
+        estimate_strength(
+            &[StationKind::Choice {
+                count: 10,
+                pick,
+                options: vec![],
+                hidden,
+            }],
+            &[1],
+            14.0,
+        )
+    };
+    let one = estimate_strength(
+        &[StationKind::Choice {
+            count: 4,
+            pick: 1,
+            options: vec![],
+            hidden: false,
+        }],
+        &[1],
+        14.0,
+    );
+    assert!(one.total_bits < s(3, false).total_bits);
+    assert!(s(3, false).total_bits < s(3, true).total_bits);
+    // Nur richtige oder nur falsche Antworten sind ungültig.
+    for sel in [vec![], vec![0, 1, 2, 3]] {
+        let bad = vec![StationSpec {
+            kind: StationKind::Choice {
+                count: 4,
+                pick: sel.len(),
+                options: vec![],
+                hidden: false,
+            },
+            hint: String::new(),
+            solution: Solution::Choice(sel),
+        }];
+        assert!(build(
+            &mut Header::new(),
+            &SecretKey::random(),
+            &bad,
+            BuildOptions::for_tests()
+        )
+        .is_err());
+    }
+}

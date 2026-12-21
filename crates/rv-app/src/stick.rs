@@ -5,7 +5,7 @@ use rv_core::crypto::SecretKey;
 use rv_core::SlotKind;
 use rv_core::{EntryKind, Header, RecoveryCode, Vault};
 use rv_riddle::attempts::{self, AttemptState};
-use rv_riddle::gate::{self, Manifest};
+use rv_riddle::gate::{self, Manifest, MapView};
 use rv_riddle::{combine_gated, public_of, unlock_level_gated, Input, LevelResult, StationKind};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -272,6 +272,19 @@ pub enum StationView {
         words: u8,
         hint: String,
     },
+    /// Ort auf der Karte; `view`: Start-Ausschnitt
+    GeoPoint {
+        text: String,
+        hint: String,
+        view: MapView,
+    },
+    /// Auswahlfrage; `pick` 0 = Anzahl richtiger wird nicht verraten
+    Choice {
+        text: String,
+        options: Vec<String>,
+        pick: usize,
+        hint: String,
+    },
 }
 
 /// Öffentliche Rätseldaten für die Oberfläche; Bilder als Data-URLs.
@@ -373,6 +386,35 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
                         words: *words,
                         hint: hint_of(i, &s.hint),
                     },
+                    StationKind::Choice {
+                        count,
+                        pick,
+                        options,
+                        ..
+                    } => StationView::Choice {
+                        text: text_of(i, ""),
+                        options: m
+                            .as_ref()
+                            .and_then(|m| m.choices.get(i).cloned())
+                            .filter(|o| o.len() == *count)
+                            .unwrap_or_else(|| {
+                                if options.len() == *count {
+                                    options.clone()
+                                } else {
+                                    (1..=*count).map(|k| format!("Antwort {k}")).collect()
+                                }
+                            }),
+                        pick: *pick,
+                        hint: hint_of(i, &s.hint),
+                    },
+                    StationKind::GeoPoint { .. } => StationView::GeoPoint {
+                        text: text_of(i, ""),
+                        hint: hint_of(i, &s.hint),
+                        view: m
+                            .as_ref()
+                            .and_then(|m| m.maps.get(i).copied().flatten())
+                            .unwrap_or_default(),
+                    },
                 })
             })
             .collect::<CmdResult<Vec<_>>>()
@@ -391,6 +433,8 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
 pub enum InputReq {
     ImageSequence { selection: Vec<usize> },
     ImagePoint { x: f32, y: f32 },
+    GeoPoint { lat: f64, lon: f64 },
+    Choice { selection: Vec<usize> },
     Question { text: String },
 }
 
@@ -467,6 +511,8 @@ pub async fn stick_unlock<R: tauri::Runtime>(
             .map(|i| match i {
                 InputReq::ImageSequence { selection } => Input::ImageSequence(selection),
                 InputReq::ImagePoint { x, y } => Input::ImagePoint { x, y },
+                InputReq::GeoPoint { lat, lon } => Input::GeoPoint { lat, lon },
+                InputReq::Choice { selection } => Input::Choice(selection),
                 InputReq::Question { text } => Input::Question(text),
             })
             .collect();

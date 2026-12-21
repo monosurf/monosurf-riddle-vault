@@ -16,6 +16,11 @@ Browser lassen sich mit der Desktop-App öffnen und umgekehrt.
 
 Auf den Stick kommt `Start.html`, das Startprogramm für den Browser.
 
+Liegt auf dem gewählten Stick schon ein Tresor, bietet die App *Stick leeren* an (Bestätigung mit Dateizahl und dem
+Wort LEEREN). Das ist **kein sicheres Löschen**: Gelöschte Dateien lassen sich auf FAT32/exFAT oft wiederherstellen.
+Wer das ausschließen will, formatiert den Stick in Windows vollständig (Explorer → Rechtsklick → *Formatieren*, Haken
+bei *Schnellformatierung* entfernen) oder nutzt `diskpart` → `clean all`.
+
 ## Stick öffnen
 `Start.html` auf dem Stick doppelt anklicken → *Stick öffnen* → den Stick (bzw. den Ordner mit `Start.html`)
 wählen → *Dateien bearbeiten* erlauben → Passwort eingeben (bei leerem Passwort nur *Weiter*) → Rätsel lösen.

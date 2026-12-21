@@ -165,6 +165,31 @@ pub struct Manifest {
     /// Bilder bei jedem Start in neuer Reihenfolge anzeigen (gegen Mitgucken).
     #[serde(default)]
     pub shuffle_images: bool,
+    /// Start-Ausschnitt der Karte je Station (nur bei Orts-Stationen gesetzt).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maps: Vec<Option<MapView>>,
+    /// Antworttexte je Station (nur bei Auswahlfragen gefüllt).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<Vec<String>>,
+}
+
+/// Kartenausschnitt beim Start einer Orts-Station.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MapView {
+    pub lat: f64,
+    pub lon: f64,
+    pub zoom: u8,
+}
+
+impl Default for MapView {
+    /// Mitteleuropa
+    fn default() -> Self {
+        MapView {
+            lat: 51.0,
+            lon: 10.0,
+            zoom: 5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

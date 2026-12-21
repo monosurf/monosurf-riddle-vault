@@ -24,6 +24,8 @@ pub const MAX_WORDS: u8 = 8;
 /// Bild-Stationen: so viele Bilder sind erlaubt.
 pub const MIN_IMAGES: usize = 2;
 pub const MAX_IMAGES: usize = 25;
+/// Höchstzahl vorgegebener Antworten einer Auswahlfrage
+pub const MAX_CHOICES: usize = 12;
 /// Höchstzahl der Kandidaten einer Station beim Entsperren (jeder kostet ein Argon2).
 pub const MAX_CANDIDATES: usize = 160;
 
@@ -48,6 +50,21 @@ pub enum StationKind {
     },
     /// Eine Stelle in einem Bild antippen. Das Bild wird in `cols` × `rows` Felder geteilt.
     ImagePoint { image: String, cols: u32, rows: u32 },
+    /// Ort auf einer Weltkarte antippen. `cell`: Kantenlänge eines Rasterfelds in
+    /// Web-Mercator-Metern (EPSG:3857), siehe [`geo_cell_for`].
+    GeoPoint { cell: f64 },
+    /// Auswahlfrage: aus `count` vorgegebenen Antworten genau `pick` richtige anklicken.
+    /// Frage und Antworttexte stehen bei Sticks mit Start-Passwort im Manifest.
+    Choice {
+        count: usize,
+        /// Anzahl richtiger Antworten; 0 = wird nicht verraten (siehe `hidden`).
+        pick: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+        /// Anzahl der richtigen Antworten nicht verraten: Man darf beliebig viele anklicken.
+        #[serde(default, skip_serializing_if = "is_false")]
+        hidden: bool,
+    },
     /// Frage in normalen Worten beantworten. `words`: höchste Anzahl Schlüsselwörter
     /// einer richtigen Antwort (1–[`MAX_WORDS`]).
     Question {
@@ -135,6 +152,10 @@ pub enum Solution {
     ImageSequence(Vec<usize>),
     /// Punkt im Bild, relativ (0.0–1.0).
     ImagePoint { x: f32, y: f32 },
+    /// Ort (Grad)
+    GeoPoint { lat: f64, lon: f64 },
+    /// Indizes der richtigen Antworten einer Auswahlfrage
+    Choice(Vec<usize>),
     /// Schlüssel der richtigen Antworten, siehe [`question_keys`]. Mehr als eine Antwort
     /// macht die Station einzeln angreifbar (siehe Konzept).
     Question(Vec<String>),
@@ -148,6 +169,13 @@ pub enum Input {
         x: f32,
         y: f32,
     },
+    /// Ort (Grad)
+    GeoPoint {
+        lat: f64,
+        lon: f64,
+    },
+    /// Angeklickte Antworten einer Auswahlfrage
+    Choice(Vec<usize>),
     /// Freier Text.
     Question(String),
 }
@@ -237,6 +265,32 @@ pub fn question_keys(concept: &str, mode: AnswerMode, thesaurus: &Thesaurus) -> 
     }
 }
 
+/// Web-Mercator-Koordinaten (EPSG:3857) in Metern.
+pub fn geo_mercator(lat: f64, lon: f64) -> (f64, f64) {
+    const R: f64 = 6_378_137.0;
+    let lat = lat.clamp(-85.0, 85.0).to_radians();
+    let x = R * lon.clamp(-180.0, 180.0).to_radians();
+    let y = R * (std::f64::consts::FRAC_PI_4 + lat / 2.0).tan().ln();
+    (x, y)
+}
+
+/// Rasterfeld-Größe in Mercator-Metern: ein Feld ist so groß wie der Radius. Am
+/// Breitengrad `lat` sind Mercator-Meter um 1/cos(lat) gestreckt.
+pub fn geo_cell_for(radius_m: f64, lat: f64) -> f64 {
+    let stretch = 1.0 / lat.clamp(-85.0, 85.0).to_radians().cos();
+    (radius_m.max(1.0) * stretch).clamp(1.0, 1e7)
+}
+
+fn geo_cell(lat: f64, lon: f64, cell: f64) -> (i64, i64) {
+    let (x, y) = geo_mercator(lat, lon);
+    ((x / cell).floor() as i64, (y / cell).floor() as i64)
+}
+
+fn choice_material(sorted: &[usize]) -> String {
+    let joined: Vec<String> = sorted.iter().map(|i| i.to_string()).collect();
+    format!("mc:{}", joined.join(","))
+}
+
 fn cell_of(v: f32, n: u32) -> u32 {
     ((v.clamp(0.0, 0.999_999) * n as f32) as u32).min(n - 1)
 }
@@ -288,6 +342,55 @@ pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> V
                 }
             }
             out
+        }
+        (
+            StationKind::Choice {
+                count,
+                pick,
+                hidden,
+                ..
+            },
+            Input::Choice(sel),
+        ) => {
+            let mut s = sel.clone();
+            s.sort_unstable();
+            s.dedup();
+            let size_ok = if *hidden {
+                !s.is_empty()
+            } else {
+                s.len() == *pick
+            };
+            if !size_ok || s.iter().any(|&i| i >= *count) {
+                return vec![];
+            }
+            vec![choice_material(&s)]
+        }
+        (StationKind::GeoPoint { cell }, Input::GeoPoint { lat, lon }) => {
+            // Alle Felder, die höchstens ein Feld (= Radius) vom Klick entfernt sind: Ein
+            // Klick bis zum Radius neben dem Ziel zählt sicher, bis etwa doppelt so weit
+            // manchmal. Nächste Felder zuerst.
+            if !(lat.is_finite() && lon.is_finite() && *cell >= 1.0) {
+                return vec![];
+            }
+            let (x, y) = geo_mercator(*lat, *lon);
+            let (hx, hy) = geo_cell(*lat, *lon, *cell);
+            let gap = |v: f64, i: i64| -> f64 {
+                let (lo, hi) = (i as f64 * cell, (i + 1) as f64 * cell);
+                (lo - v).max(v - hi).max(0.0)
+            };
+            let mut near: Vec<(f64, i64, i64)> = Vec::new();
+            for ix in hx - 1..=hx + 1 {
+                for iy in hy - 1..=hy + 1 {
+                    let d = gap(x, ix).hypot(gap(y, iy));
+                    if d <= *cell {
+                        near.push((d, ix, iy));
+                    }
+                }
+            }
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            near.iter()
+                .map(|(_, ix, iy)| format!("geo:{ix},{iy}"))
+                .collect()
         }
         (
             StationKind::Question {
@@ -584,6 +687,39 @@ fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
                 return bad("Bildpunkt ungültig");
             }
         }
+        (
+            StationKind::Choice {
+                count,
+                pick,
+                options,
+                ..
+            },
+            Solution::Choice(sel),
+        ) => {
+            if !(2..=MAX_CHOICES).contains(count) {
+                return bad("Eine Auswahlfrage braucht 2 bis 12 Antworten");
+            }
+            if !options.is_empty() && options.len() != *count {
+                return bad("Anzahl der Antworten passt nicht");
+            }
+            let mut s = sel.clone();
+            s.sort_unstable();
+            s.dedup();
+            if *pick == 0 || *pick >= *count || s.len() != sel.len() || sel.len() != *pick {
+                return bad("Mindestens eine richtige und eine falsche Antwort nötig");
+            }
+            if s.iter().any(|&i| i >= *count) {
+                return bad("Antwort-Index außerhalb");
+            }
+        }
+        (StationKind::GeoPoint { cell }, Solution::GeoPoint { lat, lon }) => {
+            if !(1.0..=1e7).contains(cell)
+                || !(-85.0..=85.0).contains(lat)
+                || !(-180.0..=180.0).contains(lon)
+            {
+                return bad("Ort ungültig");
+            }
+        }
         // Der Fragetext darf leer sein: Bei Sticks mit Start-Passwort steht er verschlüsselt im Manifest.
         (StationKind::Question { words, .. }, Solution::Question(keys)) => {
             if keys.is_empty() || !(1..=MAX_WORDS).contains(words) {
@@ -676,6 +812,18 @@ pub fn build_levels_gated(
                 };
                 vec![format!("pt:{},{}", cell_of(*x, *cols), cell_of(*y, *rows))]
             }
+            Solution::Choice(sel) => {
+                let mut s = sel.clone();
+                s.sort_unstable();
+                vec![choice_material(&s)]
+            }
+            Solution::GeoPoint { lat, lon } => {
+                let StationKind::GeoPoint { cell } = &spec.kind else {
+                    unreachable!()
+                };
+                let (ix, iy) = geo_cell(*lat, *lon, *cell);
+                vec![format!("geo:{ix},{iy}")]
+            }
             Solution::Question(keys) => {
                 let mut k = keys.clone();
                 k.sort();
@@ -689,8 +837,10 @@ pub fn build_levels_gated(
             16
         } else {
             match spec.kind {
-                StationKind::ImageSequence { .. } => 0,
-                StationKind::ImagePoint { .. } => opts.tag_bits_point,
+                StationKind::ImageSequence { .. } | StationKind::Choice { .. } => 0,
+                StationKind::ImagePoint { .. } | StationKind::GeoPoint { .. } => {
+                    opts.tag_bits_point
+                }
                 StationKind::Question { .. } => opts.tag_bits_question,
             }
             .min(6)
@@ -717,6 +867,17 @@ pub fn build_levels_gated(
                 words: *words,
                 sizes: question_sizes(*words, &materials),
                 case: *case,
+            },
+            StationKind::Choice {
+                count,
+                pick,
+                options,
+                hidden,
+            } => StationKind::Choice {
+                count: *count,
+                pick: if *hidden { 0 } else { *pick },
+                options: options.clone(),
+                hidden: *hidden,
             },
             k => k.clone(),
         };
@@ -1033,6 +1194,22 @@ pub fn estimate_strength(kinds: &[StationKind], answers: &[usize], question_bits
             }
             // Toleranz kostet ca. 1 Bit; der Prüfwert verrät 3 Bit, aber erst nach Argon2.
             StationKind::ImagePoint { cols, rows, .. } => ((*cols * *rows) as f64).log2() - 1.0,
+            // Ort: Fremde suchen etwa in Deutschland (3,6e11 m²), Bekannte im eigenen Umfeld
+            // (~1e9 m²). Trefferfläche ≈ 8 Felder (Radius ≤ Feld ≤ Radius·Streckung).
+            // Auswahlfrage: reine Ratechance, z. B. 1 aus 4 = 2 Bit, 3 aus 10 ≈ 6,9 Bit.
+            StationKind::Choice {
+                count,
+                hidden: true,
+                ..
+            } => ((2f64).powi(*count as i32) - 2.0).max(1.0).log2(),
+            StationKind::Choice { count, pick, .. } => {
+                let k = (*pick).min(*count);
+                log2_fact_ratio(*count, k) - (1..=k).map(|x| (x as f64).log2()).sum::<f64>()
+            }
+            StationKind::GeoPoint { cell } => {
+                let area = if question_bits >= 10.0 { 3.6e11 } else { 1e9 };
+                (area / (8.1 * cell * cell)).log2()
+            }
             // Mehrere Antworten: Station einzeln knackbar, trägt praktisch nichts bei.
             StationKind::Question { .. } if answers.get(i).copied().unwrap_or(1) > 1 => 1.0,
             StationKind::Question {

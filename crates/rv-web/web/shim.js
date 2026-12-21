@@ -91,6 +91,16 @@
   }
 
   // Erkennt neue (cache/assets) und alte (vault/riddle) Sticks und stellt die Namen entsprechend ein.
+  const SYSTEM_ENTRIES = ["System Volume Information", "$RECYCLE.BIN"];
+  async function countFiles(dir) {
+    let n = 0;
+    for await (const [name, e] of dir.entries()) {
+      if (SYSTEM_ENTRIES.includes(name)) continue;
+      n += e.kind === "directory" ? await countFiles(e) : 1;
+    }
+    return n;
+  }
+
   async function isStick(dir) {
     for (const [v, r] of [["cache", "assets"], ["vault", "riddle"]]) {
       const d = await tryDir(dir, v);
@@ -263,7 +273,20 @@
       await ensurePermission(d);
       let entries = 0;
       for await (const _ of d.keys()) entries++;
-      return { free_bytes: null, has_vault: await isStick(d), entries };
+      return { free_bytes: null, has_vault: await isStick(d), entries, files: await countFiles(d), name: d.name };
+    },
+
+    // Leert einen alten Rätsel-Stick (kein sicheres Löschen). `files` muss zur aktuellen Dateizahl passen.
+    async clear_target({ path, files }) {
+      const d = lookup(path);
+      await ensurePermission(d);
+      if (!(await isStick(d))) throw "Hier liegt kein Tresor. Leeren ist nur für alte Rätsel-Sticks gedacht.";
+      const now = await countFiles(d);
+      if (now !== files) throw "Der Inhalt hat sich geändert. Bitte den Stick neu wählen.";
+      const names = [];
+      for await (const [name] of d.entries()) if (!SYSTEM_ENTRIES.includes(name)) names.push(name);
+      for (const name of names) await d.removeEntry(name, { recursive: true });
+      return now;
     },
 
     async image_preview({ path, max }) {
@@ -505,6 +528,8 @@
   function stripStation(s) {
     if (s.type === "image_sequence") return { type: s.type, images: s.images, pick: s.pick, ordered: s.ordered, solution: s.solution || [], hint: s.hint || "" };
     if (s.type === "image_point") return { type: s.type, image: s.image || "", cols: s.cols, rows: s.rows, x: s.x || 0, y: s.y || 0, hint: s.hint || "" };
+    if (s.type === "choice") return { type: s.type, text: s.text || "", options: s.options || [], solution: s.solution || [], hidden: !!s.hidden, hint: s.hint || "" };
+    if (s.type === "geo_point") return { type: s.type, lat: s.lat || 0, lon: s.lon || 0, radius: s.radius || 100, text: s.text || "", hint: s.hint || "", view: s.view || null };
     return { type: s.type, text: s.text || "", mode: s.mode, words: s.words, keys: s.keys || [], hint: s.hint || "", case: !!s.case };
   }
 

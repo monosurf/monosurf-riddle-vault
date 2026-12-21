@@ -9,7 +9,7 @@ use rv_core::crypto::SecretKey;
 use rv_core::vault::{BlobOpener, BlobSealer, VaultCore};
 use rv_core::{EntryKind, Header, KdfParams, RecoveryCode, SlotKind};
 use rv_riddle::attempts::{self, AttemptState, Counter};
-use rv_riddle::gate::{self, GatePublic, Manifest, VideoRef};
+use rv_riddle::gate::{self, GatePublic, Manifest, MapView, VideoRef};
 use rv_riddle::{
     answer_would_match, build_levels_gated, combine_gated, estimate_levels, estimate_strength,
     public_of, question_keys, unlock_level_gated, AnswerMode, AttemptPolicy, BuildOptions, Input,
@@ -210,6 +210,31 @@ pub enum StationReq {
         #[serde(default)]
         case: bool,
     },
+    /// Auswahlfrage: `options` vorgegeben, `solution` = Indizes der richtigen.
+    Choice {
+        #[serde(default)]
+        text: String,
+        options: Vec<String>,
+        #[serde(default)]
+        solution: Vec<usize>,
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        hint: String,
+    },
+    GeoPoint {
+        #[serde(default)]
+        lat: f64,
+        #[serde(default)]
+        lon: f64,
+        radius: f64,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        hint: String,
+        #[serde(default)]
+        view: Option<MapView>,
+    },
 }
 
 impl StationReq {
@@ -245,6 +270,20 @@ impl StationReq {
                 sizes: vec![],
                 case: *case,
             },
+            StationReq::Choice {
+                options,
+                solution,
+                hidden,
+                ..
+            } => StationKind::Choice {
+                count: options.len(),
+                pick: solution.len(),
+                options: vec![],
+                hidden: *hidden,
+            },
+            StationReq::GeoPoint { lat, radius, .. } => StationKind::GeoPoint {
+                cell: rv_riddle::geo_cell_for(*radius, *lat),
+            },
         }
     }
 
@@ -257,6 +296,14 @@ impl StationReq {
                 (hint, Solution::ImagePoint { x: *x, y: *y })
             }
             StationReq::Question { keys, hint, .. } => (hint, Solution::Question(keys.clone())),
+            StationReq::Choice { solution, hint, .. } => (hint, Solution::Choice(solution.clone())),
+            StationReq::GeoPoint { lat, lon, hint, .. } => (
+                hint,
+                Solution::GeoPoint {
+                    lat: *lat,
+                    lon: *lon,
+                },
+            ),
         };
         StationSpec {
             kind: self.kind(),
@@ -477,12 +524,32 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
                 }
                 (text.clone(), hint.clone())
             }
+            StationReq::GeoPoint { text, hint, .. } => (text.clone(), hint.clone()),
+            StationReq::Choice {
+                text,
+                options,
+                hint,
+                ..
+            } => {
+                if options.iter().any(|o| o.trim().is_empty()) {
+                    return Err(jerr("Eine Auswahlfrage hat eine leere Antwort."));
+                }
+                (text.clone(), hint.clone())
+            }
             StationReq::ImageSequence { hint, .. } | StationReq::ImagePoint { hint, .. } => {
                 (String::new(), hint.clone())
             }
         };
         manifest.questions.push(q);
         manifest.hints.push(h);
+        manifest.maps.push(match s {
+            StationReq::GeoPoint { view, .. } => Some(view.unwrap_or_default()),
+            _ => None,
+        });
+        manifest.choices.push(match s {
+            StationReq::Choice { options, .. } => options.clone(),
+            _ => vec![],
+        });
     }
     if let Some(a) = &req.attempts {
         if a.max == 0 || a.max > 999 {
@@ -724,6 +791,18 @@ enum StationView {
         words: u8,
         hint: String,
     },
+    GeoPoint {
+        text: String,
+        hint: String,
+        view: MapView,
+    },
+    /// Auswahlfrage; `pick` 0 = Anzahl richtiger wird nicht verraten
+    Choice {
+        text: String,
+        options: Vec<String>,
+        pick: usize,
+        hint: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -777,6 +856,33 @@ pub fn stick_riddle() -> R<JsValue> {
                     words: *words,
                     hint: hint_of(i, &s.hint),
                 },
+                StationKind::Choice {
+                    count,
+                    pick,
+                    options,
+                    ..
+                } => StationView::Choice {
+                    text: text_of(i, ""),
+                    options: m
+                        .and_then(|m| m.choices.get(i).cloned())
+                        .filter(|o| o.len() == *count)
+                        .unwrap_or_else(|| {
+                            if options.len() == *count {
+                                options.clone()
+                            } else {
+                                (1..=*count).map(|k| format!("Antwort {k}")).collect()
+                            }
+                        }),
+                    pick: *pick,
+                    hint: hint_of(i, &s.hint),
+                },
+                StationKind::GeoPoint { .. } => StationView::GeoPoint {
+                    text: text_of(i, ""),
+                    hint: hint_of(i, &s.hint),
+                    view: m
+                        .and_then(|m| m.maps.get(i).copied().flatten())
+                        .unwrap_or_default(),
+                },
             })
             .collect();
         to_js(&RiddleView {
@@ -823,6 +929,8 @@ pub fn attempts_begin(attempts: JsValue) -> R<JsValue> {
 enum InputReq {
     ImageSequence { selection: Vec<usize> },
     ImagePoint { x: f32, y: f32 },
+    GeoPoint { lat: f64, lon: f64 },
+    Choice { selection: Vec<usize> },
     Question { text: String },
 }
 
@@ -860,6 +968,8 @@ pub fn stick_unlock(
         .map(|i| match i {
             InputReq::ImageSequence { selection } => Input::ImageSequence(selection),
             InputReq::ImagePoint { x, y } => Input::ImagePoint { x, y },
+            InputReq::GeoPoint { lat, lon } => Input::GeoPoint { lat, lon },
+            InputReq::Choice { selection } => Input::Choice(selection),
             InputReq::Question { text } => Input::Question(text),
         })
         .collect();

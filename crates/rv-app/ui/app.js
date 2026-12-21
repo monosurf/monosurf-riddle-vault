@@ -92,11 +92,141 @@ function pointPicker({ src, cols, rows, point, showGrid, onPick }) {
   return box;
 }
 
+// ---------- Weltkarte (OpenStreetMap-Daten, ohne Bibliothek) ----------
+// Kacheln von CARTO (OSM-Daten, ohne Schlüssel; funktioniert auch aus Start.html ohne Webserver),
+// ersatzweise direkt von OpenStreetMap. Der Anbieter sieht nur den angezeigten Ausschnitt, nie den Klick.
+const TILES = [
+  { url: (z, x, y) => `https://${"abcd"[(x + y) % 4]}.basemaps.cartocdn.com/rastertiles/voyager/${z}/${x}/${y}.png`, attr: "© OpenStreetMap-Mitwirkende © CARTO" },
+  { url: (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png`, attr: "© OpenStreetMap-Mitwirkende" },
+];
+const MAP_DEFAULT = { lat: 51, lon: 10, zoom: 5 };
+let tileProvider = 0;
+const TS = 256;
+function worldPx(lat, lon, z) {
+  const n = TS * 2 ** z, s = Math.sin(Math.max(-85, Math.min(85, lat)) * Math.PI / 180);
+  return [(lon + 180) / 360 * n, (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n];
+}
+function pxToLatLon(x, y, z) {
+  const n = TS * 2 ** z;
+  const lon = x / n * 360 - 180;
+  const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n))) * 180 / Math.PI;
+  return { lat, lon: ((lon + 540) % 360) - 180 };
+}
+function fmtCoord(p) { return `${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}`; }
+function fmtMeters(m) { return m >= 1000 ? `${(m / 1000).toLocaleString("de-DE")} km` : `${m} m`; }
+
+/** view: {lat,lon,zoom} wird beim Verschieben direkt geändert. point: {lat,lon} oder null. radius: Meter (Kreis) oder 0. */
+function geoMap({ view, point, radius, onPick, search = true }) {
+  const tiles = h("div", { class: "map-tiles" });
+  const over = h("div", { class: "map-over" });
+  const status = h("div", { class: "map-status", hidden: true });
+  const attr = h("div", { class: "map-attr" }, TILES[tileProvider].attr);
+  const box = h("div", { class: "map" }, tiles, over, status, attr);
+  let fails = 0, loaded = 0;
+  const size = () => [box.clientWidth || 600, box.clientHeight || 380];
+  const draw = () => {
+    const [w, hgt] = size(), z = view.zoom, n = 2 ** z;
+    const [cx, cy] = worldPx(view.lat, view.lon, z);
+    const left = cx - w / 2, top = cy - hgt / 2;
+    const imgs = [];
+    for (let ty = Math.floor(top / TS); ty <= Math.floor((top + hgt) / TS); ty++) {
+      if (ty < 0 || ty >= n) continue;
+      for (let tx = Math.floor(left / TS); tx <= Math.floor((left + w) / TS); tx++) {
+        const img = h("img", { src: TILES[tileProvider].url(z, ((tx % n) + n) % n, ty), draggable: "false", alt: "",
+          style: `left:${Math.round(tx * TS - left)}px;top:${Math.round(ty * TS - top)}px` });
+        img.addEventListener("load", () => { loaded++; status.hidden = true; });
+        img.addEventListener("error", () => {
+          fails++;
+          if (!loaded && fails >= 3 && tileProvider < TILES.length - 1) { tileProvider++; fails = 0; attr.textContent = TILES[tileProvider].attr; draw(); }
+          else if (!loaded && fails >= 3) { status.hidden = false; status.textContent = "Karte lädt nicht. Ohne Internet bleibt sie grau – Klicken geht trotzdem."; }
+        });
+        imgs.push(img);
+      }
+    }
+    tiles.replaceChildren(...imgs);
+    over.replaceChildren();
+    if (point) {
+      const [px, py] = worldPx(point.lat, point.lon, z);
+      const x = px - left, y = py - top;
+      if (radius > 0) {
+        const mpp = 156543.034 * Math.cos(point.lat * Math.PI / 180) / n;
+        const r = radius / mpp;
+        over.append(h("div", { class: "map-circle", style: `left:${x - r}px;top:${y - r}px;width:${2 * r}px;height:${2 * r}px` }));
+      }
+      over.append(h("div", { class: "map-pin", style: `left:${x}px;top:${y}px` }));
+    }
+  };
+  const zoomAt = (d, mx, my) => {
+    const z2 = Math.max(2, Math.min(18, view.zoom + d));
+    if (z2 === view.zoom) return;
+    const [w, hgt] = size();
+    const [cx, cy] = worldPx(view.lat, view.lon, view.zoom);
+    const ax = cx - w / 2 + (mx ?? w / 2), ay = cy - hgt / 2 + (my ?? hgt / 2); // Punkt unter der Maus bleibt stehen
+    const f = 2 ** (z2 - view.zoom);
+    const ncx = ax * f - (mx ?? w / 2) + w / 2, ncy = ay * f - (my ?? hgt / 2) + hgt / 2;
+    Object.assign(view, pxToLatLon(ncx, ncy, z2), { zoom: z2 });
+    draw();
+  };
+  let drag = null;
+  box.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("button,input,.map-attr")) return;
+    drag = { x: e.clientX, y: e.clientY, moved: 0, start: worldPx(view.lat, view.lon, view.zoom) };
+    box.setPointerCapture(e.pointerId);
+  });
+  box.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    drag.moved = Math.max(drag.moved, Math.abs(dx) + Math.abs(dy));
+    if (drag.moved < 4) return;
+    Object.assign(view, pxToLatLon(drag.start[0] - dx, drag.start[1] - dy, view.zoom));
+    draw();
+  });
+  box.addEventListener("pointerup", (e) => {
+    const d = drag; drag = null;
+    if (!d || d.moved >= 4 || !onPick) return;
+    const r = box.getBoundingClientRect(), [w, hgt] = size();
+    const [cx, cy] = worldPx(view.lat, view.lon, view.zoom);
+    onPick(pxToLatLon(cx - w / 2 + (e.clientX - r.left), cy - hgt / 2 + (e.clientY - r.top), view.zoom));
+  });
+  box.addEventListener("wheel", (e) => { e.preventDefault(); const r = box.getBoundingClientRect(); zoomAt(e.deltaY < 0 ? 1 : -1, e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+  box.append(h("div", { class: "map-zoom" },
+    h("button", { title: "näher", onclick: () => zoomAt(1) }, "+"),
+    h("button", { title: "weiter weg", onclick: () => zoomAt(-1) }, "−")));
+  new ResizeObserver(() => draw()).observe(box);
+  setTimeout(draw, 0);
+
+  if (!search) return box;
+  const q = h("input", { type: "text", placeholder: "Ort suchen, z. B. Rostock Stadthafen" });
+  const out = h("span", { class: "muted small" });
+  const go = async () => {
+    const term = q.value.trim(); if (!term) return;
+    out.textContent = "Suche …";
+    try {
+      let hit = null;
+      try {
+        const r = await fetch(`https://photon.komoot.io/api/?limit=1&q=${encodeURIComponent(term)}`);
+        const j = await r.json(); const f = j.features && j.features[0];
+        if (f) hit = { lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0] };
+      } catch {
+        const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(term)}`);
+        const j = await r.json(); if (j[0]) hit = { lat: +j[0].lat, lon: +j[0].lon };
+      }
+      if (!hit) { out.textContent = "Nichts gefunden."; return; }
+      Object.assign(view, hit, { zoom: Math.max(view.zoom, 14) }); out.textContent = ""; draw();
+    } catch { out.textContent = "Suche geht nicht (kein Internet?)."; }
+  };
+  q.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); go(); } });
+  return h("div", {}, h("div", { class: "row", style: "margin-bottom:8px" }, q, h("button", { onclick: go }, "Suchen"), out), box);
+}
+
 // =====================================================================
 //                         ERSTELLER-ASSISTENT
 // =====================================================================
 
 const GRIDS = { fein: [16, 10], mittel: [12, 8], grob: [8, 6] };
+const GEO_RADII = [25, 50, 100, 200, 500, 1000, 2000, 5000];
+const MIN_CHOICES = 2, MAX_CHOICES = 12;
+function binom(n, k) { let r = 1; for (let i = 1; i <= k; i++) r = r * (n - k + i) / i; return Math.round(r); }
 
 const C = {
   step: 0,
@@ -157,6 +287,23 @@ function renderCreator() {
 }
 
 // --- Schritt 1: Ziel ---
+// Alten Rätsel-Stick leeren: Bestätigung mit Name, Dateizahl und Eingabe von LEEREN.
+async function clearTarget(info) {
+  const inp = h("input", { type: "text", placeholder: "LEEREN", autocomplete: "off" });
+  const ok = await modal("Stick leeren?", h("div", {},
+    h("p", {}, `Alle ${info.files} Dateien auf „${info.name}“ werden gelöscht, auch der alte Tresor mit allem Inhalt. Das lässt sich in der App nicht rückgängig machen.`),
+    msg("warn", "Kein sicheres Löschen: Auf USB-Sticks (FAT32/exFAT) lassen sich gelöschte Dateien mit Spezialprogrammen oft wiederherstellen. Der alte Tresor bleibt zwar verschlüsselt, aber wer ihn wiederherstellt, kann weiter raten. Wer das ausschließen will: Stick in Windows vollständig formatieren (ohne „Schnellformatierung“) oder mit diskpart „clean all“."),
+    h("label", {}, "Zum Bestätigen LEEREN eintippen"), inp),
+    [{ label: "Abbrechen", value: () => false }, { label: "Alles löschen", cls: "danger", value: () => inp.value.trim().toUpperCase() === "LEEREN" }]);
+  if (!ok) return;
+  try {
+    const n = await invoke("clear_target", { path: C.target, files: info.files });
+    C.targetInfo = await invoke("inspect_target", { path: C.target });
+    C.error = null; C.cleared = n;
+  } catch (e) { C.error = errText(e); }
+  renderCreator();
+}
+
 function viewTarget() {
   const info = C.targetInfo;
   return h("div", {},
@@ -167,14 +314,16 @@ function viewTarget() {
         h("button", { onclick: async () => {
           const p = await invoke("pick_folder");
           if (!p) return;
-          C.target = p;
+          C.target = p; C.cleared = null;
           try { C.targetInfo = await invoke("inspect_target", { path: p }); C.error = null; }
           catch (e) { C.targetInfo = null; C.error = errText(e); }
           renderCreator();
         } }, "Stick / Ordner wählen"),
         C.target ? h("code", {}, C.target) : h("span", { class: "muted" }, "noch nichts gewählt")),
       C.error ? msg("err", C.error) : null,
-      info && info.has_vault ? msg("err", "Hier liegt bereits ein Tresor. Bitte einen anderen Stick oder Ordner wählen.") : null,
+      C.cleared != null && info && !info.has_vault ? msg("ok", `Stick geleert (${C.cleared} Dateien gelöscht).`) : null,
+      info && info.has_vault ? h("div", {}, msg("err", "Hier liegt bereits ein Tresor. Wähle einen anderen Stick oder leere diesen Stick."),
+        h("button", { class: "danger", onclick: () => clearTarget(info) }, `Stick „${info.name}“ leeren …`)) : null,
       info && !info.has_vault && info.entries > 0 ? msg("warn", `Der Ordner ist nicht leer (${info.entries} Einträge). Vorhandene Dateien bleiben unverschlüsselt liegen.`) : null,
       navButtons(C.target && info && !info.has_vault)),
     h("div", { class: "panel" },
@@ -298,6 +447,60 @@ async function stationEditor(st, idx) {
       st.image && !st.point ? msg("warn", "Noch keine Stelle gewählt.") : null,
       bubbles([st.grid === "fein" ? ["+", "Feines Raster: schwerer zu treffen und zu raten."] : st.grid === "grob" ? ["-", "Grobes Raster: leicht zu raten."] : ["+", "Mittleres Raster: guter Kompromiss."],
         ["-", "Eine Stelle im Bild allein ist eher schwach. Gut als Ergänzung."]]),
+      hint);
+  }
+
+  if (st.type === "choice") {
+    const n = st.options.length, k = st.solution.length;
+    const toggle = (i) => { const p = st.solution.indexOf(i); p >= 0 ? st.solution.splice(p, 1) : st.solution.push(i); rerender(); };
+    const rows = st.options.map((o, i) => h("div", { class: "row choice-edit" },
+      h("label", { class: "check", title: "richtige Antwort" }, h("input", { type: "checkbox", checked: st.solution.includes(i), onchange: () => toggle(i) }), "richtig"),
+      h("input", { type: "text", value: o, placeholder: `Antwort ${i + 1}`, oninput: (e) => { st.options[i] = e.target.value; } }),
+      h("button", { title: "entfernen", disabled: n <= 2, onclick: () => { st.options.splice(i, 1); st.solution = st.solution.filter((x) => x !== i).map((x) => x > i ? x - 1 : x); rerender(); } }, "×")));
+    const combos = st.hidden ? 2 ** n - 2 : binom(n, k);
+    return h("div", { class: "panel station" }, head("Auswahlfrage"),
+      h("p", { class: "muted small" }, `Gib ${MIN_CHOICES} bis ${MAX_CHOICES} Antworten vor und hake die richtigen an. Beim Rätsel muss man genau die richtigen anklicken; die Reihenfolge der Antworten wird gemischt.`),
+      h("label", {}, "Frage"),
+      h("input", { type: "text", value: st.text, placeholder: "z. B. Was lag auf dem Tisch?", oninput: (e) => st.text = e.target.value }),
+      h("div", { style: "margin-top:10px" }, rows),
+      h("div", { class: "row", style: "margin-top:8px" },
+        h("button", { disabled: n >= MAX_CHOICES, onclick: () => { st.options.push(""); rerender(); } }, "+ Antwort"),
+        h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.hidden, onchange: (e) => { st.hidden = e.target.checked; rerender(); } }), "Nicht verraten, wie viele richtig sind"),
+        h("span", { class: "muted small" }, `${n} Antworten, ${k} richtig · ${combos.toLocaleString("de-DE")} Möglichkeiten`)),
+      k === 0 ? msg("warn", "Hake mindestens eine richtige Antwort an.") : k >= n ? msg("warn", "Mindestens eine Antwort muss falsch sein.") : null,
+      bubbles([
+        combos <= 10 ? ["-", `Nur ${combos} Möglichkeiten: Das errät man durch Probieren sehr schnell.`] : combos < 100 ? ["-", `${combos} Möglichkeiten: eher leicht zu raten.`] : ["+", `${combos.toLocaleString("de-DE")} Möglichkeiten.`],
+        n < 8 ? ["+", "Empfehlung: 8 bis 12 Antworten, davon 2 bis 4 richtig."] : null,
+        k < 2 && !st.hidden ? ["+", "Mehrere richtige Antworten machen die Station deutlich stärker."] : null,
+        st.hidden ? ["+", "Anzahl verborgen: Jede Kombination ist möglich."] : ["-", "Die Anzahl richtiger Antworten wird angezeigt. „Nicht verraten“ ist sicherer."],
+      ]),
+      await stationMeter(st),
+      hint);
+  }
+
+  if (st.type === "geo_point") {
+    st.view = st.view || { ...MAP_DEFAULT };
+    const r = st.radius;
+    return h("div", { class: "panel station" }, head("Ort auf der Karte"),
+      h("p", { class: "muted small" }, "Suche oder verschiebe die Karte, zoome hinein und klicke den richtigen Ort an. Beim Rätsel zählt jeder Klick innerhalb des Kreises; knapp außerhalb (bis etwa doppelt so weit) manchmal auch."),
+      h("label", {}, "Frage oder Aufgabe (optional)"),
+      h("input", { type: "text", value: st.text, placeholder: "z. B. Wo haben wir uns das erste Mal getroffen?", oninput: (e) => st.text = e.target.value }),
+      h("div", { class: "row", style: "margin:10px 0" },
+        h("label", {}, "Radius"),
+        h("select", { style: "width:auto", onchange: (e) => { st.radius = +e.target.value; rerender(); } },
+          GEO_RADII.map((m) => h("option", { value: m, selected: m === r }, fmtMeters(m)))),
+        h("label", {}, "Karte beim Rätsel startet bei"),
+        h("select", { style: "width:auto", onchange: (e) => { st.start = e.target.value; if (st.start === "here") st.startView = { ...st.view }; rerender(); } },
+          [["europe", "Mitteleuropa"], ["world", "ganze Welt"], ["here", "diesem Ausschnitt"]].map(([v, t]) => h("option", { value: v, selected: v === st.start }, t)))),
+      geoMap({ view: st.view, point: st.point, radius: r, onPick: (p) => { st.point = p; rerender(); } }),
+      st.point ? h("p", { class: "small" }, `Gewählt: ${fmtCoord(st.point)} · Radius ${fmtMeters(r)}`) : msg("warn", "Noch kein Ort gewählt."),
+      bubbles([
+        r <= 100 ? ["+", "Kleiner Radius: schwer zu erraten. Man muss aber genau wissen, wo es ist."] : r >= 1000 ? ["-", `Radius ${fmtMeters(r)}: leicht zu raten, wenn man die Gegend kennt.`] : ["+", "Mittlerer Radius: guter Kompromiss."],
+        ["-", "Wohnort, Arbeitsplatz oder Urlaubsorte, die man im Internet über dich findet, sind leicht zu raten."],
+        ["-", "Braucht beim Erstellen und beim Lösen Internet. Der Kartendienst sieht, welche Gegend man anschaut, aber nicht den Klick."],
+        st.start === "here" ? ["-", "Der Start-Ausschnitt verrät die Gegend. Nur nehmen, wenn das als Hinweis gewollt ist."] : null,
+      ]),
+      await stationMeter(st),
       hint);
   }
 
@@ -451,6 +654,9 @@ function bubbles(items) {
 function stationValid(st) {
   if (st.type === "image_sequence") return st.images.length >= MIN_IMAGES && st.images.length <= MAX_IMAGES && st.solution.length >= 1;
   if (st.type === "image_point") return !!(st.image && st.point);
+  if (st.type === "geo_point") return !!st.point;
+  if (st.type === "choice") return st.text.trim() && st.options.length >= MIN_CHOICES && st.options.every((o) => o.trim())
+    && st.solution.length >= 1 && st.solution.length < st.options.length;
   return st.text.trim() && st.answers.length > 0 && st.answers.every((a) => a.key && a.words >= 1 && Math.max(a.words, a.altWords || 0) <= MAX_WORDS);
 }
 
@@ -475,7 +681,9 @@ async function viewStations() {
       h("div", { class: "row" },
         h("button", { onclick: () => add({ type: "question", text: "", answers: [], mode: "exact", words: 0 }) }, "+ Frage"),
         h("button", { onclick: () => add({ type: "image_sequence", images: [], solution: [], ordered: true }) }, "+ Bilder anklicken"),
-        h("button", { onclick: () => add({ type: "image_point", image: null, point: null, grid: "mittel" }) }, "+ Stelle im Bild")),
+        h("button", { onclick: () => add({ type: "image_point", image: null, point: null, grid: "mittel" }) }, "+ Stelle im Bild"),
+        h("button", { onclick: () => add({ type: "choice", text: "", options: ["", "", "", "", "", "", "", ""], solution: [], hidden: true }) }, "+ Auswahlfrage"),
+        h("button", { onclick: () => add({ type: "geo_point", text: "", point: null, radius: 100, start: "europe" }) }, "+ Ort auf Karte")),
       h("label", { class: "check", style: "margin-top:12px" },
         h("input", { type: "checkbox", checked: C.shuffle, onchange: (e) => { C.shuffle = e.target.checked; } }),
         "Bilder auf dem Stick bei jedem Start in neuer Reihenfolge zeigen (schützt vor Mitgucken: Wer zuschaut, kann sich keine Positionen merken)"),
@@ -498,6 +706,13 @@ function toReq(st) {
   if (st.type === "image_point") {
     const [cols, rows] = GRIDS[st.grid];
     return { type: st.type, image: st.image, cols, rows, x: st.point.x, y: st.point.y, hint: st.hint };
+  }
+  if (st.type === "choice")
+    return { type: st.type, text: st.text, options: st.options.map((o) => o.trim()), solution: st.solution, hidden: !!st.hidden, hint: st.hint };
+  if (st.type === "geo_point") {
+    const view = st.start === "world" ? { lat: 30, lon: 10, zoom: 2 } : st.start === "here" && st.startView ? st.startView : null;
+    const p = st.point || { lat: 0, lon: 0 };
+    return { type: st.type, lat: p.lat, lon: p.lon, radius: st.radius, text: st.text || "", hint: st.hint, view };
   }
   return { type: "question", text: st.text, mode: st.caseSensitive ? "exact" : st.mode, words: st.words, case: !!st.caseSensitive,
     keys: [...new Set(st.answers.flatMap((a) => [a.key, ...(a.extraKeys || [])]))], hint: st.hint };
@@ -589,6 +804,13 @@ function coachTips() {
       if (st.solution.length < 3) tips.push(`${label(i)}: mindestens 3 richtige Bilder wählen.`);
     }
     if (st.type === "image_point" && st.grid === "grob") tips.push(`${label(i)}: feineres Raster wählen.`);
+    if (st.type === "choice") {
+      const c = st.hidden ? 2 ** st.options.length - 2 : binom(st.options.length, st.solution.length);
+      if (c < 100) tips.push(`${label(i)}: Auswahlfrage mit nur ${c} Möglichkeiten. Mehr Antworten (8–12) und mehrere richtige nehmen.`);
+      if (!st.hidden) tips.push(`${label(i)}: „Nicht verraten, wie viele richtig sind“ einschalten.`);
+    }
+    if (st.type === "geo_point" && st.radius >= 1000) tips.push(`${label(i)}: Radius ${fmtMeters(st.radius)} ist groß. 100–200 m sind deutlich schwerer zu raten.`);
+    if (st.type === "geo_point" && st.start === "here") tips.push(`${label(i)}: Der Start-Ausschnitt der Karte verrät die Gegend.`);
   });
   if (n < 4) tips.push(`Nur ${n} Station(en). 6 bis 8 Stationen sind deutlich sicherer.`);
   if (!imgSt.length) tips.push("Mindestens eine Bild-Station mit vielen Bildern einbauen: Bilder kann man nicht im Internet nachschlagen.");
@@ -614,7 +836,7 @@ function meter(bits, rating) {
 async function viewStrength() {
   const ends = levelEnds();
   const s = await invoke("strength", { stations: C.stations.map(toReq), levels: ends.length ? ends : null, password: C.password });
-  const labels = C.stations.map((st, i) => `Station ${i + 1}: ${st.type === "question" ? "Frage" : st.type === "image_point" ? "Stelle im Bild" : "Bilder"}`);
+  const labels = C.stations.map((st, i) => `Station ${i + 1}: ${st.type === "question" ? "Frage" : st.type === "image_point" ? "Stelle im Bild" : st.type === "geo_point" ? "Ort auf Karte" : st.type === "choice" ? "Auswahlfrage" : "Bilder"}`);
   return h("div", { class: "panel" },
     h("h2", {}, "Wie sicher ist das Rätsel?"),
     h("p", { class: "muted" }, "Grobe Schätzung. Wer den Stick kopiert, kann am PC beliebig oft raten. Jeder Versuch kostet etwa eine Sekunde; 60 Bit entsprechen Milliarden Jahren Rechenzeit."),
@@ -753,9 +975,9 @@ async function loadStickContent() {
   S.stations = view.stations; S.levels = view.levels;
   // Bei jedem Start neue Reihenfolge der Bilder (falls beim Erstellen gewählt).
   S.order = S.stations.map((st) => {
-    if (st.type !== "image_sequence") return null;
-    const o = st.images.map((_, i) => i);
-    if (view.shuffle) for (let i = o.length - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; }
+    if (st.type !== "image_sequence" && st.type !== "choice") return null;
+    const o = (st.images || st.options).map((_, i) => i);
+    if (view.shuffle || st.type === "choice") for (let i = o.length - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; }
     return o;
   });
   await refreshLevels();
@@ -763,7 +985,9 @@ async function loadStickContent() {
   if (note) note.replaceChildren(...levelNote());
   S.inputs = S.stations.map((st) =>
     st.type === "image_sequence" ? { type: st.type, selection: [] } :
-    st.type === "image_point" ? { type: st.type, point: null } : { type: "question", text: "" });
+    st.type === "image_point" ? { type: st.type, point: null } :
+    st.type === "choice" ? { type: st.type, selection: [] } :
+    st.type === "geo_point" ? { type: st.type, point: null, view: { ...MAP_DEFAULT, ...(st.view || {}) } } : { type: "question", text: "" });
 }
 
 function renderStick() {
@@ -848,7 +1072,8 @@ function attemptsNote() {
 
 function answered(st, inp) {
   if (st.type === "image_sequence") return inp.selection.length === st.pick;
-  if (st.type === "image_point") return !!inp.point;
+  if (st.type === "image_point" || st.type === "geo_point") return !!inp.point;
+  if (st.type === "choice") return st.pick ? inp.selection.length === st.pick : inp.selection.length > 0;
   return inp.text.trim().length > 0;
 }
 
@@ -870,6 +1095,21 @@ async function viewRiddle() {
   } else if (st.type === "image_point") {
     body = h("div", {}, h("p", {}, "Tippe die richtige Stelle an."),
       pointPicker({ src: st.image, cols: st.cols, rows: st.rows, point: inp.point, showGrid: false, onPick: (p) => { inp.point = p; renderStick(); } }));
+  } else if (st.type === "choice") {
+    const order = (S.order && S.order[S.cur]) || st.options.map((_, i) => i);
+    body = h("div", {}, h("h2", {}, st.text),
+      h("p", { class: "muted small" }, st.pick ? `Wähle ${st.pick === 1 ? "die richtige Antwort" : `die ${st.pick} richtigen Antworten`}.` : "Wähle alle richtigen Antworten. Wie viele es sind, wird nicht verraten."),
+      h("div", { class: "choices" }, order.map((i) => h("button", {
+        class: "choice" + (inp.selection.includes(i) ? " on" : ""),
+        onclick: () => { const p = inp.selection.indexOf(i);
+          if (p >= 0) inp.selection.splice(p, 1);
+          else if (st.pick === 1) inp.selection.splice(0, 1, i);
+          else if (!st.pick || inp.selection.length < st.pick) inp.selection.push(i);
+          renderStick(); } }, st.options[i]))));
+  } else if (st.type === "geo_point") {
+    body = h("div", {}, h("h2", {}, st.text || "Wo ist es?"),
+      h("p", { class: "muted small" }, "Suche oder verschiebe die Karte, zoome hinein und klicke den richtigen Ort an. Braucht Internet."),
+      geoMap({ view: inp.view, point: inp.point, radius: 0, onPick: (p) => { inp.point = p; renderStick(); } }));
   } else {
     const chips = h("div", { class: "chips" });
     const ta = h("textarea", { placeholder: "Antworte in normalen Worten …" }, inp.text);
@@ -901,7 +1141,9 @@ async function doUnlock() {
   S.busy = true; S.unlockMsg = null; renderStick();
   try {
     const [from, to] = levelRange();
-    const inputs = S.inputs.slice(from, to).map((i) => i.type === "image_point" ? { type: i.type, x: i.point.x, y: i.point.y } : i);
+    const inputs = S.inputs.slice(from, to).map((i) =>
+      i.type === "image_point" ? { type: i.type, x: i.point.x, y: i.point.y } :
+      i.type === "geo_point" ? { type: i.type, lat: i.point.lat, lon: i.point.lon } : i);
     const r = await invoke("stick_unlock", { level: S.level, inputs });
     S.busy = false;
     if (r.result === "unlocked") { await refreshLevels(); S.fsLevel = S.level; S.phase = "files"; S.cwd = "/"; S.sel.clear(); }
