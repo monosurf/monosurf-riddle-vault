@@ -1327,6 +1327,5 @@ fn decoy_zip_needs_password() {
     )
     .unwrap();
     assert!(!z.windows(13).any(|w| w == b"streng geheim"));
-    std::fs::write("/tmp/decoy-test.zip", &z).unwrap();
     assert!(rv_riddle::decoy::make_zip(&[], "").is_err());
 }
