@@ -49,7 +49,7 @@ Unter Windows startet nichts automatisch, `Start.exe` muss einmal doppelt angekl
 | Auswahlfrage | 2–12 Antworten vorgegeben, die richtigen anklicken (Anzahl optional verborgen) | 8 aus 12, 3 richtig: ~8 Bit; verborgen: ~12 Bit; 1 aus 4: nur 2 Bit |
 | Ortsrätsel | 1–8 Orte auf Kartenbild (offline) oder Online-Karte, je eigener Radius, k von n müssen stimmen | je Ort wie unten; k von n ≈ Summe der k schwächsten Orte minus Prüfwerte |
 | Zuordnen | 2–8 Bilder/Wörter den Zielen zuordnen (mit Ablenkern) oder auf ein Kartenbild setzen; k von n Paaren | 4 Paare, 8 Ziele: ~12 Bit |
-| Melodie singen | 12–24 Töne am Stück gesungen oder als MIDI-Datei (alte Sticks ab 8); die App teilt die Aufnahme selbst in Töne und speichert nur den groben Verlauf (5 Stufen), nie die Stimme; Tonart/Tempo egal | schwach, ~11 Bit bei 12 Tönen |
+| Melodie singen (seit 2026-12-22 nicht mehr neu anlegbar, alte Sticks lösbar) | 12–24 Töne am Stück gesungen oder als MIDI-Datei (alte Sticks ab 8); die App teilt die Aufnahme selbst in Töne und speichert nur den groben Verlauf (5 Stufen), nie die Stimme; Tonart/Tempo egal | schwach, ~11 Bit bei 12 Tönen |
 | Rhythmus klopfen | 8–24 Schläge; nur Abstände (kurz/doppelt/lang), Tempo egal | sehr schwach |
 
 Ortsrätsel: Das Stationsgeheimnis wird per Shamir (GF(256)) in n Anteile geteilt, k reichen. Jeder Anteil ist mit dem
