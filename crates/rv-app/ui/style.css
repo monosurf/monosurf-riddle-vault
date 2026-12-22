@@ -186,3 +186,9 @@ ul.coach li { margin: 4px 0; }
 .panel.inner { background: var(--panel2); margin-top: 12px; }
 
 .decoy-text { width: 100%; min-height: 180px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+
+/* Erklär-Blasen */
+.term { text-decoration: underline dotted; text-underline-offset: 3px; cursor: help; }
+#tip { position: fixed; z-index: 50; max-width: 320px; background: var(--panel); color: inherit; border: 1px solid var(--accent); border-radius: 10px; padding: 8px 12px; font-size: 13px; font-weight: normal; line-height: 1.4; box-shadow: 0 6px 20px rgba(0,0,0,.35); pointer-events: none; }
+.rec-btn { font-size: 17px; padding: 14px 24px; }
+.rec-btn.on { background: var(--bad); color: #fff; }

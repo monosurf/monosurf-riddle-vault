@@ -263,7 +263,7 @@ const C = {
   shuffle: true,   // Bilder auf dem Stick bei jedem Start mischen
   fillOn: false, fillGb: 4, // Stick mit gleich aussehenden Blöcken auffüllen
   levelsOn: false, // Stationen in Ebenen aufteilen; st.newLevel markiert den Beginn einer Ebene
-  decoy: { on: true, zipPassword: "", zipName: "Privat", template: "konten", docName: "", docText: null, zipFiles: [], files: [] },
+  decoy: { on: false, zipPassword: "", zipName: "Privat", template: "konten", docName: "", docText: null, zipFiles: [], files: [] },
 };
 // Höchstens 5 Ebenen: Der Stick hat immer 6 gleiche Tresor-Plätze, einer bleibt für den Scheintresor.
 const MAX_LEVELS = 5;
@@ -320,11 +320,12 @@ function decoyPanel() {
     h("button", { onclick: async () => { const ps = await invoke("pick_files", { kind: "any", multiple: true }); list.push(...ps); rerender(); } }, "+ Dateien"));
   const problem = h("div", {}, decoyProblem() ? msg("warn", decoyProblem()) : null);
   // Beim Tippen nicht neu zeichnen (sonst springt der Cursor), nur Hinweis und Weiter-Knopf anpassen.
-  const refresh = () => { problem.replaceChildren(...(decoyProblem() ? [msg("warn", decoyProblem())] : [])); setNext(C.stations.length > 0 && C.stations.every(stationValid) && !decoyProblem()); };
+  const refresh = () => { problem.replaceChildren(...(decoyProblem() ? [msg("warn", decoyProblem())] : [])); setNext(!decoyProblem()); };
   return h("div", { class: "panel", id: "decoy-panel" },
     h("h2", {}, "Scheintresor"),
     h("label", { class: "check" }, h("input", { type: "checkbox", checked: d.on, onchange: (e) => { d.on = e.target.checked; rerender(); } }),
       "Scheintresor anlegen: Passen die Antworten zu keiner Ebene, öffnet sich still dieser Tresor statt einer Fehlermeldung."),
+    d.on ? null : msg("info", "Ohne Scheintresor: Bei falschen Antworten erscheint eine Fehlermeldung, und man kann es noch einmal versuchen. Begrenzt du im Schritt „Schreiben“ die Versuche, wird danach gesperrt; öffnen geht dann nur noch mit dem Notfall-Code."),
     d.on ? h("div", {},
       h("h3", { style: "margin-top:14px" }, "Köder-Dokument (in einer ZIP mit Passwort)"),
       h("label", {}, "Vorlage"),
@@ -351,6 +352,81 @@ function decoyPanel() {
       ])) : null);
 }
 
+// --- Schritt 4: Scheintresor (freiwillig) ---
+function viewDecoy() {
+  return h("div", {}, decoyPanel(), navButtons(!decoyProblem()));
+}
+
+// ---------- Erklär-Blasen für Fachbegriffe ----------
+const GLOSSARY = [
+  [/Scheintresor[a-z]*/, "Ein zweiter, harmloser Tresor. Er öffnet sich, wenn die Antworten falsch sind, damit ein Fremder glaubt, er sei am Ziel."],
+  [/Köder-Dokument[a-z]*/, "Eine erfundene Datei im Scheintresor, die wichtig aussieht."],
+  [/Notfall-Code[a-z]*/, "Ein langer Code, der den Stick ohne Rätsel öffnet. Ausdrucken und getrennt vom Stick aufbewahren."],
+  [/Start-Passwort[a-z]*/, "Wird abgefragt, bevor Video, Bilder und Fragen erscheinen. Darf leer bleiben."],
+  [/Ebenen?(?![a-zäöü])/, "Stufen im Rätsel. Wer mehr Stationen richtig löst, sieht mehr Dateien."],
+  [/Stationen?(?![a-zäöü])/, "Eine einzelne Aufgabe im Rätsel, zum Beispiel eine Frage oder ein Bild."],
+  [/Stick auffüllen|[Aa]uffüllen|Auffüllens/, "Der Stick wird mit unlesbaren Blöcken vollgeschrieben. So sieht niemand, wie viele Daten wirklich darauf sind."],
+  [/Rauschen/, "Beim Sperren werden ein paar zufällige Blöcke neu geschrieben, damit nicht nur deine Änderungen auffallen."],
+  [/Auffrischen/, "Alle Blöcke werden neu verschlüsselt. Ein Vergleich mit einer alten Kopie zeigt dann überall Änderungen."],
+  [/\d*\s?Bit(?![a-zäöü])/, "Maß für die Stärke. Jedes Bit mehr verdoppelt, wie oft ein Angreifer raten muss. 20 Bit sind etwa eine Million Möglichkeiten."],
+  [/Versuche begrenzen|Versuchslimit|Anzahl der Versuche/, "Nach so vielen Fehlversuchen ist Schluss. Wer den Stick vorher kopiert, umgeht das."],
+  [/Richtig sein müssen/, "Wie viele Zuordnungen oder Orte stimmen müssen, damit die Station als gelöst gilt."],
+  [/AES/, "Ein weit verbreitetes, sicheres Verschlüsselungsverfahren."],
+  [/7-Zip/, "Ein kostenloses Programm zum Öffnen verschlüsselter ZIP-Dateien."],
+  [/MIDI-Datei/, "Eine Datei, die nur die Noten eines Stücks enthält, keinen Ton."],
+];
+function hideTip() { document.getElementById("tip")?.remove(); }
+function showTip(el, text) {
+  hideTip();
+  const tip = h("div", { id: "tip", role: "tooltip" }, text);
+  document.body.append(tip);
+  const r = el.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(r.left, window.innerWidth - tip.offsetWidth - 8)) + "px";
+  tip.style.top = (r.bottom + tip.offsetHeight + 12 < window.innerHeight ? r.bottom + 6 : r.top - tip.offsetHeight - 6) + "px";
+}
+function term(word, text) {
+  const show = (e) => showTip(e.currentTarget, text);
+  return h("span", { class: "term", tabindex: "0", "aria-label": `${word}: ${text}`,
+    onmouseenter: show, onfocus: show, onmouseleave: hideTip, onblur: hideTip,
+    // In einer Beschriftung soll das Antippen nicht das Häkchen umschalten.
+    onclick: (e) => { e.preventDefault(); e.stopPropagation(); show(e); },
+    onkeydown: (e) => { if (e.key === "Escape") hideTip(); } }, word);
+}
+// Markiert in jedem Kasten das erste Vorkommen jedes Begriffs.
+function explain(root) {
+  hideTip();
+  const seen = new Map();
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (let node of nodes) {
+    const parent = node.parentElement;
+    if (!parent || parent.closest("button, input, select, option, textarea, a, summary, h1, .steps, .term, canvas")) continue;
+    const box = parent.closest(".panel") || root;
+    const done = seen.get(box) || seen.set(box, new Set()).get(box);
+    // In Flex-Zeilen würde jeder Textteil ein eigenes Element mit Abstand: vorher zusammenfassen.
+    if (getComputedStyle(parent).display.includes("flex") && GLOSSARY.some(([re], i) => !done.has(i) && re.test(node.data))) {
+      const wrap = document.createElement("span");
+      node.replaceWith(wrap); wrap.append(node);
+    }
+    for (;;) {
+      let best = null;
+      GLOSSARY.forEach(([re, text], i) => {
+        if (done.has(i)) return;
+        const m = re.exec(node.data);
+        if (m && (!best || m.index < best.m.index)) best = { m, i, text };
+      });
+      if (!best) break;
+      done.add(best.i);
+      const word = node.splitText(best.m.index);
+      const rest = word.splitText(best.m[0].length);
+      word.replaceWith(term(word.data, best.text));
+      node = rest;
+    }
+  }
+}
+window.addEventListener("scroll", hideTip, true);
+
 // Ende (exklusiv) der Stationen je Ebene; leer = eine Ebene.
 function levelEnds() {
   if (!C.levelsOn) return [];
@@ -360,7 +436,7 @@ function levelEnds() {
   return ends.length > 1 ? ends : [];
 }
 function levelOf(idx) { return levelEnds().filter((e) => e <= idx).length; }
-const STEPS = ["Stick", "Intro", "Stationen", "Stärke", "Schreiben"];
+const STEPS = ["Stick", "Intro", "Stationen", "Scheintresor", "Stärke", "Schreiben"];
 const MAX_WORDS = 8, MIN_IMAGES = 2, MAX_IMAGES = 25, MAX_ALT_COMBOS = 32;
 const splitAlts = (s) => (s || "").split(/[,;]/).map((x) => x.trim()).filter(Boolean);
 
@@ -374,7 +450,8 @@ function maxStep() {
   if (!(C.target && C.targetInfo && !C.targetInfo.has_vault)) return 0;
   if (!introValid()) return 1;
   if (!(C.stations.length && C.stations.every(stationValid))) return 2;
-  return 4;
+  if (decoyProblem()) return 3;
+  return 5;
 }
 function stepsBar() {
   const max = C.creating || C.result ? -1 : maxStep();
@@ -424,7 +501,7 @@ function navButtons(canNext, nextLabel) {
 }
 
 function renderCreator() {
-  const views = [viewTarget, viewIntro, viewStations, viewStrength, viewWrite];
+  const views = [viewTarget, viewIntro, viewStations, viewDecoy, viewStrength, viewWrite];
   // Innerhalb eines Schritts (z. B. Antwort hinzufügen) Scrollposition halten statt nach oben zu springen.
   const keep = C.lastStep === C.step ? window.scrollY : null;
   C.lastStep = C.step;
@@ -432,6 +509,7 @@ function renderCreator() {
     mount(h("div", { class: "wrap" },
       h("div", { class: "row spread" }, h("h1", {}, "riddle-vault"), h("span", { class: "muted small" }, "Rätsel-Stick erstellen")),
       stepsBar(), v));
+    explain($app);
     if (keep !== null) window.scrollTo(0, keep);
     if (C.focusAdd != null) { document.querySelector(`[data-add="${C.focusAdd}"]`)?.focus({ preventScroll: true }); C.focusAdd = null; }
   });
@@ -810,7 +888,7 @@ async function stationEditor(st, idx) {
   const multi = st.answers.length > 1 || st.answers.some((a) => a.altCount > 0);
   box.append(
     h("label", {}, "Frage"),
-    h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => { st.text = e.target.value; setNext(C.stations.length > 0 && C.stations.every(stationValid) && !decoyProblem()); } }),
+    h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => { st.text = e.target.value; setNext(C.stations.length > 0 && C.stations.every(stationValid)); } }),
     h("label", {}, `Richtige Antworten (je 1–${MAX_WORDS} Schlüsselwörter; weitere Antworten = eigene Synonyme)`),
     ...answerRows,
     h("div", { class: "row", style: "margin-top:6px" }, h("div", { class: "grow" }, addInput), h("button", { onclick: addAnswer }, "Hinzufügen")),
@@ -866,7 +944,7 @@ function stationValid(st) {
     if (st.mode === "map") return !!(st.map && st.aspect) && st.points.length === st.left.length && st.points.every((p) => p && p.set);
     return st.right.length >= 2 && st.right.every(filled) && st.solution.length === st.left.length && st.solution.every((x) => x >= 0 && x < st.right.length);
   }
-  if (st.type === "melody") { const n = ((st.rec || {}).notes || []).length; return n >= MIN_NOTES && n <= MAX_NOTES; }
+  if (st.type === "melody") { const n = ((st.rec || {}).notes || []).length; return n >= MIN_MELODY && n <= MAX_NOTES; }
   if (st.type === "rhythm") { const t = (st.rec || {}).taps || []; return t.length >= MIN_NOTES && t.length <= MAX_NOTES && rhythmRatios(ioisOf(t)).length === t.length - 1; }
   if (st.type === "choice") return st.text.trim() && st.options.length >= MIN_CHOICES && st.options.every((o) => o.trim())
     && st.solution.length >= 1 && st.solution.length < st.options.length;
@@ -886,7 +964,7 @@ async function viewStations() {
   const ends = levelEnds();
   const add = (st) => { C.stations.push(Object.assign({ hint: "" }, st)); renderCreator(); };
   const stationsOk = C.stations.length > 0 && C.stations.every(stationValid);
-  const allValid = stationsOk && !decoyProblem();
+  const allValid = stationsOk;
   return h("div", {},
     h("div", { class: "panel" },
       h("h2", {}, "Stationen"),
@@ -899,7 +977,7 @@ async function viewStations() {
         h("button", { onclick: () => add({ type: "choice", text: "", options: ["", "", "", "", "", "", "", ""], solution: [], hidden: true }) }, "+ Auswahlfrage"),
         h("button", { onclick: () => add({ type: "places", mode: "image", image: null, text: "", need: 1, places: [{ a: 0, b: 0, radius: 0.02, label: "", set: false }], sel: 0, start: "europe" }) }, "+ Ortsrätsel"),
         h("button", { onclick: () => add({ type: "match", mode: "items", text: "", left: [{ image: null, word: "" }, { image: null, word: "" }], right: [], solution: [], points: [], map: null, need: null }) }, "+ Zuordnen"),
-        h("button", { onclick: () => add({ type: "melody", text: "", rec: {} }) }, "+ Melodie summen"),
+        h("button", { onclick: () => add({ type: "melody", text: "", rec: {} }) }, "+ Melodie singen"),
         h("button", { onclick: () => add({ type: "rhythm", text: "", rec: {} }) }, "+ Rhythmus klopfen")),
       h("label", { class: "check", style: "margin-top:12px" },
         h("input", { type: "checkbox", checked: C.shuffle, onchange: (e) => { C.shuffle = e.target.checked; } }),
@@ -914,7 +992,6 @@ async function viewStations() {
         ["+", "Die wichtigsten Daten gehören in die oberste Ebene: Dort zählen alle Stationen zusammen."]]) : null,
       stationJumpBar()),
     editors,
-    decoyPanel(),
     !stationsOk && C.stations.length ? h("div", { class: "msg warn" }, "Noch unvollständig: ",
       C.stations.map((st, i) => stationValid(st) ? null : h("button", { class: "link small", onclick: () => jumpToStation(i) }, `Station ${i + 1} (${stationTitle(st)})`))) : null,
     navButtons(allValid));
@@ -952,7 +1029,7 @@ function toReq(st) {
 // ---------- Summen und Klopfen ----------
 // Gespeichert wird nur der grobe Verlauf (wie in rv-riddle): Tonschritte in 5 Stufen, Rhythmus-Abstände in 3 Stufen.
 // Werte nahe einer Stufengrenze probiert der Stick beim Lösen auch als Nachbarstufe (höchstens 4 Stellen).
-const MIN_NOTES = 8, MAX_NOTES = 24, MAX_AMBIG = 4;
+const MIN_NOTES = 8, MIN_MELODY = 12, MAX_NOTES = 24, MAX_AMBIG = 4;
 const MEL_BOUNDS = [-2.5, -0.75, 0.75, 2.5], RHY_BOUNDS = [1.5, 2.5];
 function melodyClass(d) { return d <= -2.5 ? -2 : d <= -0.75 ? -1 : d < 0.75 ? 0 : d < 2.5 ? 1 : 2; }
 function rhythmClass(r) { return r < 1.5 ? 1 : r < 2.5 ? 2 : 3; }
@@ -1023,73 +1100,175 @@ function detectPitch(buf, sr) {
 const semitone = (f) => 12 * Math.log2(f / 440) + 69;
 const median = (v) => { const s = [...v].sort((a, b) => a - b); return s.length % 2 ? s[s.length >> 1] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2; };
 
-/** Melodie summen: Für jeden Ton die Taste gedrückt halten (oder Leertaste).
- *  rec.notes = Tonhöhen in Halbtönen. onChange(notes) nach jedem Ton. `max` = Anzahl Töne (beim Lösen). */
+// Tonverlauf in genau `k` Töne teilen (dynamische Programmierung): jeder Ton möglichst
+// gleichmäßig, Grenzen bevorzugt in Pausen. track = [{ s: Halbton, gap: Pause davor }]
+const NOTE_FRAMES = 4, GAP_COST = 40;
+function segmentNotes(track, k) {
+  const T = track.length;
+  if (k < 1 || T < k * NOTE_FRAMES) return [];
+  const sum = [0], sq = [0], gaps = [0];
+  track.forEach((f, i) => { sum.push(sum[i] + f.s); sq.push(sq[i] + f.s * f.s); gaps.push(gaps[i] + (f.gap && i ? 1 : 0)); });
+  const cost = (a, b) => { const n = b - a, m = sum[b] - sum[a]; return sq[b] - sq[a] - m * m / n + GAP_COST * (gaps[b] - gaps[a + 1]); };
+  let prev = new Float64Array(T + 1).fill(Infinity); prev[0] = 0;
+  const from = [];
+  for (let c = 1; c <= k; c++) {
+    const cur = new Float64Array(T + 1).fill(Infinity), f = new Int32Array(T + 1);
+    for (let b = c * NOTE_FRAMES; b <= T; b++)
+      for (let a = (c - 1) * NOTE_FRAMES; a <= b - NOTE_FRAMES; a++) {
+        const v = prev[a] + cost(a, b);
+        if (v < cur[b]) { cur[b] = v; f[b] = a; }
+      }
+    from.push(f); prev = cur;
+  }
+  const out = [];
+  for (let c = k - 1, b = T; c >= 0; c--) { const a = from[c][b]; out.unshift(median(track.slice(a, b).map((x) => x.s))); b = a; }
+  return out;
+}
+// Wie viele Töne wurden gesungen? Neue Note nach einer Pause oder einem gehaltenen Tonsprung.
+function countNotes(track) {
+  let n = 0, len = 0, cur = [], off = 0;
+  const close = () => { if (len >= NOTE_FRAMES) n++; len = 0; cur = []; off = 0; };
+  for (const f of track) {
+    if (f.gap) close();
+    if (cur.length >= NOTE_FRAMES && Math.abs(f.s - median(cur.slice(-12))) > 0.8) { if (++off >= 3) close(); else continue; }
+    else off = 0;
+    cur.push(f.s); len++;
+  }
+  close();
+  return n;
+}
+// Ausreißer (Oktavfehler) glätten.
+const smooth = (track) => track.map((f, i) => ({ gap: f.gap, s: median(track.slice(Math.max(0, i - 2), i + 3).filter((x, j, a) => a.length < 3 || Math.abs(x.s - f.s) < 24).map((x) => x.s)) }));
+
+async function playNotes(notes) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const g = ctx.createGain(); g.connect(ctx.destination); g.gain.value = 0.25;
+  notes.forEach((s, i) => {
+    const o = ctx.createOscillator(); o.type = "triangle"; o.frequency.value = 440 * 2 ** ((s - 69) / 12);
+    o.connect(g); o.start(ctx.currentTime + i * 0.4); o.stop(ctx.currentTime + i * 0.4 + 0.33);
+  });
+  setTimeout(() => ctx.close(), notes.length * 400 + 300);
+}
+
+// Erste Melodiespur einer MIDI-Datei als Tonhöhen (bei Akkorden der höchste Ton).
+function midiNotes(bytes) {
+  let p = 0;
+  const u32 = () => { p += 4; return (bytes[p - 4] << 24 | bytes[p - 3] << 16 | bytes[p - 2] << 8 | bytes[p - 1]) >>> 0; };
+  const tag = () => String.fromCharCode(...bytes.slice(p, p += 4));
+  const vlq = () => { let v = 0, b; do { b = bytes[p++]; v = v * 128 + (b & 127); } while (b & 128 && p < bytes.length); return v; };
+  if (tag() !== "MThd") throw "Das ist keine MIDI-Datei.";
+  p = u32() + p;
+  let best = [];
+  while (p + 8 <= bytes.length) {
+    const t = tag(), len = u32(), end = p + len;
+    if (t === "MTrk") {
+      const at = new Map();
+      let tick = 0, status = 0;
+      while (p < end) {
+        tick += vlq();
+        if (bytes[p] & 128) status = bytes[p++];
+        if (status === 0xff) { p++; const l = vlq(); p += l; }
+        else if (status === 0xf0 || status === 0xf7) { const l = vlq(); p += l; }
+        else {
+          const kind = status >> 4, a = bytes[p++], b = kind === 0xc || kind === 0xd ? 0 : bytes[p++];
+          if (kind === 9 && b > 0 && (status & 15) !== 9) at.set(tick, Math.max(a, at.get(tick) || 0));
+        }
+      }
+      const notes = [...at.keys()].sort((x, y) => x - y).map((k) => at.get(k));
+      if (best.length < 8 && notes.length > best.length) best = notes;
+    }
+    p = end;
+  }
+  if (!best.length) throw "In der MIDI-Datei stehen keine Töne.";
+  return best;
+}
+
+/** Melodie singen oder summen, am Stück. rec.notes = Tonhöhen in Halbtönen.
+ *  `max` = vorgegebene Anzahl Töne (beim Lösen); sonst wird sie erkannt und ist einstellbar. */
 function melodyRecorder({ rec, max, onChange }) {
   rec.notes = rec.notes || [];
-  const W = 640, H = 170;
+  const W = 640, H = 170, FRAME_MS = 20, MAX_MS = 60000;
   const cv = h("canvas", { width: W, height: H, class: "melody-canvas" });
   const status = h("span", { class: "muted small" });
-  const btn = h("button", { class: "primary hold-btn" }, "Gedrückt halten und summen");
-  let live = [], holding = false, timer = null, t0 = 0;
+  const btn = h("button", { class: "primary rec-btn" }, "🎤 Aufnahme starten");
+  let track = [], recording = false, timer = null, silent = true, t0 = 0;
   const draw = () => {
     const g = cv.getContext("2d"); g.clearRect(0, 0, W, H);
-    const all = [...rec.notes, ...(live.length ? [median(live)] : [])];
-    const mid = all.length ? median(all) : 60, span = 14;
-    const y = (s) => H / 2 - (s - mid) / span * (H - 20);
+    const vals = recording ? track.map((f) => f.s) : rec.notes;
+    const mid = vals.length ? median(vals) : 60;
+    const y = (s) => H / 2 - (s - mid) / 18 * (H - 20);
     g.strokeStyle = "rgba(127,127,127,.25)";
     for (let k = -12; k <= 12; k += 2) { g.beginPath(); g.moveTo(0, y(mid + k)); g.lineTo(W, y(mid + k)); g.stroke(); }
-    const n = Math.max(max || MIN_NOTES, all.length + 1), step = W / n;
-    rec.notes.forEach((s, i) => {
-      g.fillStyle = "#3e8ef7"; g.fillRect(i * step + 4, y(s) - 5, step - 8, 10);
-      g.fillStyle = "#888"; g.font = "11px sans-serif"; g.fillText(String(i + 1), i * step + 6, H - 4);
-    });
-    if (holding) {
-      g.fillStyle = "#f5a524";
-      live.forEach((s, j) => g.fillRect(rec.notes.length * step + 4 + j / Math.max(1, live.length) * (step - 8), y(s) - 2, 3, 4));
+    if (recording) {
+      const step = W / Math.max(300, track.length);
+      g.fillStyle = "#f5a524"; track.forEach((f, i) => g.fillRect(i * step, y(f.s) - 2, 3, 4));
+      return;
     }
+    const step = W / Math.max(max || rec.notes.length, 8);
+    rec.notes.forEach((s, i) => {
+      g.fillStyle = "#3e8ef7"; g.fillRect(i * step + 3, y(s) - 5, Math.max(4, step - 6), 10);
+      g.fillStyle = "#888"; g.font = "11px sans-serif"; g.fillText(String(i + 1), i * step + 4, H - 4);
+    });
   };
-  const full = () => max && rec.notes.length >= max;
-  const upd = () => {
-    status.textContent = max ? `${rec.notes.length} von ${max} Tönen` : `${rec.notes.length} Töne (mindestens ${MIN_NOTES}, höchstens ${MAX_NOTES})`;
-    btn.disabled = full() || rec.notes.length >= MAX_NOTES;
+  const note = (text, warn) => { status.textContent = text; status.className = warn ? "small warn-text" : "muted small"; };
+  const extra = h("div", { class: "row" });
+  const upd = (keep) => {
+    if (!keep) note(rec.notes.length ? `${rec.notes.length} Töne erkannt` + (max ? "" : ` (${MIN_MELODY} bis ${MAX_NOTES} nötig)`) : max ? `Gesucht sind ${max} Töne` : `${MIN_MELODY} bis ${MAX_NOTES} Töne`);
+    const parts = [];
+    if (rec.notes.length) {
+      parts.push(h("button", { onclick: () => playNotes(rec.notes) }, "▶ Erkannte Töne anhören"));
+      parts.push(h("button", { onclick: () => { rec.notes = []; rec.track = null; upd(); onChange && onChange(rec.notes); } }, "Löschen"));
+    }
+    if (!max && rec.track) {
+      const set = (n) => { const v = segmentNotes(rec.track, n); if (v.length) { rec.notes = v; upd(); onChange && onChange(rec.notes); } };
+      parts.push(h("span", { class: "muted small" }, "Anzahl falsch?"),
+        h("button", { disabled: rec.notes.length <= 1, onclick: () => set(rec.notes.length - 1) }, "− Ton"),
+        h("button", { disabled: rec.notes.length >= MAX_NOTES, onclick: () => set(rec.notes.length + 1) }, "+ Ton"));
+    }
+    extra.replaceChildren(...parts);
     draw();
   };
+  const finish = () => {
+    recording = false; clearTimeout(timer); btn.textContent = "🎤 Aufnahme starten"; btn.classList.remove("on");
+    const t = smooth(track);
+    const n = max || Math.min(MAX_NOTES, countNotes(t));
+    const notes = segmentNotes(t, n);
+    if (!notes.length) { upd(true); note("Zu wenig erkannt – etwas lauter singen und jeden Ton kurz absetzen.", true); return; }
+    rec.notes = notes; rec.track = t;
+    upd(); onChange && onChange(rec.notes);
+  };
   const start = async () => {
-    if (holding || btn.disabled) return;
-    try { await micOpen(); } catch (e) { status.textContent = errText(e); status.className = "small warn-text"; return; }
-    holding = true; live = []; t0 = performance.now(); btn.classList.add("on");
+    try { await micOpen(); } catch (e) { note(errText(e), true); return; }
+    recording = true; track = []; silent = true; t0 = performance.now();
+    btn.textContent = "■ Fertig"; btn.classList.add("on"); note("Jetzt singen oder summen …"); extra.replaceChildren();
+    let quiet = 0;
     const tick = () => {
-      if (!holding) return;
+      if (!recording || !document.body.contains(cv)) return;
       MIC.an.getFloatTimeDomainData(MIC.buf);
       const f = detectPitch(MIC.buf, MIC.ctx.sampleRate);
-      if (f && performance.now() - t0 > 60) live.push(semitone(f));
+      if (f) { track.push({ s: semitone(f), gap: silent && quiet >= 2 }); silent = false; quiet = 0; }
+      else { quiet++; silent = true; }
       draw();
-      timer = setTimeout(tick, 25);
+      if (performance.now() - t0 > MAX_MS) return finish();
+      timer = setTimeout(tick, FRAME_MS);
     };
     tick();
   };
-  const stop = () => {
-    if (!holding) return;
-    holding = false; clearTimeout(timer); btn.classList.remove("on");
-    if (live.length < 4) { status.textContent = "Ton nicht erkannt – etwas lauter und länger summen."; draw(); return; }
-    rec.notes.push(median(live)); live = [];
-    upd(); onChange && onChange(rec.notes);
-  };
-  btn.addEventListener("pointerdown", (e) => { e.preventDefault(); start(); });
-  btn.addEventListener("pointerup", stop); btn.addEventListener("pointerleave", stop);
-  const key = (e) => {
-    if (!document.body.contains(cv)) { document.removeEventListener("keydown", key); document.removeEventListener("keyup", keyUp); return; }
-    if (e.code === "Space" && !e.repeat && !/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) { e.preventDefault(); start(); }
-  };
-  const keyUp = (e) => { if (e.code === "Space") { e.preventDefault(); stop(); } };
-  document.addEventListener("keydown", key); document.addEventListener("keyup", keyUp);
-  const undo = h("button", { onclick: () => { rec.notes.pop(); upd(); onChange && onChange(rec.notes); } }, "Letzten Ton löschen");
-  const reset = h("button", { onclick: () => { rec.notes.length = 0; upd(); onChange && onChange(rec.notes); } }, "Neu anfangen");
+  btn.addEventListener("click", () => (recording ? finish() : start()));
+  const midi = max ? null : h("label", { class: "small" }, "oder MIDI-Datei: ",
+    h("input", { type: "file", accept: ".mid,.midi", class: "midi-input", onchange: async (e) => {
+      const file = e.target.files[0]; if (!file) return;
+      try {
+        const all = midiNotes(new Uint8Array(await file.arrayBuffer()));
+        rec.notes = all.slice(0, MAX_NOTES); rec.track = null;
+        upd(); if (all.length > MAX_NOTES) note(`Die ersten ${MAX_NOTES} von ${all.length} Tönen übernommen.`);
+        onChange && onChange(rec.notes);
+      } catch (err) { note(errText(err), true); }
+    } }));
   upd();
   return h("div", { class: "recorder" }, cv,
-    h("div", { class: "row" }, btn, undo, reset, status),
-    h("p", { class: "muted small" }, "Für jeden Ton die Taste gedrückt halten (oder die Leertaste) und den Ton summen, dann loslassen. Gleicher Ton zweimal: zweimal drücken. Die Tonart ist egal."));
+    h("div", { class: "row" }, btn, status), extra, midi,
+    h("p", { class: "muted small" }, "Am Stück singen oder summen, am besten auf „da da da“ und jeden Ton kurz absetzen. Tonart und Tempo sind egal."));
 }
 const intervalsOf = (notes) => notes.slice(1).map((s, i) => s - notes[i]);
 
@@ -1250,8 +1429,9 @@ async function soundEditor(st, idx, head, hint, rerender) {
   } });
   showPattern();
   const target = () => { const v = vals(); return mel ? v.map(melodyClass) : rhythmRatios(v).map(rhythmClass); };
-  const checkEl = count() >= MIN_NOTES ? h("div", { class: "panel inner" },
-    h("h3", {}, "Zur Kontrolle noch einmal " + (mel ? "summen" : "klopfen")),
+  const min = mel ? MIN_MELODY : MIN_NOTES;
+  const checkEl = count() >= min ? h("div", { class: "panel inner" },
+    h("h3", {}, "Zur Kontrolle noch einmal " + (mel ? "singen" : "klopfen")),
     h("p", { class: "muted small" }, "So wie später beim Lösen. Klappt es zwei-, dreimal, kannst du dich darauf verlassen."),
     (mel ? melodyRecorder : rhythmRecorder)({ rec: st.check, max: count(), onChange: () => {
       const n = mel ? (st.check.notes || []).length : (st.check.taps || []).length;
@@ -1262,14 +1442,14 @@ async function soundEditor(st, idx, head, hint, rerender) {
         msg("err", `✗ Passt nicht: ${mel ? "Tonschritt" : "Abstand"} ${r.wrong.map((i) => i + 1).join(", ")} weicht ab. Nochmal versuchen („Neu anfangen“) oder die Vorlage neu aufnehmen.`));
     } }), checkOut) : null;
   st.wasValid = stationValid(st);
-  return h("div", { class: "panel station" }, head(mel ? "Melodie summen" : "Rhythmus klopfen"),
+  return h("div", { class: "panel station" }, head(mel ? "Melodie singen" : "Rhythmus klopfen"),
     h("p", { class: "muted small" }, mel
-      ? `Summe eine Melodie mit ${MIN_NOTES} bis ${MAX_NOTES} Tönen ein. Gespeichert wird nur der grobe Verlauf: gleich, etwas höher/tiefer, viel höher/tiefer. Man muss nicht schön singen; Tonart und Tempo sind egal.`
+      ? `Singe oder summe eine Melodie mit ${MIN_MELODY} bis ${MAX_NOTES} Tönen ein, oder lade eine MIDI-Datei. Gespeichert wird nur der grobe Verlauf: gleich, etwas höher/tiefer, viel höher/tiefer. Die Aufnahme selbst wird nicht gespeichert. Man muss nicht schön singen; Tonart und Tempo sind egal.`
       : `Klopfe einen Rhythmus mit ${MIN_NOTES} bis ${MAX_NOTES} Schlägen. Gespeichert werden nur die Abstände (kurz, doppelt, dreifach). Das Tempo ist egal.`),
     h("label", {}, "Aufgabe (wird beim Lösen gezeigt)"),
-    h("input", { type: "text", value: st.text, placeholder: mel ? "z. B. Summe unser Lied" : "z. B. Klopfe unser Klingelzeichen", oninput: (e) => st.text = e.target.value }),
+    h("input", { type: "text", value: st.text, placeholder: mel ? "z. B. Sing unser Lied" : "z. B. Klopfe unser Klingelzeichen", oninput: (e) => st.text = e.target.value }),
     h("div", { style: "margin-top:10px" }, recEl), pattern,
-    count() > 0 && count() < MIN_NOTES ? msg("warn", `Mindestens ${MIN_NOTES} ${mel ? "Töne" : "Schläge"} nötig.`) : null,
+    count() > 0 && count() < min ? msg("warn", `Mindestens ${min} ${mel ? "Töne" : "Schläge"} nötig.`) : null,
     checkEl,
     bubbles(mel ? [
       ["-", "Melodien bewegen sich meist in kleinen Schritten: Der grobe Verlauf ist eher leicht zu raten. Gut als Ergänzung, nicht als Hauptschloss."],
@@ -1408,7 +1588,7 @@ function coachTips() {
       if (st.mode !== "map" && st.right.length - new Set(st.solution).size < 3) tips.push(`${label(i)}: Rechts mehr Ablenker hinzufügen (zählen nicht, erschweren das Raten).`);
       if (matchNeed(st) < st.left.length) tips.push(`${label(i)}: Nur ${matchNeed(st)} von ${st.left.length} Paaren müssen stimmen. „Alle“ ist sicherer.`);
     }
-    if (st.type === "melody" || st.type === "rhythm") tips.push(`${label(i)}: ${st.type === "melody" ? "Summen" : "Klopfen"} ist leicht zu raten. Gut als Ergänzung, aber nicht als einzige starke Station.`);
+    if (st.type === "melody" || st.type === "rhythm") tips.push(`${label(i)}: ${st.type === "melody" ? "Singen" : "Klopfen"} ist leicht zu raten. Gut als Ergänzung, aber nicht als einzige starke Station.`);
     if (st.type === "places") {
       if (st.need < st.places.length) tips.push(`${label(i)}: Nur ${st.need} von ${st.places.length} Orten müssen stimmen. „Alle“ ist sicherer.`);
       if (st.places.some((p) => st.mode === "online" ? p.radius >= 1000 : p.radius >= 0.08)) tips.push(`${label(i)}: Mindestens ein Ort hat einen großen Kreis. Kleinere Radien sind schwerer zu raten.`);
@@ -1484,7 +1664,7 @@ function fillPanel() {
         custom ? h("span", {}, "GB") : null),
       h("p", { class: "muted small", style: "margin-top:6px" }, "Etwas weniger wählen, als auf dem Stick frei ist. Das Schreiben dauert je GB etwa eine Minute (abhängig vom Stick). Jede Ebene und der Scheintresor bekommen ein festes, gleich großes Stück; mehr passt später nicht hinein."),
       bubbles([["+", "Man sieht nicht, wie viele Daten wirklich auf dem Stick liegen."],
-        ["+", "Beim Sperren werden zufällige Blöcke neu geschrieben, auf Wunsch alle („Auffrischen“)."],
+        ["+", "Beim Sperren werden zufällige Blöcke neu geschrieben (Rauschen), auf Wunsch alle („Auffrischen“)."],
         ["-", "Gegen den Vergleich zweier Kopien hilft das nur bei Leuten ohne Start-Passwort."]])) : null);
 }
 function printCode(code) {
@@ -1536,7 +1716,7 @@ async function viewWrite() {
       h("li", {}, `${C.stations.length} Stationen` + (levelEnds().length ? `, ${levelEnds().length} Ebenen` : "")),
       h("li", {}, C.videos.length ? `Intro mit ${C.videos.length === 1 ? "einem Video" : C.videos.length + " Videos"} (verschlüsselt)` : "Intro ohne Video"),
       h("li", {}, C.password.trim() ? "Start-Passwort gesetzt" : "Start-Passwort leer (wird trotzdem abgefragt)"),
-      h("li", {}, decoyDoc().on ? "Mit Scheintresor" : "Ohne Scheintresor")),
+      h("li", {}, decoyDoc().on ? "Mit Scheintresor" : "Ohne Scheintresor (falsche Antworten: Fehlermeldung)")),
     h("div", { class: "panel", style: "background:var(--panel2)" },
       h("h3", {}, "Versuche"),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: C.limitOn, onchange: (e) => { C.limitOn = e.target.checked; renderCreator(); } }), "Anzahl der Versuche begrenzen"),
@@ -1780,8 +1960,8 @@ async function viewRiddle() {
     body = matchSolver(st, inp);
   } else if (st.type === "melody" || st.type === "rhythm") {
     const mel = st.type === "melody";
-    body = h("div", {}, h("h2", {}, st.text || (mel ? "Summe die Melodie" : "Klopfe den Rhythmus")),
-      h("p", {}, mel ? `Summe die Melodie Ton für Ton (${st.notes} Töne). Tonart und Tempo sind egal.` : `Klopfe den Rhythmus (${st.taps} Schläge). Das Tempo ist egal.`),
+    body = h("div", {}, h("h2", {}, st.text || (mel ? "Sing oder summe die Melodie" : "Klopfe den Rhythmus")),
+      h("p", {}, mel ? `Sing oder summe die Melodie am Stück (${st.notes} Töne). Tonart und Tempo sind egal.` : `Klopfe den Rhythmus (${st.taps} Schläge). Das Tempo ist egal.`),
       (mel ? melodyRecorder : rhythmRecorder)({ rec: inp.rec, max: mel ? st.notes : st.taps, onChange: () => { nextBtn.disabled = !answered(st, inp) || S.busy; } }));
   } else if (st.type === "geo_point") {
     body = h("div", {}, h("h2", {}, st.text || "Wo ist es?"),
@@ -1932,6 +2112,7 @@ async function viewFiles() {
     h("div", { class: "row spread" }, h("h1", {}, (S.intro && S.intro.title) || "Tresor"),
       h("div", { class: "row" },
         S.free != null && !S.renewing ? h("button", { title: "Alle Blöcke neu verschlüsseln, damit ein Vergleich mit einer alten Kopie alles als geändert zeigt", onclick: refreshStick }, "Auffrischen") : null,
+        S.free != null && !S.renewing ? term("?", "Auffrischen: Alle Blöcke werden neu verschlüsselt. Ein Vergleich mit einer alten Kopie zeigt dann überall Änderungen. Das dauert bei großen Sticks mehrere Minuten.") : null,
         h("button", { disabled: S.renewing, onclick: async (e) => {
           if (S.free != null) { e.target.disabled = true; e.target.textContent = "Wird gesperrt …"; await invoke("stick_noise").catch(alertErr); }
           await invoke("stick_lock"); await refreshLevels(); S.attempts = await invoke("stick_attempts").catch(() => null); S.sel.clear(); startStick(); } }, "🔒 Sperren"))),
