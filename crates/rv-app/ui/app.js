@@ -688,23 +688,26 @@ async function stationEditor(st, idx) {
   }
 
   if (st.type === "choice") {
-    const n = st.options.length, k = st.solution.length;
+    const rowsCount = st.options.length, f = choiceFilled(st), n = f.options.length, k = f.solution.length;
+    const next = () => setNext(C.stations.length > 0 && C.stations.every(stationValid));
     const toggle = (i) => { const p = st.solution.indexOf(i); p >= 0 ? st.solution.splice(p, 1) : st.solution.push(i); rerender(); };
     const rows = st.options.map((o, i) => h("div", { class: "row choice-edit" },
       h("label", { class: "check", title: "richtige Antwort" }, h("input", { type: "checkbox", checked: st.solution.includes(i), onchange: () => toggle(i) }), "richtig"),
-      h("input", { type: "text", value: o, placeholder: `Antwort ${i + 1}`, oninput: (e) => { st.options[i] = e.target.value; } }),
-      h("button", { title: "entfernen", disabled: n <= 2, onclick: () => { st.options.splice(i, 1); st.solution = st.solution.filter((x) => x !== i).map((x) => x > i ? x - 1 : x); rerender(); } }, "×")));
-    const combos = st.hidden ? 2 ** n - 2 : binom(n, k);
+      h("input", { type: "text", value: o, placeholder: `Antwort ${i + 1}`, oninput: (e) => { st.options[i] = e.target.value; next(); },
+        // Zähler und Hinweise erst beim Verlassen des Felds neu zeichnen (sonst springt der Cursor).
+        onchange: () => setTimeout(() => { if (!document.activeElement.closest(".choice-edit")) rerender(); }, 150) }),
+      h("button", { title: "entfernen", disabled: rowsCount <= 2, onclick: () => { st.options.splice(i, 1); st.solution = st.solution.filter((x) => x !== i).map((x) => x > i ? x - 1 : x); rerender(); } }, "×")));
+    const combos = Math.max(0, st.hidden ? 2 ** n - 2 : binom(n, k));
     return h("div", { class: "panel station" }, head("Auswahlfrage"),
-      h("p", { class: "muted small" }, `Gib ${MIN_CHOICES} bis ${MAX_CHOICES} Antworten vor und hake die richtigen an. Beim Rätsel muss man genau die richtigen anklicken; die Reihenfolge der Antworten wird gemischt.`),
+      h("p", { class: "muted small" }, `Gib ${MIN_CHOICES} bis ${MAX_CHOICES} Antworten vor und hake die richtigen an. Leere Felder zählen nicht. Beim Rätsel muss man genau die richtigen anklicken; die Reihenfolge der Antworten wird gemischt.`),
       h("label", {}, "Frage"),
-      h("input", { type: "text", value: st.text, placeholder: "z. B. Was lag auf dem Tisch?", oninput: (e) => st.text = e.target.value }),
+      h("input", { type: "text", value: st.text, placeholder: "z. B. Was lag auf dem Tisch?", oninput: (e) => { st.text = e.target.value; next(); } }),
       h("div", { style: "margin-top:10px" }, rows),
       h("div", { class: "row", style: "margin-top:8px" },
-        h("button", { disabled: n >= MAX_CHOICES, onclick: () => { st.options.push(""); rerender(); } }, "+ Antwort"),
+        h("button", { disabled: rowsCount >= MAX_CHOICES, onclick: () => { st.options.push(""); rerender(); } }, "+ Antwort"),
         h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.hidden, onchange: (e) => { st.hidden = e.target.checked; rerender(); } }), "Nicht verraten, wie viele richtig sind"),
-        h("span", { class: "muted small" }, `${n} Antworten, ${k} richtig · ${combos.toLocaleString("de-DE")} Möglichkeiten`)),
-      k === 0 ? msg("warn", "Hake mindestens eine richtige Antwort an.") : k >= n ? msg("warn", "Mindestens eine Antwort muss falsch sein.") : null,
+        h("span", { class: "muted small" }, `${n} ausgefüllt, ${k} richtig · ${combos.toLocaleString("de-DE")} Möglichkeiten`)),
+      n < MIN_CHOICES ? msg("warn", `Fülle mindestens ${MIN_CHOICES} Antworten aus.`) : k === 0 ? msg("warn", "Hake mindestens eine richtige Antwort an.") : k >= n ? msg("warn", "Mindestens eine Antwort muss falsch sein.") : null,
       bubbles([
         combos <= 10 ? ["-", `Nur ${combos} Möglichkeiten: Das errät man durch Probieren sehr schnell.`] : combos < 100 ? ["-", `${combos} Möglichkeiten: eher leicht zu raten.`] : ["+", `${combos.toLocaleString("de-DE")} Möglichkeiten.`],
         n < 8 ? ["+", "Empfehlung: 8 bis 12 Antworten, davon 2 bis 4 richtig."] : null,
@@ -934,6 +937,12 @@ function bubbles(items) {
     h("span", { class: "bubble " + (sign === "+" ? "plus" : "minus") }, (sign === "+" ? "▲ " : "▼ ") + text)));
 }
 
+// Auswahlfrage ohne leere Felder (die zählen nicht und werden nicht gespeichert).
+function choiceFilled(st) {
+  const keep = st.options.map((o, i) => i).filter((i) => st.options[i].trim());
+  return { options: keep.map((i) => st.options[i].trim()), solution: st.solution.map((i) => keep.indexOf(i)).filter((i) => i >= 0) };
+}
+
 function stationValid(st) {
   if (st.type === "image_sequence") return st.images.length >= MIN_IMAGES && st.images.length <= MAX_IMAGES && st.solution.length >= 1;
   if (st.type === "image_point") return !!(st.image && st.point);
@@ -946,8 +955,10 @@ function stationValid(st) {
   }
   if (st.type === "melody") { const n = ((st.rec || {}).notes || []).length; return n >= MIN_MELODY && n <= MAX_NOTES; }
   if (st.type === "rhythm") { const t = (st.rec || {}).taps || []; return t.length >= MIN_NOTES && t.length <= MAX_NOTES && rhythmRatios(ioisOf(t)).length === t.length - 1; }
-  if (st.type === "choice") return st.text.trim() && st.options.length >= MIN_CHOICES && st.options.every((o) => o.trim())
-    && st.solution.length >= 1 && st.solution.length < st.options.length;
+  if (st.type === "choice") {
+    const c = choiceFilled(st);
+    return !!st.text.trim() && c.options.length >= MIN_CHOICES && c.solution.length >= 1 && c.solution.length < c.options.length;
+  }
   return st.text.trim() && st.answers.length > 0 && st.answers.every((a) => a.key && a.words >= 1 && Math.max(a.words, a.altWords || 0) <= MAX_WORDS);
 }
 
@@ -974,7 +985,7 @@ async function viewStations() {
         h("button", { onclick: () => add({ type: "question", text: "", answers: [], mode: "exact", words: 0 }) }, "+ Frage"),
         h("button", { onclick: () => add({ type: "image_sequence", images: [], solution: [], ordered: true }) }, "+ Bilder anklicken"),
         h("button", { onclick: () => add({ type: "image_point", image: null, point: null, grid: "mittel" }) }, "+ Stelle im Bild"),
-        h("button", { onclick: () => add({ type: "choice", text: "", options: ["", "", "", "", "", "", "", ""], solution: [], hidden: true }) }, "+ Auswahlfrage"),
+        h("button", { onclick: () => add({ type: "choice", text: "", options: ["", "", ""], solution: [], hidden: true }) }, "+ Auswahlfrage"),
         h("button", { onclick: () => add({ type: "places", mode: "image", image: null, text: "", need: 1, places: [{ a: 0, b: 0, radius: 0.02, label: "", set: false }], sel: 0, start: "europe" }) }, "+ Ortsrätsel"),
         h("button", { onclick: () => add({ type: "match", mode: "items", text: "", left: [{ image: null, word: "" }, { image: null, word: "" }], right: [], solution: [], points: [], map: null, need: null }) }, "+ Zuordnen"),
         h("button", { onclick: () => add({ type: "melody", text: "", rec: {} }) }, "+ Melodie singen"),
@@ -1005,7 +1016,7 @@ function toReq(st) {
     return { type: st.type, image: st.image, cols, rows, x: st.point.x, y: st.point.y, hint: st.hint };
   }
   if (st.type === "choice")
-    return { type: st.type, text: st.text, options: st.options.map((o) => o.trim()), solution: st.solution, hidden: !!st.hidden, hint: st.hint };
+    return { type: st.type, text: st.text, ...choiceFilled(st), hidden: !!st.hidden, hint: st.hint };
   if (st.type === "places") {
     const online = st.mode === "online";
     const view = !online ? null : st.start === "world" ? { lat: 30, lon: 10, zoom: 2 } : st.start === "here" && st.startView ? st.startView : null;
@@ -1580,7 +1591,8 @@ function coachTips() {
     }
     if (st.type === "image_point" && st.grid === "grob") tips.push(`${label(i)}: feineres Raster wählen.`);
     if (st.type === "choice") {
-      const c = st.hidden ? 2 ** st.options.length - 2 : binom(st.options.length, st.solution.length);
+      const f = choiceFilled(st);
+      const c = st.hidden ? 2 ** f.options.length - 2 : binom(f.options.length, f.solution.length);
       if (c < 100) tips.push(`${label(i)}: Auswahlfrage mit nur ${c} Möglichkeiten. Mehr Antworten (8–12) und mehrere richtige nehmen.`);
       if (!st.hidden) tips.push(`${label(i)}: „Nicht verraten, wie viele richtig sind“ einschalten.`);
     }
