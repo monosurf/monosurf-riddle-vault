@@ -168,6 +168,7 @@
 
   // Eine Datei verschlüsselt in den Tresor schreiben.
   async function addFile(level, file, dest, onBytes) {
+    if ((await call("fs_free_bytes", [level])) != null) return addPooled(level, file, dest, onBytes);
     const ws = await call("fs_write_begin", [level, dest]);
     const data = await dataDir(level, true);
     const fh = await data.getFileHandle(ws.blob, { create: true });
@@ -193,8 +194,61 @@
     await applyChange(level, await call("fs_write_commit", [ws.handle, file.size]));
   }
 
+  // Aufgefüllter Stick: die Datei in freie Blöcke des eigenen Kontingents schreiben.
+  async function addPooled(level, file, dest, onBytes) {
+    const free = await call("fs_free_bytes", [level]);
+    if (file.size > free) throw `Kein Platz mehr in diesem Bereich (frei: ${Math.floor(free / 1048576)} MB).`;
+    const ws = await call("pool_write_begin", [level, dest]);
+    const data = await dataDir(level, true);
+    for (let off = 0; off < file.size; off += ws.chunk_size) {
+      const end = Math.min(off + ws.chunk_size, file.size);
+      const pt = new Uint8Array(await file.slice(off, end).arrayBuffer());
+      const b = await call("pool_write_chunk", [ws.handle, pt], null, [pt.buffer]);
+      await writeBytes(data, b.name, b.data);
+      onBytes(end);
+    }
+    await applyChange(level, await call("pool_write_commit", [ws.handle, file.size]));
+  }
+
+  // Rauschen (einige Blöcke) bzw. Auffrischen (alle): Blöcke und Verzeichnisse neu schreiben.
+  let cancelled = false;
+  async function renew(full) {
+    const picks = await call("pool_picks", [full]);
+    if (!picks.length) return false;
+    cancelled = false;
+    const data = await dataDir(0);
+    for (let i = 0; i < picks.length && !cancelled; i++) {
+      const old = await readBytes(data, picks[i].name);
+      if (old) {
+        const neu = await call("pool_renew", [picks[i].n, old], null, [old.buffer]);
+        if (neu.length) await writeBytes(data, picks[i].name, neu);
+      }
+      if (full) emit("refresh-progress", { done: i + 1, total: picks.length });
+    }
+    for (let k = 0; k < S.levels; k++) {
+      const d = await vaultDir(k);
+      const idx = await readBytes(d, "index.bin");
+      await writeBytes(d, "index.bin", await call("pool_renew_index", [k, idx], null, [idx.buffer]));
+    }
+    return !cancelled;
+  }
+
   // Eine Datei aus dem Tresor entschlüsseln; `sink(bytes)` erhält die Blöcke der Reihe nach.
   async function readFile(level, path, sink, onBytes) {
+    if ((await call("fs_free_bytes", [level])) != null) {
+      const r = await call("pool_read_begin", [level, path]);
+      const dir = await dataDir(level);
+      let done = 0;
+      for (const [i, name] of r.names.entries()) {
+        const block = await readBytes(dir, name);
+        if (!block) throw "Datei beschädigt (ein Block fehlt).";
+        const pt = await call("pool_read_chunk", [r.handle, i, block], null, [block.buffer]);
+        done += pt.length;
+        await sink(pt);
+        onBytes && onBytes(done);
+      }
+      return;
+    }
     const rs = await call("fs_read_begin", [level, path]);
     const data = await dataDir(level);
     await readBlob(rs, await (await data.getFileHandle(rs.blob)).getFile(), sink, onBytes);
@@ -371,10 +425,38 @@
         zip = await call("decoy_zip", [req.decoy.zip_name || "", req.decoy.doc_name || "", req.decoy.doc_text || "", inZip, req.decoy.zip_password || ""]);
         for (const t of req.decoy.files || []) loose.push(lookup(t));
       }
-      const r = await call("build_vaults", [{ stations, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images, decoy: !!req.decoy }]);
+      // Auffüllen: Blockzahl bestimmen und prüfen, ob der Scheintresor hineinpasst.
+      let pool_total = 0, decoy_need = 0;
+      if (req.fill_bytes) {
+        const block = 4 * 1048576;
+        pool_total = Math.min(1 << 17, Math.floor(req.fill_bytes / (await call("pool_slot_len"))));
+        for (const f of [...(zip ? [{ size: zip.data.length }] : []), ...loose]) decoy_need += Math.ceil(f.size / block);
+        const areas = Math.max(1, (req.levels || []).length) + (req.decoy ? 1 : 0);
+        if (pool_total < decoy_need + areas) throw `Die gewählte Größe zum Auffüllen ist zu klein: mindestens ${(decoy_need + areas) * 4 + 4} MB.`;
+      }
+      cancelled = false;
+      const r = await call("build_vaults", [{ stations, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images, decoy: !!req.decoy, pool_total, decoy_need }]);
       p("Tresor anlegen", 0.85);
       for (const d of r.dirs) await dirAt(target, d);
       for (const f of r.files) await writePath(target, f.path, f.data);
+      if (pool_total) {
+        const data = await dirAt(target, r.dirs[0]);
+        const names = [];
+        try {
+          for (let n = 0; n < pool_total; n++) {
+            if (cancelled) throw "Abgebrochen.";
+            const b = await call("pool_new_filler", [n]);
+            names.push(b.name);
+            await writeBytes(data, b.name, b.data);
+            p(`Stick auffüllen (${n + 1} von ${pool_total} Blöcken)`, 0.85 + 0.05 * (n + 1) / pool_total);
+          }
+        } catch (e) {
+          // Nur die selbst geschriebenen Dateien wieder entfernen.
+          for (const n of names) await removeEntry(data, n);
+          for (const f of r.files) if (f.path.startsWith("cache")) await removeEntry(await dirAt(target, f.path.split("/")[0]), f.path.split("/")[1]);
+          throw e === "Abgebrochen." ? e : "Auffüllen fehlgeschlagen (Stick voll?): " + (e.message || e);
+        }
+      }
       if (req.decoy && (zip || loose.length)) {
         p("Scheintresor füllen", 0.88);
         await loadStick(target);
@@ -478,7 +560,8 @@
     },
 
     async stick_unlock_recovery({ code }) {
-      const ok = await call("stick_unlock_recovery", [code]);
+      const d = await tryDir(root(), INTRO);
+      const ok = await call("stick_unlock_recovery", [code, d && (await readBytes(d, "notfall.bin"))]);
       if (ok) await removeEntry(await vaultDir(0), "attempts.json");
       return ok;
     },
@@ -486,9 +569,12 @@
     stick_levels: () => call("stick_levels"),
     stick_areas: () => call("stick_areas"),
     async stick_lock() { await call("stick_lock"); forgetDecrypted(); },
+    async stick_noise() { if (S.root) await renew(false); },
+    async stick_refresh() { return renew(true); },
+    async task_cancel() { cancelled = true; },
 
     fs_list: ({ level, dir }) => call("fs_list", [level, dir]),
-    async fs_stats({ level }) { return { total_size: await call("fs_total_size", [level]) }; },
+    async fs_stats({ level }) { return { total_size: await call("fs_total_size", [level]), free_bytes: await call("fs_free_bytes", [level]) }; },
     async fs_mkdir({ level, path }) { await applyChange(level, await call("fs_mkdir", [level, path])); },
     async fs_rename({ level, from, to }) { await applyChange(level, await call("fs_rename", [level, from, to])); },
     async fs_remove({ level, paths }) { await applyChange(level, await call("fs_remove", [level, paths])); },

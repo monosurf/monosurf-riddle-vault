@@ -16,6 +16,8 @@ pub enum Error {
     AlreadyExists(String),
     #[error("ungültiger Pfad: {0}")]
     InvalidPath(String),
+    #[error("Kein Platz mehr in diesem Bereich")]
+    NoSpace,
     #[error("ungültiger Notfall-Code")]
     InvalidRecoveryCode,
     #[error("Krypto-Parameter ungültig: {0}")]

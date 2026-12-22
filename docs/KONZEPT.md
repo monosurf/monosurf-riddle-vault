@@ -80,6 +80,14 @@ nur grobe Stufen; Werte nahe einer Stufengrenze werden beim Lösen auch als Nach
 - Grenzen: Wer zweimal Unsinn eingibt, landet zweimal im selben Tresor, und das Programm ist öffentlich. Der belegte
   Speicherplatz und Änderungszeiten der Dateien sind sichtbar. Ältere Sticks öffnen sich wie bisher.
 
+## Auffüllen, Rauschen, Auffrischen (abschaltbar, `rv-core/src/pool.rs`)
+- Der Datenordner besteht nur aus gleich großen Blöcken (4 MiB Nutzdaten), Anzahl = gewählte Gesamtgröße. Belegte Blöcke und Füllmaterial sehen gleich aus.
+- Jeder Block hat eine äußere Verschlüsselung mit einem Schlüssel aus dem Start-Passwort und eine innere mit dem Dateischlüssel. `index.bin` bekommt dieselbe äußere Schicht.
+- Jede Ebene und der Scheintresor bekommen beim Erstellen ein festes, zufällig verteiltes Kontingent (verschlüsselt im Index), damit keiner die Daten eines anderen überschreibt.
+- Rauschen (beim Sperren): einige zufällige Blöcke neu schreiben. Auffrischen (Knopf, abbrechbar): alle. Nur eigene freie Blöcke bekommen neuen Inhalt, alle anderen nur eine neue äußere Schicht.
+- `intro/notfall.bin`: Pool-Schlüssel, verschlüsselt mit dem Notfall-Code (Öffnen ohne Start-Passwort).
+- Grenzen: Wer das Start-Passwort kennt und zwei Kopien vergleicht, erkennt geänderte innere Blöcke. Die Browser-Version kann Änderungszeiten der Dateien nicht vereinheitlichen (die Desktop-App tut es). Wer nur sperrt, indem er den Stick abzieht, bekommt kein Rauschen.
+
 ## „Sprachverständnis“ bei Fragen
 1. Beim Erstellen legt der Besitzer pro Frage einen oder mehrere **Kernbegriffe** fest. Die App schlägt aus einem Offline-Thesaurus (OpenThesaurus) Synonyme vor, der Besitzer bestätigt.
 2. Beim Entsperren: Satz → Kleinschreibung, Umlaute, Grundform, Füllwörter raus → Begriffe → auf Synonymgruppen abbilden.

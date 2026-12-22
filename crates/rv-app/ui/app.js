@@ -261,6 +261,7 @@ const C = {
   previews: {},     // Pfad -> Data-URL
   result: null, creating: false, progress: { step: "", pct: 0 }, error: null, limitOn: false, limitMax: 5,
   shuffle: true,   // Bilder auf dem Stick bei jedem Start mischen
+  fillOn: false, fillGb: 4, // Stick mit gleich aussehenden Blöcken auffüllen
   levelsOn: false, // Stationen in Ebenen aufteilen; st.newLevel markiert den Beginn einer Ebene
   decoy: { on: true, zipPassword: "", zipName: "Privat", template: "konten", docName: "", docText: null, zipFiles: [], files: [] },
 };
@@ -1466,6 +1467,26 @@ async function viewStrength() {
 }
 
 // --- Schritt 5: Schreiben ---
+const fillBytes = () => (C.fillOn ? Math.round(C.fillGb * 1e9) : 0);
+function fillPanel() {
+  const sizes = [1, 4, 8];
+  const custom = !sizes.includes(C.fillGb) || C.fillCustom;
+  return h("div", { class: "panel", style: "background:var(--panel2)" },
+    h("h3", {}, "Stick auffüllen"),
+    h("label", { class: "check" }, h("input", { type: "checkbox", checked: C.fillOn, onchange: (e) => { C.fillOn = e.target.checked; renderCreator(); } }),
+      "Belegten Platz verstecken"),
+    C.fillOn ? h("div", {},
+      h("div", { class: "row", style: "margin-top:6px" }, h("span", {}, "Gesamtgröße:"),
+        sizes.map((g) => h("button", { class: !custom && C.fillGb === g ? "primary" : "", onclick: () => { C.fillGb = g; C.fillCustom = false; renderCreator(); } }, `${g} GB`)),
+        h("button", { class: custom ? "primary" : "", onclick: () => { C.fillCustom = true; renderCreator(); } }, "Andere"),
+        custom ? h("input", { type: "text", value: String(C.fillGb).replace(".", ","), style: "width:80px",
+          oninput: (e) => { C.fillGb = parseFloat(e.target.value.replace(",", ".")) || 0; } }) : null,
+        custom ? h("span", {}, "GB") : null),
+      h("p", { class: "muted small", style: "margin-top:6px" }, "Etwas weniger wählen, als auf dem Stick frei ist. Das Schreiben dauert je GB etwa eine Minute (abhängig vom Stick). Jede Ebene und der Scheintresor bekommen ein festes, gleich großes Stück; mehr passt später nicht hinein."),
+      bubbles([["+", "Man sieht nicht, wie viele Daten wirklich auf dem Stick liegen."],
+        ["+", "Beim Sperren werden zufällige Blöcke neu geschrieben, auf Wunsch alle („Auffrischen“)."],
+        ["-", "Gegen den Vergleich zweier Kopien hilft das nur bei Leuten ohne Start-Passwort."]])) : null);
+}
 function printCode(code) {
   document.getElementById("print-area").replaceChildren(
     h("h1", {}, "riddle-vault – Notfall-Code"),
@@ -1487,6 +1508,7 @@ function formatNote() {
 async function viewWrite() {
   const problems = C.result || C.creating ? [] : await stationProblems();
   if (!C.result && !C.creating && decoyProblem()) problems.push([-1, decoyProblem()]);
+  if (!C.result && !C.creating && C.fillOn && !(C.fillGb > 0 && C.fillGb <= 500)) problems.push([-1, "Bitte eine Größe zum Auffüllen zwischen 0 und 500 GB eintragen."]);
   if (C.result) {
     return h("div", { class: "panel" },
       h("h2", {}, "Fertig! Der Stick ist verschlüsselt."),
@@ -1504,7 +1526,8 @@ async function viewWrite() {
   if (C.creating) {
     return h("div", { class: "panel" }, h("h2", {}, "Stick wird geschrieben …"),
       h("p", { id: "pstep" }, C.progress.step),
-      h("div", { class: "progress" }, h("div", { id: "pbar", style: `width:${C.progress.pct * 100}%` })));
+      h("div", { class: "progress" }, h("div", { id: "pbar", style: `width:${C.progress.pct * 100}%` })),
+      C.fillOn ? h("button", { style: "margin-top:12px", onclick: () => invoke("task_cancel") }, "Auffüllen abbrechen") : null);
   }
   return h("div", { class: "panel" },
     h("h2", {}, "Alles bereit"),
@@ -1524,6 +1547,7 @@ async function viewWrite() {
         : "Sind alle Versuche verbraucht, ist das Rätsel gesperrt. Öffnen geht dann nur noch mit dem Notfall-Code, danach zählen die Versuche neu.") : null,
       bubbles([C.limitOn ? ["+", "Hilft gegen Leute, die am Stick herumprobieren."] : ["-", "Unbegrenzte Versuche: Man kann beliebig oft raten."],
         ["-", "Wer den Stick vorher kopiert, umgeht jedes Limit."]])),
+    fillPanel(),
     msg("warn", "Merke dir die Antworten gut. Ohne Rätsel-Lösung oder Notfall-Code sind die Daten nicht wiederherstellbar."),
     formatNote(),
     C.error ? msg("err", C.error) : null,
@@ -1536,7 +1560,7 @@ async function viewWrite() {
         try {
           C.result = await invoke("create_stick", { req: {
             target: C.target, title: C.title, intro_text: C.introText, video: null, videos: C.videos, password: C.password, stations: C.stations.map(toReq),
-            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds(), shuffle_images: C.shuffle, decoy: decoyReq() } });
+            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds(), shuffle_images: C.shuffle, decoy: decoyReq(), fill_bytes: fillBytes() } });
         } catch (e) { C.error = errText(e); }
         C.creating = false; renderCreator();
       } }, "Stick jetzt schreiben")));
@@ -1854,7 +1878,7 @@ function shownAreas() {
 async function refreshFiles() {
   const areas = shownAreas();
   const merged = new Map();
-  let total = 0;
+  let total = 0, free = null;
   for (const level of areas) {
     let list;
     // Einen Ordner gibt es vielleicht nicht in jedem Tresor.
@@ -1864,10 +1888,14 @@ async function refreshFiles() {
       const have = merged.get(key);
       if (have) have.levels.push(level); else merged.set(key, { ...f, key, levels: [level] });
     }
-    total += (await invoke("fs_stats", { level })).total_size;
+    const st = await invoke("fs_stats", { level });
+    total += st.total_size;
+    // Neues landet im ersten gezeigten Tresor, also zählt dessen Platz.
+    if (level === areas[0]) free = st.free_bytes;
   }
   S.files = [...merged.values()].sort((a, b) => (b.is_dir - a.is_dir) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
   S.total = total;
+  S.free = free;
   S.sel = new Set([...S.sel].filter((k) => S.files.some((f) => f.key === k)));
 }
 // Neues landet im obersten gezeigten Tresor; fehlt dort der aktuelle Ordner, wird er angelegt.
@@ -1902,7 +1930,15 @@ async function viewFiles() {
     h("td", {}, (f.is_dir ? "📁 " : "📄 ") + f.name), h("td", {}, f.is_dir ? "" : fmtSize(f.size)), h("td", { class: "muted small" }, fmtDate(f.modified))));
   return h("div", { class: "wrap" },
     h("div", { class: "row spread" }, h("h1", {}, (S.intro && S.intro.title) || "Tresor"),
-      h("button", { onclick: async () => { await invoke("stick_lock"); await refreshLevels(); S.attempts = await invoke("stick_attempts").catch(() => null); S.sel.clear(); startStick(); } }, "🔒 Sperren")),
+      h("div", { class: "row" },
+        S.free != null && !S.renewing ? h("button", { title: "Alle Blöcke neu verschlüsseln, damit ein Vergleich mit einer alten Kopie alles als geändert zeigt", onclick: refreshStick }, "Auffrischen") : null,
+        h("button", { disabled: S.renewing, onclick: async (e) => {
+          if (S.free != null) { e.target.disabled = true; e.target.textContent = "Wird gesperrt …"; await invoke("stick_noise").catch(alertErr); }
+          await invoke("stick_lock"); await refreshLevels(); S.attempts = await invoke("stick_attempts").catch(() => null); S.sel.clear(); startStick(); } }, "🔒 Sperren"))),
+    S.renewing ? h("div", { class: "panel" },
+      h("div", { id: "rlabel", class: "small" }, "Stick wird aufgefrischt … bitte nicht abziehen."),
+      h("div", { class: "progress" }, h("div", { id: "rbar", style: "width:2%" })),
+      h("button", { style: "margin-top:8px", onclick: () => invoke("task_cancel") }, "Abbrechen")) : null,
     // Nur mit Notfall-Code sichtbar: der Scheintresor neben den echten Dateien.
     S.hidden && S.areas.decoy != null ? h("div", { class: "row tabs" },
       [[false, "Deine Dateien"], [true, "Scheintresor"]].map(([d, t]) => h("button", { class: d === S.decoyView ? "primary" : "",
@@ -1951,10 +1987,23 @@ async function viewFiles() {
       S.fsProgress ? h("div", { style: "margin:10px 0" }, h("div", { id: "fslabel", class: "small" }, S.fsProgress.label), h("div", { class: "progress" }, h("div", { id: "fsbar", style: "width:3%" }))) : null,
       S.files.length ? h("table", { class: "files" }, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Größe"), h("th", {}, "Geändert"))), h("tbody", {}, rows))
         : h("p", { class: "muted", style: "margin-top:16px" }, "Dieser Ordner ist leer. Füge Dateien mit „+ Dateien“ hinzu."),
-      h("p", { class: "muted small", style: "margin-top:12px" }, `${S.levels.length > 1 ? `Gesamt in Ebene ${S.fsLevel + 1}` : "Gesamt im Tresor"}: ${fmtSize(S.total)} · Doppelklick öffnet. ` + (APP.web
+      h("p", { class: "muted small", style: "margin-top:12px" }, `${S.levels.length > 1 ? `Gesamt in Ebene ${S.fsLevel + 1}` : "Gesamt im Tresor"}: ${fmtSize(S.total)}${S.free != null ? ` · frei: ${fmtSize(S.free)}` : ""} · Doppelklick öffnet. ` + (APP.web
         ? "„Öffnen“ zeigt die Datei in einem neuen Tab (nur im Arbeitsspeicher); „Exportieren“ speichert sie entschlüsselt in einen Ordner."
         : "„Öffnen“ legt eine temporäre Kopie an, die beim Sperren gelöscht wird; „Exportieren“ ist sicherer."))));
 }
+async function refreshStick() {
+  S.renewing = true; renderStick();
+  try {
+    const done = await invoke("stick_refresh");
+    S.renewing = false; renderStick();
+    modal("Auffrischen", h("p", {}, done ? "Fertig. Alle Blöcke wurden neu verschlüsselt." : "Abgebrochen. Ein Teil der Blöcke wurde neu verschlüsselt, alle Daten bleiben lesbar."), [{ label: "OK", cls: "primary", value: () => 0 }]);
+  } catch (e) { S.renewing = false; renderStick(); alertErr(e); }
+}
+listen("refresh-progress", (p) => {
+  const l = document.getElementById("rlabel"), b = document.getElementById("rbar");
+  if (l) l.textContent = `Stick wird aufgefrischt … ${p.done} von ${p.total} Blöcken. Bitte nicht abziehen.`;
+  if (b) b.style.width = Math.max(2, p.done / p.total * 100) + "%";
+});
 listen("fs-progress", (p) => {
   const l = document.getElementById("fslabel"), b = document.getElementById("fsbar");
   if (l) l.textContent = p.total ? `${p.label} (${fmtSize(p.done)} von ${fmtSize(p.total)})` : `${p.label} (${fmtSize(p.done)})`;

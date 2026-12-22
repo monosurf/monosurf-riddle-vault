@@ -2,6 +2,7 @@
 
 use crate::common::*;
 use rv_core::crypto::SecretKey;
+use rv_core::pool;
 use rv_core::SlotKind;
 use rv_core::{EntryKind, Header, RecoveryCode, Vault};
 use rv_riddle::attempts::{self, AttemptState};
@@ -9,6 +10,7 @@ use rv_riddle::gate::{self, Manifest, MapView};
 use rv_riddle::{combine_gated, public_of, unlock_level_gated, Input, LevelResult, StationKind};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -20,6 +22,8 @@ pub struct AppState {
     /// Stationsgeheimnisse der bereits gelösten Stationen (für die nächste Ebene).
     pub known: Mutex<Vec<SecretKey>>,
     pub temp_dir: Mutex<Option<PathBuf>>,
+    /// Pool-Schlüssel aus dem Notfall-Code, falls ohne Start-Passwort geöffnet.
+    pub rescue: Mutex<Option<(SecretKey, u32)>>,
     /// Tor-Schlüssel aus dem Start-Passwort und das damit geöffnete Manifest.
     pub gate: Mutex<Option<(SecretKey, Manifest)>>,
 }
@@ -37,6 +41,7 @@ fn level_count(root: &Path) -> usize {
 }
 
 fn clear_vaults(state: &AppState) {
+    *state.rescue.lock().unwrap() = None;
     state.vaults.lock().unwrap().clear();
     state.known.lock().unwrap().clear();
 }
@@ -618,14 +623,130 @@ fn data_dir(root: &Path, level: usize) -> PathBuf {
     level_dir(root, if hidden { 0 } else { level }).join(rv_core::vault::DATA_DIR)
 }
 
-fn open_area(root: &Path, level: usize, header: Header, master: SecretKey) -> CmdResult<Vault> {
-    Vault::open_shared(
+/// Pool-Schlüssel und Blockzahl eines aufgefüllten Sticks.
+fn pool_of(state: &AppState) -> Option<(SecretKey, u32)> {
+    state
+        .gate
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(_, m)| m.pool > 0)
+        .map(|(k, m)| (pool::key_from_gate(k), m.pool))
+        .or_else(|| state.rescue.lock().unwrap().clone())
+}
+
+fn open_area(
+    state: &AppState,
+    root: &Path,
+    level: usize,
+    header: Header,
+    master: SecretKey,
+) -> CmdResult<Vault> {
+    Vault::open_pooled(
         &level_dir(root, level),
         &data_dir(root, level),
         header,
         master,
+        pool_of(state).map(|(k, _)| k),
     )
     .map_err(err)
+}
+
+/// Schreibt die Blöcke `picks` neu (Rauschen, Auffrischen) und dazu alle Verzeichnisse.
+/// Eigene freie Blöcke bekommen neues Füllmaterial, alle anderen nur eine neue äußere
+/// Verschlüsselung – damit kann nichts von anderen Bereichen verloren gehen.
+fn renew(
+    state: &AppState,
+    root: &Path,
+    picks: &[u32],
+    key: &SecretKey,
+    progress: &mut dyn FnMut(usize),
+) -> CmdResult<()> {
+    let free: std::collections::HashSet<u32> = state
+        .vaults
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .flat_map(|v| v.free_slots())
+        .collect();
+    let data = data_dir(root, 0);
+    for (i, &n) in picks.iter().enumerate() {
+        if cancelled() {
+            break;
+        }
+        let path = data.join(pool::slot_name(key, n));
+        let new = if free.contains(&n) {
+            Some(pool::filler(key, n))
+        } else {
+            // Beschädigte Blöcke nicht anfassen.
+            match std::fs::read(&path) {
+                Ok(d) => pool::rewrap(key, n, &d).ok(),
+                Err(_) => None,
+            }
+        };
+        if let Some(new) = new {
+            rv_core::vault::write_slot(&path, &new).map_err(err)?;
+        }
+        progress(i + 1);
+    }
+    for k in 0..level_count(root) {
+        let path = level_dir(root, k).join(rv_core::vault::INDEX_FILE);
+        let data = std::fs::read(&path).map_err(err)?;
+        if let Ok(pt) = pool::unwrap_index(key, &data) {
+            rv_core::vault::write_slot(&path, &pool::wrap_index(key, &pt)).map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
+/// Rauschen vor dem Sperren: einige Blöcke neu schreiben.
+#[tauri::command]
+pub async fn stick_noise<R: tauri::Runtime>(app: AppHandle<R>) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let Some((key, total)) = pool_of(&state) else {
+            return Ok(());
+        };
+        CANCEL.store(false, Ordering::SeqCst);
+        renew(
+            &state,
+            &state.root()?,
+            &pool::noise_picks(total),
+            &key,
+            &mut |_| {},
+        )
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Alle Blöcke neu verschlüsseln. Jederzeit abbrechbar.
+#[tauri::command]
+pub async fn stick_refresh<R: tauri::Runtime>(app: AppHandle<R>) -> CmdResult<bool> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (key, total) = pool_of(&state).ok_or("Dieser Stick ist nicht aufgefüllt.")?;
+        CANCEL.store(false, Ordering::SeqCst);
+        let picks: Vec<u32> = (0..total).collect();
+        renew(&state, &state.root()?, &picks, &key, &mut |done| {
+            let _ = app.emit(
+                "refresh-progress",
+                UnlockProgress {
+                    done,
+                    total: total as usize,
+                },
+            );
+        })?;
+        Ok(!cancelled())
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+pub fn task_cancel() {
+    CANCEL.store(true, Ordering::SeqCst);
 }
 
 #[derive(Serialize)]
@@ -708,7 +829,7 @@ fn unlock_hidden_stick<R: tauri::Runtime>(
             }
             clear_vaults(state);
             for o in areas {
-                let v = open_area(root, o.slot, headers[o.slot].clone(), o.master)?;
+                let v = open_area(state, root, o.slot, headers[o.slot].clone(), o.master)?;
                 store_vault(state, o.slot, v);
             }
             UnlockReply::Unlocked
@@ -830,7 +951,11 @@ pub async fn stick_unlock<R: tauri::Runtime>(
         Ok(match res {
             LevelResult::Unlocked { master, secrets } => {
                 attempts::reset(&base);
-                store_vault(&state, level, open_area(&root, level, header, master)?);
+                store_vault(
+                    &state,
+                    level,
+                    open_area(&state, &root, level, header, master)?,
+                );
                 open_lower_levels(&root, &state, level, &secrets, gate.as_ref())?;
                 *state.known.lock().unwrap() = secrets;
                 UnlockReply::Unlocked
@@ -874,10 +999,14 @@ pub async fn stick_unlock_recovery(app: AppHandle, code: String) -> CmdResult<bo
             .hidden
             .is_some();
         let mut opened = Vec::new();
+        let rescue = std::fs::read(root.join(INTRO_DIR).join(pool::RESCUE_FILE))
+            .ok()
+            .and_then(|d| pool::open_rescue(code.secret(), &d));
+        *state.rescue.lock().unwrap() = rescue;
         for k in 0..n {
             let header = Header::load(&level_dir(&root, k)).map_err(err)?;
             match header.unlock(SlotKind::Recovery, code.secret()) {
-                Ok(master) => opened.push((k, open_area(&root, k, header, master)?)),
+                Ok(master) => opened.push((k, open_area(&state, &root, k, header, master)?)),
                 // Verborgene Ebenen: Füllplätze lassen sich mit keinem Code öffnen.
                 Err(rv_core::Error::WrongKey) if hidden => {}
                 Err(rv_core::Error::WrongKey) => return Ok(false),
@@ -888,7 +1017,9 @@ pub async fn stick_unlock_recovery(app: AppHandle, code: String) -> CmdResult<bo
             return Ok(false);
         }
         attempts::reset(&vault_base(&root));
+        let rescue = state.rescue.lock().unwrap().clone();
         clear_vaults(&state);
+        *state.rescue.lock().unwrap() = rescue;
         for (k, v) in opened {
             store_vault(&state, k, v);
         }
@@ -949,6 +1080,8 @@ pub fn fs_list(state: State<AppState>, level: usize, dir: String) -> CmdResult<V
 #[derive(Serialize)]
 pub struct VaultStats {
     total_size: u64,
+    /// Freies Kontingent (nur aufgefüllte Sticks)
+    free_bytes: Option<u64>,
 }
 
 #[tauri::command]
@@ -956,6 +1089,7 @@ pub fn fs_stats(state: State<AppState>, level: usize) -> CmdResult<VaultStats> {
     with_vault(&state, level, |v| {
         Ok(VaultStats {
             total_size: v.total_size(),
+            free_bytes: v.free_bytes(),
         })
     })
 }
@@ -1206,6 +1340,7 @@ mod tests {
             video: None,
             videos: vec![],
             shuffle_images: false,
+            fill_bytes: 0,
             password: String::new(),
             stations: vec![
                 StationReq::ImageSequence {

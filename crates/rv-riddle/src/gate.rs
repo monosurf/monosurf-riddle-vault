@@ -177,6 +177,9 @@ pub struct Manifest {
     /// Wörter beim Zuordnen je Station (leer = Bild an dieser Stelle)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_words: Vec<MatchWords>,
+    /// Aufgefüllter Stick: Anzahl der Blöcke im Datenordner (0 = nicht aufgefüllt)
+    #[serde(default)]
+    pub pool: u32,
 }
 
 /// Wörter einer Zuordnen-Station (links/rechts, "" = Bild)

@@ -6,7 +6,8 @@
 //! Das Dateiformat ist identisch mit der Desktop-App.
 
 use rv_core::crypto::SecretKey;
-use rv_core::vault::{BlobOpener, BlobSealer, VaultCore};
+use rv_core::pool;
+use rv_core::vault::{BlobOpener, BlobSealer, PoolFile, VaultCore};
 use rv_core::{EntryKind, Header, KdfParams, RecoveryCode, SlotKind};
 use rv_riddle::attempts::{self, AttemptState, Counter};
 use rv_riddle::gate::{self, GatePublic, Manifest, MapView, VideoRef};
@@ -48,6 +49,13 @@ struct State {
     vaults: Vec<Option<VaultCore>>,
     known: Vec<SecretKey>,
     sealers: HashMap<u32, (usize, String, BlobSealer)>,
+    /// Aufgefüllter Stick: laufende Schreibvorgänge (Ebene, Pfad, Blöcke, nächster Block).
+    pool_writers: HashMap<u32, (usize, String, PoolFile, usize)>,
+    pool_readers: HashMap<u32, (PoolFile, u64)>,
+    /// Ersteller: Pool-Schlüssel des Sticks, der gerade aufgefüllt wird.
+    new_pool: Option<SecretKey>,
+    /// Pool-Schlüssel aus dem Notfall-Code, falls ohne Start-Passwort geöffnet.
+    rescue: Option<(SecretKey, u32)>,
     openers: HashMap<u32, BlobOpener>,
     next_handle: u32,
     /// Ersteller: Tor (Start-Passwort) des Sticks, der gerade geschrieben wird.
@@ -590,6 +598,11 @@ struct BuildReq {
     /// Scheintresor anlegen (Inhalt schreibt die Browser-Seite danach).
     #[serde(default)]
     decoy: bool,
+    /// Stick auffüllen: Anzahl der Blöcke (0 = nicht) und wie viele der Scheintresor braucht.
+    #[serde(default)]
+    pool_total: u32,
+    #[serde(default)]
+    decoy_need: u32,
 }
 
 #[derive(Deserialize)]
@@ -705,6 +718,7 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
     let mut manifest = Manifest {
         text: req.intro_text.clone(),
         shuffle_images: req.shuffle_images,
+        pool: req.pool_total,
         videos: req
             .video
             .iter()
@@ -837,27 +851,57 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         Some((&gate_public, &gate_key)),
     )
     .map_err(jerr)?;
+    let pool_key = (req.pool_total > 0).then(|| pool::key_from_gate(&gate_key));
     let mut files = vec![OutFile {
         path: format!("intro/{}", gate::MANIFEST_FILE),
         data: gate::seal_manifest(&gate_key, &manifest).map_err(jerr)?,
     }];
+    // Aufgefüllter Stick: jeder echte Bereich bekommt ein festes Kontingent an Blöcken.
+    if let Some(k) = &pool_key {
+        files.push(OutFile {
+            path: format!("intro/{}", pool::RESCUE_FILE),
+            data: pool::seal_rescue(code.secret(), k, req.pool_total),
+        });
+    }
+    let need: Vec<u32> = slots
+        .iter()
+        .filter_map(|s| s.rank)
+        .map(|r| if r == 0 { req.decoy_need } else { 0 })
+        .collect();
+    let mut quotas = match pool_key {
+        Some(_) => pool::distribute(req.pool_total, &need).map_err(jerr)?,
+        None => Vec::new(),
+    }
+    .into_iter();
     for (k, slot) in slots.into_iter().enumerate() {
         let d = level_dir_name(k);
         let mut core = VaultCore::new(slot.header, slot.master).map_err(jerr)?;
         core.set_rank(slot.rank);
+        let mut index_quota = Vec::new();
+        if pool_key.is_some() {
+            if slot.rank.is_some() {
+                index_quota = quotas.next().unwrap_or_default();
+            }
+            core.set_quota(req.pool_total, &index_quota);
+        }
+        let index = core.index_bin().map_err(jerr)?;
         files.push(OutFile {
             path: format!("{d}/header.json"),
             data: core.header().to_json().map_err(jerr)?,
         });
         files.push(OutFile {
             path: format!("{d}/index.bin"),
-            data: core.index_bin().map_err(jerr)?,
+            data: match &pool_key {
+                Some(k) => pool::wrap_index(k, &index),
+                None => index,
+            },
         });
     }
     // Alle Tresore teilen sich einen Datenordner.
     let dirs = vec![format!("{}/data", level_dir_name(0))];
     with(|st| {
         st.new_gate = None;
+        st.new_pool = pool_key;
         Ok(())
     })?;
     to_js(&BuildResult {
@@ -871,6 +915,211 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
 #[wasm_bindgen]
 pub fn random_image_name() -> String {
     gate::random_asset_name()
+}
+
+// ---------------------------------------------------------------- Aufgefüllter Stick
+
+/// Pool-Schlüssel des geöffneten Sticks, falls er aufgefüllt ist.
+fn pool_of(st: &State) -> Option<(SecretKey, u32)> {
+    st.gate
+        .as_ref()
+        .filter(|(_, m)| m.pool > 0)
+        .map(|(k, m)| (pool::key_from_gate(k), m.pool))
+        .or_else(|| st.rescue.clone())
+}
+
+fn pool_key(st: &State) -> Option<SecretKey> {
+    pool_of(st).map(|(k, _)| k)
+}
+
+fn open_core(st: &State, header: Header, master: SecretKey, index: &[u8]) -> R<VaultCore> {
+    let pt = match pool_key(st) {
+        Some(k) => pool::unwrap_index(&k, index).map_err(jerr)?,
+        None => index.to_vec(),
+    };
+    VaultCore::open(header, master, &pt).map_err(jerr)
+}
+
+/// Größe eines Blocks auf dem Stick in Byte.
+#[wasm_bindgen]
+pub fn pool_slot_len() -> u32 {
+    pool::SLOT_FILE_LEN as u32
+}
+
+#[derive(Serialize)]
+struct Block {
+    name: String,
+    #[serde(with = "serde_bytes")]
+    data: Vec<u8>,
+}
+
+/// Füllblock `n` beim Erstellen (nach `build_vaults`).
+#[wasm_bindgen]
+pub fn pool_new_filler(n: u32) -> R<JsValue> {
+    with(|st| {
+        let k = st.new_pool.as_ref().ok_or_else(|| jerr("Kein Auffüllen"))?;
+        to_js(&Block {
+            name: pool::slot_name(k, n),
+            data: pool::filler(k, n),
+        })
+    })
+}
+
+#[derive(Serialize)]
+struct Pick {
+    n: u32,
+    name: String,
+}
+
+/// Blöcke, die neu geschrieben werden: alle (Auffrischen) oder eine Auswahl (Rauschen).
+/// Leer, wenn der Stick nicht aufgefüllt ist.
+#[wasm_bindgen]
+pub fn pool_picks(full: bool) -> R<JsValue> {
+    with(|st| {
+        let Some((k, total)) = pool_of(st) else {
+            return to_js(&Vec::<Pick>::new());
+        };
+        let picks = if full {
+            (0..total).collect()
+        } else {
+            pool::noise_picks(total)
+        };
+        to_js(
+            &picks
+                .into_iter()
+                .map(|n| Pick {
+                    n,
+                    name: pool::slot_name(&k, n),
+                })
+                .collect::<Vec<_>>(),
+        )
+    })
+}
+
+/// Neuer Inhalt für Block `n`: eigene freie Blöcke neues Füllmaterial, alle anderen nur neue
+/// äußere Verschlüsselung. Leer = nicht anfassen.
+#[wasm_bindgen]
+pub fn pool_renew(n: u32, data: &[u8]) -> R<Vec<u8>> {
+    with(|st| {
+        let k = pool_key(st).ok_or_else(|| jerr("Kein Auffüllen"))?;
+        if st
+            .vaults
+            .iter()
+            .flatten()
+            .any(|v| v.free_slots().contains(&n))
+        {
+            return Ok(pool::filler(&k, n));
+        }
+        Ok(pool::rewrap(&k, n, data).unwrap_or_default())
+    })
+}
+
+/// `index.bin` neu verpacken (Inhalt unverändert).
+#[wasm_bindgen]
+pub fn pool_renew_index(level: usize, data: &[u8]) -> R<Vec<u8>> {
+    with(|st| {
+        let k = pool_key(st).ok_or_else(|| jerr("Kein Auffüllen"))?;
+        let new = pool::wrap_index(&k, &pool::unwrap_index(&k, data).map_err(jerr)?);
+        if let Some(l) = st.levels.get_mut(level) {
+            l.index = new.clone();
+        }
+        Ok(new)
+    })
+}
+
+#[derive(Serialize)]
+struct PoolWriteStart {
+    handle: u32,
+    chunk_size: usize,
+}
+
+#[wasm_bindgen]
+pub fn pool_write_begin(level: usize, path: &str) -> R<JsValue> {
+    with(|st| {
+        let file = vault(st, level)?.pool_begin(path).map_err(jerr)?;
+        st.next_handle += 1;
+        let h = st.next_handle;
+        st.pool_writers
+            .insert(h, (level, path.to_string(), file, 0));
+        to_js(&PoolWriteStart {
+            handle: h,
+            chunk_size: pool::BLOCK,
+        })
+    })
+}
+
+#[wasm_bindgen]
+pub fn pool_write_chunk(handle: u32, data: &[u8]) -> R<JsValue> {
+    with(|st| {
+        let k = pool_key(st).ok_or_else(|| jerr("Kein Auffüllen"))?;
+        let (_, _, file, next) = st
+            .pool_writers
+            .get_mut(&handle)
+            .ok_or_else(|| jerr("Schreibvorgang unbekannt"))?;
+        let (n, block) = file.seal(&k, *next, data).map_err(jerr)?;
+        *next += 1;
+        to_js(&Block {
+            name: pool::slot_name(&k, n),
+            data: block,
+        })
+    })
+}
+
+#[wasm_bindgen]
+pub fn pool_write_commit(handle: u32, size: f64) -> R<JsValue> {
+    with(|st| {
+        let (level, path, file, _) = st
+            .pool_writers
+            .remove(&handle)
+            .ok_or_else(|| jerr("Schreibvorgang unbekannt"))?;
+        vault(st, level)?
+            .pool_commit(&path, file, size as u64)
+            .map_err(jerr)?;
+        change(st, level, vec![])
+    })
+}
+
+#[derive(Serialize)]
+struct PoolReadStart {
+    handle: u32,
+    names: Vec<String>,
+}
+
+#[wasm_bindgen]
+pub fn pool_read_begin(level: usize, path: &str) -> R<JsValue> {
+    with(|st| {
+        let k = pool_key(st).ok_or_else(|| jerr("Kein Auffüllen"))?;
+        let (file, size) = vault(st, level)?.pool_open(path).map_err(jerr)?;
+        let names = file.slots.iter().map(|&n| pool::slot_name(&k, n)).collect();
+        st.next_handle += 1;
+        let h = st.next_handle;
+        st.pool_readers.insert(h, (file, size));
+        to_js(&PoolReadStart { handle: h, names })
+    })
+}
+
+#[wasm_bindgen]
+pub fn pool_read_chunk(handle: u32, index: usize, data: &[u8]) -> R<Vec<u8>> {
+    with(|st| {
+        let k = pool_key(st).ok_or_else(|| jerr("Kein Auffüllen"))?;
+        let (file, size) = st
+            .pool_readers
+            .get(&handle)
+            .ok_or_else(|| jerr("Lesevorgang unbekannt"))?;
+        file.open(&k, index, data, *size).map_err(jerr)
+    })
+}
+
+/// Freies Kontingent in Byte, `null` wenn der Stick nicht aufgefüllt ist.
+#[wasm_bindgen]
+pub fn fs_free_bytes(level: usize) -> R<JsValue> {
+    with(|st| {
+        let v = vault(st, level)?;
+        Ok(match v.pool_total() {
+            Some(_) => JsValue::from((v.free_slots().len() * pool::BLOCK) as f64),
+            None => JsValue::NULL,
+        })
+    })
 }
 
 // ---------------------------------------------------------------- Stick
@@ -889,6 +1138,9 @@ pub fn stick_load(levels: JsValue) -> R<usize> {
         st.known.clear();
         st.sealers.clear();
         st.openers.clear();
+        st.pool_writers.clear();
+        st.pool_readers.clear();
+        st.rescue = None;
         st.gate = None;
         Ok(n)
     })
@@ -903,6 +1155,9 @@ pub fn stick_lock() {
         st.known.clear();
         st.sealers.clear();
         st.openers.clear();
+        st.pool_writers.clear();
+        st.pool_readers.clear();
+        st.rescue = None;
         // Auch das Start-Passwort vergessen: danach kommt wieder die Passwortabfrage.
         st.gate = None;
     })
@@ -1435,7 +1690,7 @@ pub fn stick_unlock(
         match res {
             LevelResult::Unlocked { master, secrets } => {
                 let idx = st.levels[level].index.clone();
-                st.vaults[level] = Some(VaultCore::open(header, master, &idx).map_err(jerr)?);
+                st.vaults[level] = Some(open_core(st, header, master, &idx)?);
                 // Niedrigere Ebenen gleich mit öffnen.
                 let ends = public_of(&base).map_err(jerr)?.level_ends();
                 for (j, &end) in ends.iter().enumerate().take(level) {
@@ -1448,7 +1703,7 @@ pub fn stick_unlock(
                         .unlock(SlotKind::Riddle, &combine_gated(gate.as_ref(), &refs))
                         .map_err(jerr)?;
                     let idx = st.levels[j].index.clone();
-                    st.vaults[j] = Some(VaultCore::open(h, m, &idx).map_err(jerr)?);
+                    st.vaults[j] = Some(open_core(st, h, m, &idx)?);
                 }
                 st.known = secrets;
                 to_js(&UnlockReply::Unlocked { real: true })
@@ -1516,9 +1771,12 @@ fn unlock_hidden_web(
         HiddenResult::Opened { areas, real } => {
             st.vaults = (0..st.levels.len()).map(|_| None).collect();
             for o in areas {
-                let core =
-                    VaultCore::open(headers[o.slot].clone(), o.master, &st.levels[o.slot].index)
-                        .map_err(jerr)?;
+                let core = open_core(
+                    st,
+                    headers[o.slot].clone(),
+                    o.master,
+                    &st.levels[o.slot].index,
+                )?;
                 st.vaults[o.slot] = Some(core);
             }
             UnlockReply::Unlocked { real }
@@ -1587,8 +1845,12 @@ pub fn open_decoy() -> R<Option<usize>> {
         let Some(o) = rv_riddle::hidden::open_decoy(&headers, gate.as_ref()).map_err(jerr)? else {
             return Ok(None);
         };
-        let core = VaultCore::open(headers[o.slot].clone(), o.master, &st.levels[o.slot].index)
-            .map_err(jerr)?;
+        let core = open_core(
+            st,
+            headers[o.slot].clone(),
+            o.master,
+            &st.levels[o.slot].index,
+        )?;
         st.vaults[o.slot] = Some(core);
         Ok(Some(o.slot))
     })
@@ -1621,7 +1883,7 @@ pub fn decoy_zip(
 
 /// Notfall-Code: öffnet alle Ebenen. `false` = falscher Code.
 #[wasm_bindgen]
-pub fn stick_unlock_recovery(code: &str) -> R<bool> {
+pub fn stick_unlock_recovery(code: &str, rescue: Option<Vec<u8>>) -> R<bool> {
     let code = RecoveryCode::parse(code)
         .map_err(|_| jerr("Der Notfall-Code ist ungültig (Tippfehler?)."))?;
     with(|st| {
@@ -1629,11 +1891,14 @@ pub fn stick_unlock_recovery(code: &str) -> R<bool> {
             .map_err(jerr)?
             .hidden
             .is_some();
+        st.rescue = rescue
+            .as_deref()
+            .and_then(|d| pool::open_rescue(code.secret(), d));
         let mut opened = Vec::new();
         for (k, l) in st.levels.iter().enumerate() {
             let h = header_of(st, k)?;
             match h.unlock(SlotKind::Recovery, code.secret()) {
-                Ok(m) => opened.push(Some(VaultCore::open(h, m, &l.index).map_err(jerr)?)),
+                Ok(m) => opened.push(Some(open_core(st, h, m, &l.index)?)),
                 // Verborgene Ebenen: Füllplätze lassen sich mit keinem Code öffnen.
                 Err(rv_core::Error::WrongKey) if hidden => opened.push(None),
                 Err(rv_core::Error::WrongKey) => return Ok(false),
@@ -1732,7 +1997,10 @@ struct Change {
 }
 
 fn change(st: &mut State, level: usize, drop_blobs: Vec<String>) -> R<JsValue> {
-    let index = vault(st, level)?.index_bin().map_err(jerr)?;
+    let mut index = vault(st, level)?.index_bin().map_err(jerr)?;
+    if let Some(k) = pool_key(st) {
+        index = pool::wrap_index(&k, &index);
+    }
     st.levels[level].index = index.clone();
     to_js(&Change { index, drop_blobs })
 }

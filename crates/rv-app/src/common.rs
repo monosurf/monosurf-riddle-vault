@@ -142,3 +142,10 @@ pub fn level_dir(root: &Path, level: usize) -> PathBuf {
 pub fn is_stick_root(dir: &Path) -> bool {
     vault_base(dir).join(rv_core::header::HEADER_FILE).is_file()
 }
+
+/// Abbruch-Wunsch für lange Aufgaben (Auffüllen, Auffrischen).
+pub static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn cancelled() -> bool {
+    CANCEL.load(std::sync::atomic::Ordering::SeqCst)
+}

@@ -2,6 +2,8 @@
 
 use crate::common::*;
 use rv_core::crypto::SecretKey;
+use rv_core::pool;
+use rv_core::vault::write_slot;
 use rv_core::{KdfParams, RecoveryCode, Vault};
 use rv_riddle::gate::{self, Manifest, MapView, VideoRef};
 use rv_riddle::{
@@ -10,6 +12,7 @@ use rv_riddle::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, Runtime};
 
 #[derive(Serialize)]
@@ -494,6 +497,9 @@ pub struct CreateReq {
     /// Scheintresor: öffnet, wenn nichts passt.
     #[serde(default)]
     pub decoy: Option<DecoyReq>,
+    /// Stick bis zu dieser Größe auffüllen (Byte, 0 = nicht auffüllen).
+    #[serde(default)]
+    pub fill_bytes: u64,
 }
 
 /// Inhalt des Scheintresors.
@@ -530,6 +536,43 @@ fn decoy_zip(d: &DecoyReq) -> CmdResult<Option<Vec<u8>>> {
         extra.push((file_name_of(p), data));
     }
     rv_riddle::decoy::pack(&d.doc_name, &d.doc_text, extra, &d.zip_password)
+}
+
+/// Anzahl der Blöcke für `fill_bytes` und wie viele davon der Scheintresor gleich braucht.
+fn pool_size(req: &CreateReq, zip: Option<&Vec<u8>>, areas: usize) -> CmdResult<(u32, u32)> {
+    if req.fill_bytes == 0 {
+        return Ok((0, 0));
+    }
+    let total = (req.fill_bytes / pool::SLOT_FILE_LEN as u64).min(1 << 17) as u32;
+    let mut need = zip.map_or(0, |z| pool::blocks_for(z.len() as u64));
+    for p in req.decoy.iter().flat_map(|d| &d.files) {
+        let len = std::fs::metadata(p)
+            .map_err(|e| format!("{p} kann nicht gelesen werden: {e}"))?
+            .len();
+        need += pool::blocks_for(len);
+    }
+    if (total as u64) < need as u64 + areas as u64 {
+        return Err(format!(
+            "Die gewählte Größe zum Auffüllen ist zu klein: mindestens {} MB.",
+            (need as u64 + areas as u64) * 4 + 4
+        ));
+    }
+    Ok((total, need))
+}
+
+/// Entfernt nach einem Abbruch die angelegten Tresor-Dateien (nur die selbst geschriebenen).
+fn remove_vaults(target: &Path, key: &SecretKey, total: u32) {
+    let data = level_dir(target, 0).join(rv_core::vault::DATA_DIR);
+    for n in 0..total {
+        let _ = std::fs::remove_file(data.join(pool::slot_name(key, n)));
+    }
+    let _ = std::fs::remove_dir(&data);
+    for k in 0..rv_riddle::hidden::SLOTS {
+        let dir = level_dir(target, k);
+        let _ = std::fs::remove_file(dir.join(rv_core::header::HEADER_FILE));
+        let _ = std::fs::remove_file(dir.join(rv_core::vault::INDEX_FILE));
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
 
 fn fill_decoy(v: &mut Vault, d: &DecoyReq, zip: Option<Vec<u8>>) -> CmdResult<()> {
@@ -1106,6 +1149,14 @@ pub fn create_stick_blocking<R: Runtime>(
         return Err("Mindestens eine Station ist nötig.".into());
     }
     emit(app, "Ordner anlegen", 0.02);
+    CANCEL.store(false, Ordering::SeqCst);
+    // Inhalt des Scheintresors und Größe zuerst prüfen, bevor etwas geschrieben wird.
+    let zip = match &req.decoy {
+        Some(d) => decoy_zip(d)?,
+        None => None,
+    };
+    let areas = req.levels.len().max(1) + usize::from(req.decoy.is_some());
+    let (pool_total, decoy_need) = pool_size(&req, zip.as_ref(), areas)?;
     let riddle_dir = target.join(RIDDLE_DIR);
     let intro_dir = target.join(INTRO_DIR);
     std::fs::create_dir_all(&riddle_dir).map_err(err)?;
@@ -1117,6 +1168,7 @@ pub fn create_stick_blocking<R: Runtime>(
     let mut manifest = Manifest {
         text: req.intro_text.clone(),
         shuffle_images: req.shuffle_images,
+        pool: pool_total,
         ..Manifest::default()
     };
     let specs = build_specs(&req.stations, &riddle_dir, &gate_key, &mut manifest, app)?;
@@ -1176,10 +1228,6 @@ pub fn create_stick_blocking<R: Runtime>(
             return Err("Versuchsanzahl muss zwischen 1 und 999 liegen.".into());
         }
     }
-    let zip = match &req.decoy {
-        Some(d) => decoy_zip(d)?,
-        None => None,
-    };
     let opts = BuildOptions {
         attempts: req.attempts,
         ..BuildOptions::default()
@@ -1195,12 +1243,62 @@ pub fn create_stick_blocking<R: Runtime>(
     .map_err(err)?;
     emit(app, "Tresor anlegen", 0.85);
     let data = level_dir(&target, 0).join(rv_core::vault::DATA_DIR);
-    let mut zip = zip;
+    let mut vaults = Vec::new();
     for (k, slot) in slots.into_iter().enumerate() {
         let dir = level_dir(&target, k);
         let rank = slot.rank;
-        let mut v =
-            Vault::create_shared(&dir, &data, slot.header, slot.master, rank).map_err(err)?;
+        let v = Vault::create_shared(&dir, &data, slot.header, slot.master, rank).map_err(err)?;
+        vaults.push((dir, rank, v));
+    }
+    if pool_total > 0 {
+        let key = pool::key_from_gate(&gate_key);
+        for n in 0..pool_total {
+            if cancelled() {
+                remove_vaults(&target, &key, pool_total);
+                return Err("Abgebrochen.".into());
+            }
+            let path = data.join(pool::slot_name(&key, n));
+            if let Err(e) = write_slot(&path, &pool::filler(&key, n)) {
+                remove_vaults(&target, &key, pool_total);
+                return Err(format!("Auffüllen fehlgeschlagen (Stick voll?): {e}"));
+            }
+            emit(
+                app,
+                &format!("Stick auffüllen ({} von {pool_total} Blöcken)", n + 1),
+                0.85 + 0.05 * (n + 1) as f64 / pool_total as f64,
+            );
+        }
+        // Der Notfall-Code funktioniert auch ohne Start-Passwort.
+        std::fs::write(
+            intro_dir.join(pool::RESCUE_FILE),
+            pool::seal_rescue(code.secret(), &key, pool_total),
+        )
+        .map_err(err)?;
+        // Jeder echte Bereich bekommt ein festes Kontingent; der Scheintresor zuerst seinen Inhalt.
+        let ranked: Vec<usize> = (0..vaults.len())
+            .filter(|&i| vaults[i].1.is_some())
+            .collect();
+        let need: Vec<u32> = ranked
+            .iter()
+            .map(|&i| {
+                if vaults[i].1 == Some(0) {
+                    decoy_need
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let quotas = pool::distribute(pool_total, &need).map_err(err)?;
+        for (i, (_, _, v)) in vaults.iter_mut().enumerate() {
+            let own = ranked
+                .iter()
+                .position(|&r| r == i)
+                .map_or(&[][..], |p| &quotas[p]);
+            v.make_pooled(key.clone(), pool_total, own).map_err(err)?;
+        }
+    }
+    let mut zip = zip;
+    for (dir, rank, mut v) in vaults {
         if let (Some(0), Some(d)) = (rank, &req.decoy) {
             fill_decoy(&mut v, d, zip.take())?;
         }
@@ -1258,6 +1356,124 @@ mod tests {
         img.save(path).unwrap();
     }
 
+    /// Aufgefüllt: gleich große Blöcke, Scheintresor und Ebene haben getrennte Kontingente,
+    /// Auffrischen ändert alle Blöcke, ohne Inhalt zu verlieren.
+    #[test]
+    fn filled_stick() {
+        let app = tauri::test::mock_app();
+        let tmp = tempfile::tempdir().unwrap();
+        let stick = tmp.path().join("stick");
+        std::fs::create_dir_all(&stick).unwrap();
+        let req = CreateReq {
+            target: stick.display().to_string(),
+            title: String::new(),
+            intro_text: String::new(),
+            video: None,
+            videos: vec![],
+            shuffle_images: false,
+            fill_bytes: 6 * pool::SLOT_FILE_LEN as u64,
+            password: "pw".into(),
+            stations: vec![StationReq::Choice {
+                text: "Welche?".into(),
+                options: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                solution: vec![1],
+                hidden: false,
+                hint: String::new(),
+            }],
+            attempts: None,
+            levels: vec![],
+            decoy: Some(DecoyReq {
+                zip_password: "zippw".into(),
+                doc_text: "x".into(),
+                ..DecoyReq::default()
+            }),
+        };
+        let code = create_stick_blocking(app.handle(), req)
+            .unwrap()
+            .recovery_code;
+
+        let data = level_dir(&stick, 0).join(rv_core::vault::DATA_DIR);
+        let blocks = || -> Vec<(String, Vec<u8>)> {
+            let mut v: Vec<_> = std::fs::read_dir(&data)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (
+                        e.file_name().to_string_lossy().to_string(),
+                        std::fs::read(e.path()).unwrap(),
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let before = blocks();
+        assert_eq!(before.len(), 6);
+        assert!(before.iter().all(|b| b.1.len() == pool::SLOT_FILE_LEN));
+
+        let m = std::fs::read(stick.join(INTRO_DIR).join(gate::MANIFEST_FILE)).unwrap();
+        let headers: Vec<Header> = (0..rv_riddle::hidden::SLOTS)
+            .map(|k| Header::load(&level_dir(&stick, k)).unwrap())
+            .collect();
+        let gp = public_of(&headers[0]).unwrap().gate.unwrap();
+        let gk = gate::gate_key(&gp, "pw").unwrap();
+        assert_eq!(gate::open_manifest(&gk, &m).unwrap().pool, 6);
+        let key = pool::key_from_gate(&gk);
+        let mut areas = open_all(&headers, &[Input::Choice(vec![1])], &gk).unwrap();
+        areas.extend(rv_riddle::hidden::open_decoy(&headers, Some(&gk)).unwrap());
+        let mut level: Vec<Vault> = Vec::new();
+        for o in areas {
+            level.push(
+                Vault::open_pooled(
+                    &level_dir(&stick, o.slot),
+                    &data,
+                    headers[o.slot].clone(),
+                    o.master,
+                    Some(key.clone()),
+                )
+                .unwrap(),
+            );
+        }
+        level.sort_by_key(|v| v.rank());
+        let [decoy, real] = &mut level[..] else {
+            panic!("Scheintresor und Ebene erwartet");
+        };
+        // 1 Block ZIP, der Rest (5) wird geteilt.
+        let d = decoy.free_slots().len();
+        let r = real.free_slots().len();
+        assert_eq!(d + r, 5);
+        assert!(r >= 2 && d >= 2);
+        let big = vec![7u8; (r - 1) * pool::BLOCK + 5];
+        real.write_bytes("/gross.bin", &big).unwrap();
+        assert!(matches!(
+            real.write_bytes("/zuviel.bin", b"x"),
+            Err(rv_core::Error::NoSpace)
+        ));
+        // Der Scheintresor kann sein Kontingent füllen, ohne die Ebene zu treffen.
+        decoy
+            .write_bytes("/voll.bin", &vec![1u8; d * pool::BLOCK])
+            .unwrap();
+        assert_eq!(real.read_bytes("/gross.bin").unwrap(), big);
+        assert_eq!(blocks().len(), 6);
+
+        // Notfall-Code ohne Start-Passwort findet den Pool-Schlüssel.
+        let rescue = std::fs::read(stick.join(INTRO_DIR).join(pool::RESCUE_FILE)).unwrap();
+        let code = rv_core::RecoveryCode::parse(&code).unwrap();
+        let (k2, total) = pool::open_rescue(code.secret(), &rescue).unwrap();
+        assert_eq!((k2.as_bytes(), total), (key.as_bytes(), 6));
+
+        let before = blocks();
+        for (name, data_) in &before {
+            let n = (0..6).find(|&n| &pool::slot_name(&key, n) == name).unwrap();
+            std::fs::write(data.join(name), pool::rewrap(&key, n, data_).unwrap()).unwrap();
+        }
+        assert!(blocks().iter().zip(&before).all(|(a, b)| a.1 != b.1));
+        assert_eq!(real.read_bytes("/gross.bin").unwrap(), big);
+        real.remove("/gross.bin").unwrap();
+        assert_eq!(real.free_bytes().unwrap(), (r * pool::BLOCK) as u64);
+        assert_eq!(blocks().len(), 6);
+    }
+
     /// Zuordnen (Bild/Wort mit Ablenkern, Wort zu Ort), Melodie und Rhythmus
     #[test]
     fn match_melody_rhythm_stick() {
@@ -1286,6 +1502,7 @@ mod tests {
             video: None,
             videos: vec![],
             shuffle_images: false,
+            fill_bytes: 0,
             password: "pw".into(),
             stations: vec![
                 StationReq::Match {
@@ -1399,6 +1616,7 @@ mod tests {
             video: Some(src.join("intro.mp4").display().to_string()),
             videos: vec![src.join("teil2.webm").display().to_string()],
             shuffle_images: true,
+            fill_bytes: 0,
             password: "Leuchtturm".into(),
             stations: vec![
                 StationReq::ImageSequence {
@@ -1577,6 +1795,7 @@ mod tests {
             video: None,
             videos: vec![],
             shuffle_images: false,
+            fill_bytes: 0,
             password: String::new(),
             stations: vec![StationReq::Question {
                 text: "?".into(),
