@@ -261,6 +261,7 @@ const C = {
   previews: {},     // Pfad -> Data-URL
   result: null, creating: false, progress: { step: "", pct: 0 }, error: null, limitOn: false, limitMax: 5,
   shuffle: true,   // Bilder auf dem Stick bei jedem Start mischen
+  optNeed: null,   // so viele Kann-Stationen müssen stimmen (null = alle bis auf eine)
   fillOn: false, fillGb: 4, // Stick mit gleich aussehenden Blöcken auffüllen
   levelsOn: false, // Stationen in Ebenen aufteilen; st.newLevel markiert den Beginn einer Ebene
   decoy: { on: false, zipPassword: "", zipName: "Privat", template: "konten", docName: "", docText: null, zipFiles: [], files: [] },
@@ -364,6 +365,8 @@ const GLOSSARY = [
   [/Notfall-Code[a-z]*/, "Ein langer Code, der den Stick ohne Rätsel öffnet. Ausdrucken und getrennt vom Stick aufbewahren."],
   [/Start-Passwort[a-z]*/, "Wird abgefragt, bevor Video, Bilder und Fragen erscheinen. Darf leer bleiben."],
   [/Ebenen?(?![a-zäöü])/, "Stufen im Rätsel. Wer mehr Stationen richtig löst, sieht mehr Dateien."],
+  [/Kann-Station[a-z]*/, "Diese Station darf falsch oder leer sein, solange genug andere Kann-Stationen stimmen."],
+  [/Pflicht-Station[a-z]*/, "Diese Station muss stimmen. Alle Stationen ohne Haken bei „Kann-Station“ sind Pflicht."],
   [/Stationen?(?![a-zäöü])/, "Eine einzelne Aufgabe im Rätsel, zum Beispiel eine Frage oder ein Bild."],
   [/Stick auffüllen|[Aa]uffüllen|Auffüllens/, "Der Stick wird mit unlesbaren Blöcken vollgeschrieben. So sieht niemand, wie viele Daten wirklich darauf sind."],
   [/Rauschen/, "Beim Sperren werden ein paar zufällige Blöcke neu geschrieben, damit nicht nur deine Änderungen auffallen."],
@@ -450,6 +453,7 @@ function maxStep() {
   if (!(C.target && C.targetInfo && !C.targetInfo.has_vault)) return 0;
   if (!introValid()) return 1;
   if (!(C.stations.length && C.stations.every(stationValid))) return 2;
+  if (optionalProblem()) return 2;
   if (decoyProblem()) return 3;
   return 5;
 }
@@ -627,7 +631,9 @@ async function stationEditor(st, idx) {
   const move = (d) => { const j = idx + d; if (j < 0 || j >= C.stations.length) return; [C.stations[idx], C.stations[j]] = [C.stations[j], C.stations[idx]]; rerender(); };
   const lvl = levelEnds().length ? ` · Ebene ${levelOf(idx) + 1}` : "";
   const head = (title) => h("div", { class: "head" }, h("h3", {}, `Station ${idx + 1}: ${title}`, h("span", { class: "muted small" }, lvl)),
-    h("div", { class: "row" }, h("button", { onclick: () => move(-1), title: "nach oben" }, "↑"), h("button", { onclick: () => move(1), title: "nach unten" }, "↓"), remove));
+    h("div", { class: "row" },
+      h("label", { class: "check small", style: "margin:0" }, h("input", { type: "checkbox", checked: !!st.optional, onchange: (e) => { st.optional = e.target.checked; rerender(); } }), "Kann-Station (darf falsch sein)"),
+      h("button", { onclick: () => move(-1), title: "nach oben" }, "↑"), h("button", { onclick: () => move(1), title: "nach unten" }, "↓"), remove));
   const hint = [h("label", {}, "Hinweis (optional, wird angezeigt)"),
     h("input", { type: "text", value: st.hint, oninput: (e) => st.hint = e.target.value })];
   if (st.type === "match") return matchEditor(st, idx, head, hint, rerender);
@@ -937,6 +943,42 @@ function bubbles(items) {
     h("span", { class: "bubble " + (sign === "+" ? "plus" : "minus") }, (sign === "+" ? "▲ " : "▼ ") + text)));
 }
 
+// Kann-Stationen: Indizes, wie viele stimmen müssen, wie viele falsch sein dürfen.
+const MAX_OPTIONAL = 6;
+function optionalInfo() {
+  const list = C.stations.map((st, i) => (st.optional ? i : -1)).filter((i) => i >= 0);
+  const n = list.length, need = n < 2 ? n : Math.min(Math.max(1, C.optNeed || n - 1), n - 1);
+  return { list, n, need, miss: n - need };
+}
+const optionalReq = () => { const o = optionalInfo(); return o.n >= 2 ? { optional: o.list, miss: o.miss } : { optional: [], miss: 0 }; };
+// Verlangt jede Ebene etwas Zusätzliches? (gleiche Regel wie beim Schreiben)
+function optionalProblem() {
+  const o = optionalInfo();
+  if (o.n === 1) return "Nur eine Kann-Station: Markiere mindestens zwei oder nimm den Haken wieder weg.";
+  if (o.n > MAX_OPTIONAL) return `Höchstens ${MAX_OPTIONAL} Kann-Stationen.`;
+  const ends = levelEnds().length ? levelEnds() : [C.stations.length];
+  let before = 0;
+  for (const [k, end] of ends.entries()) {
+    const m = o.list.filter((i) => i < end).length, needed = end - m + Math.max(0, m - o.miss);
+    if (needed <= before) return `${ends.length > 1 ? `Ebene ${k + 1}` : "Das Rätsel"} verlangt durch die Kann-Stationen nichts Zusätzliches: Setze dort eine Pflicht-Station.`;
+    before = needed;
+  }
+  return null;
+}
+function optionalPanel() {
+  const o = optionalInfo();
+  if (!o.n) return null;
+  const problem = optionalProblem();
+  return h("div", { class: "panel", style: "background:var(--panel2)" },
+    h("h3", {}, "Kann-Stationen"),
+    o.n >= 2 ? h("div", { class: "row" }, h("span", {}, "Davon müssen stimmen:"),
+      h("select", { style: "width:auto", onchange: (e) => { C.optNeed = Number(e.target.value); renderCreator(); } },
+        Array.from({ length: o.n - 1 }, (_, i) => i + 1).map((k) => h("option", { value: k, selected: k === o.need }, `${k} von ${o.n}`)))) : null,
+    problem ? msg("warn", problem) : null,
+    o.n >= 2 ? bubbles([["+", "Du kommst auch hinein, wenn du dich bei einer Kann-Station vertust."],
+      ["-", "Ein Angreifer muss weniger Stationen treffen: Es zählen nur die Pflicht-Stationen und die schwächsten Kann-Stationen."]]) : null);
+}
+
 // Auswahlfrage ohne leere Felder (die zählen nicht und werden nicht gespeichert).
 function choiceFilled(st) {
   const keep = st.options.map((o, i) => i).filter((i) => st.options[i].trim());
@@ -975,7 +1017,7 @@ async function viewStations() {
   const ends = levelEnds();
   const add = (st) => { C.stations.push(Object.assign({ hint: "" }, st)); renderCreator(); };
   const stationsOk = C.stations.length > 0 && C.stations.every(stationValid);
-  const allValid = stationsOk;
+  const allValid = stationsOk && !optionalProblem();
   return h("div", {},
     h("div", { class: "panel" },
       h("h2", {}, "Stationen"),
@@ -999,6 +1041,7 @@ async function viewStations() {
         : "Setze zwischen den Stationen einen Haken bei „Hier eine neue Ebene beginnen“.") : null,
       C.levelsOn ? bubbles([["-", "Jede Ebene ist nur so stark wie ihre eigenen Stationen. Eine Ebene mit einer einzigen Frage ist schnell geknackt."],
         ["+", "Die wichtigsten Daten gehören in die oberste Ebene: Dort zählen alle Stationen zusammen."]]) : null,
+      optionalPanel(),
       stationJumpBar()),
     editors,
     !stationsOk && C.stations.length ? h("div", { class: "msg warn" }, "Noch unvollständig: ",
@@ -1628,14 +1671,16 @@ function meter(bits, rating) {
 
 async function viewStrength() {
   const ends = levelEnds();
-  const s = await invoke("strength", { stations: C.stations.map(toReq), levels: ends.length ? ends : null, password: C.password });
+  const s = await invoke("strength", { stations: C.stations.map(toReq), levels: ends.length ? ends : null, password: C.password, optional: optionalReq().optional, optionalMiss: optionalReq().miss });
   const problems = await stationProblems();
-  const labels = C.stations.map((st, i) => `Station ${i + 1}: ${st.type === "question" ? "Frage" : stationTitle(st)}`);
+  const oi = optionalInfo();
+  const labels = C.stations.map((st, i) => `Station ${i + 1}: ${st.type === "question" ? "Frage" : stationTitle(st)}${oi.n >= 2 && st.optional ? " (Kann-Station)" : ""}`);
   return h("div", { class: "panel" },
     h("h2", {}, "Wie sicher ist das Rätsel?"),
     problemsBox(problems),
     h("p", { class: "muted" }, "Grobe Schätzung. Wer den Stick kopiert, kann am PC beliebig oft raten. Jeder Versuch kostet etwa eine Sekunde; 60 Bit entsprechen Milliarden Jahren Rechenzeit."),
     ends.length ? h("p", { class: "small" }, "Ganzes Rätsel (oberste Ebene):") : null,
+    oi.n >= 2 ? h("p", { class: "small" }, `Mit Kann-Stationen (${oi.need} von ${oi.n}) gerechnet: Es zählen die Pflicht-Stationen und nur die schwächsten Kann-Stationen, die reichen.`) : null,
     h("h3", {}, "Gegen Fremde"), meter(s.strangers_bits, s.strangers_rating),
     h("h3", { style: "margin-top:14px" }, "Gegen Leute, die dich gut kennen"), meter(s.acquaintances_bits, s.acquaintances_rating),
     s.acquaintances_bits < 50 ? msg("warn", "Gegen Bekannte ist das Rätsel eher schwach. Mehr Stationen oder Bild-Stationen mit vielen Bildern helfen am meisten.") : null,
@@ -1750,7 +1795,7 @@ async function viewWrite() {
         try {
           C.result = await invoke("create_stick", { req: {
             target: C.target, title: C.title, intro_text: C.introText, video: null, videos: C.videos, password: C.password, stations: C.stations.map(toReq),
-            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds(), shuffle_images: C.shuffle, decoy: decoyReq(), fill_bytes: fillBytes() } });
+            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds(), optional: optionalReq().optional, optional_miss: optionalReq().miss, shuffle_images: C.shuffle, decoy: decoyReq(), fill_bytes: fillBytes() } });
         } catch (e) { C.error = errText(e); }
         C.creating = false; renderCreator();
       } }, "Stick jetzt schreiben")));
@@ -1805,6 +1850,7 @@ async function loadStickContent() {
   renderStick();
   const view = await invoke("stick_riddle").catch((e) => { S.error = errText(e); return { stations: [], levels: [0] }; });
   S.stations = view.stations; S.levels = view.levels; S.hidden = !!view.hidden;
+  S.optional = view.optional || []; S.optNeed = view.optional_need || 0;
   // Bei jedem Start neue Reihenfolge der Bilder (falls beim Erstellen gewählt).
   S.order = S.stations.map((st) => {
     if (st.type === "match") { const o = st.right.map((_, i) => i); for (let i = o.length - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; } return o; }
@@ -1989,26 +2035,37 @@ async function viewRiddle() {
     body = h("div", {}, h("h2", {}, st.text), ta, chips,
       h("p", { class: "muted small", style: "margin-top:8px" }, "Kurze Antworten funktionieren am besten."));
   }
-  const nextBtn = h("button", { class: "primary", disabled: !answered(st, inp) || S.busy, onclick: () => last ? doUnlock() : (S.cur++, renderStick()) },
+  const next = () => last ? doUnlock() : (S.cur++, renderStick());
+  const nextBtn = h("button", { class: "primary", disabled: !answered(st, inp) || S.busy, onclick: next },
     last ? (multi ? `Ebene ${S.level + 1} entsperren` : "Entsperren") : "Weiter →");
+  const opt = S.optional.includes(S.cur);
   return h("div", { class: "wrap" },
     h("div", { class: "dots" }, S.stations.slice(from, to).map((_, i) => h("i", { class: from + i <= S.cur ? "on" : "" }))),
     h("div", { class: "panel" },
       h("div", { class: "muted small" }, (multi ? `Ebene ${S.level + 1} von ${S.levels.length} · ` : "") + `Station ${S.cur - from + 1} von ${to - from}`),
+      opt ? h("p", { class: "msg warn" }, `Kann-Station: Von den ${S.optional.length} Kann-Stationen müssen ${S.optNeed} stimmen. Weißt du diese nicht, überspringe sie.`) : null,
       st.hint ? h("p", { class: "muted" }, "Hinweis: " + st.hint) : null,
       body),
     S.busy ? h("div", { class: "panel" }, h("p", { id: "ustep" }, "Prüfe das Rätsel …"), h("div", { class: "progress" }, h("div", { id: "ubar", style: "width:5%" }))) : null,
     S.unlockMsg ? S.unlockMsg : null,
     h("div", { class: "row spread" },
       h("button", { disabled: S.busy, onclick: () => { if (S.cur > from) S.cur--; else S.phase = S.open.some(Boolean) ? "files" : "intro"; S.unlockMsg = null; renderStick(); } }, "← Zurück"),
-      nextBtn));
+      h("div", { class: "row" },
+        opt ? h("button", { disabled: S.busy, onclick: () => { const inp2 = S.inputs[S.cur];
+          // Halbe Antworten verwerfen, damit „übersprungen“ eindeutig ist
+          if ("text" in inp2) inp2.text = ""; if (inp2.selection) inp2.selection.length = 0; if (inp2.marks) inp2.marks.length = 0;
+          if ("point" in inp2) inp2.point = null; if (inp2.pairs) inp2.pairs.fill(null); if (inp2.points) inp2.points.fill(null);
+          next(); } }, "Überspringen") : null,
+        nextBtn)));
 }
 
 async function doUnlock() {
   S.busy = true; S.unlockMsg = null; renderStick();
   try {
     const [from, to] = levelRange();
-    const inputs = S.inputs.slice(from, to).map((i) =>
+    const inputs = S.inputs.slice(from, to).map((i, k) =>
+      // Übersprungene Kann-Station: leere Antwort
+      S.optional.includes(from + k) && !answered(S.stations[from + k], i) ? { type: "question", text: "" } :
       i.type === "image_point" ? { type: i.type, x: i.point.x, y: i.point.y } :
       i.type === "geo_point" ? { type: i.type, lat: i.point.lat, lon: i.point.lon } :
       i.type === "places" ? { type: "places", marks: i.marks } :

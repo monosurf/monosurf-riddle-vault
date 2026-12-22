@@ -1329,3 +1329,81 @@ fn decoy_zip_needs_password() {
     assert!(!z.windows(13).any(|w| w == b"streng geheim"));
     assert!(rv_riddle::decoy::make_zip(&[], "").is_err());
 }
+
+#[test]
+fn optional_stations_need_k_of_n() {
+    use rv_riddle::hidden::*;
+    let t = Thesaurus::from_text(THES);
+    let q = |right: usize| StationSpec {
+        kind: StationKind::Choice {
+            count: 8,
+            pick: 1,
+            options: vec![],
+            hidden: false,
+        },
+        hint: String::new(),
+        solution: Solution::Choice(vec![right]),
+    };
+    let specs = vec![q(1), q(2), q(3), q(4)];
+    // Station 1 ist Pflicht, von 2–4 darf eine falsch sein.
+    let build = |levels: &[usize]| {
+        build_hidden_optional(
+            &specs,
+            levels,
+            &[1, 2, 3],
+            1,
+            true,
+            b"notfall",
+            BuildOptions::for_tests(),
+            None,
+        )
+    };
+    let built = build(&[2, 4]).unwrap();
+    let headers: Vec<Header> = built.iter().map(|b| b.header.clone()).collect();
+    let run = |answers: [Option<usize>; 4]| {
+        let inputs: Vec<Input> = answers
+            .iter()
+            .map(|a| match a {
+                Some(x) => Input::Choice(vec![*x]),
+                // Übersprungen
+                None => Input::Question(String::new()),
+            })
+            .collect();
+        let r = unlock_hidden(
+            &headers,
+            &inputs,
+            &t,
+            None,
+            false,
+            &mut |_, _| {},
+            &mut || true,
+        )
+        .unwrap();
+        let HiddenResult::Opened { areas, .. } = r else {
+            panic!("es muss etwas aufgehen")
+        };
+        areas
+            .iter()
+            .map(|o| built[o.slot].rank.unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run([Some(1), Some(2), Some(3), Some(4)]), vec![2, 1]);
+    assert_eq!(run([Some(1), Some(0), Some(3), Some(4)]), vec![2, 1]);
+    assert_eq!(run([Some(1), Some(2), None, Some(4)]), vec![2, 1]);
+    assert_eq!(run([Some(1), Some(2), Some(0), Some(0)]), vec![1]);
+    assert_eq!(run([Some(1), None, None, None]), vec![1]);
+    // Pflicht-Station falsch: nichts hilft
+    assert_eq!(run([Some(0), Some(2), Some(3), Some(4)]), vec![0]);
+    // Eine Ebene nur aus Kann-Stationen, die alle fehlen dürfen, wird abgelehnt
+    assert!(build_hidden_optional(
+        &specs,
+        &[1, 4],
+        &[0, 1],
+        1,
+        true,
+        b"x",
+        BuildOptions::for_tests(),
+        None
+    )
+    .is_err());
+}

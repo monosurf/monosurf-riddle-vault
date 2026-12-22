@@ -356,7 +356,7 @@
     test_answer: ({ mode, words, keys, text, caseSensitive }) => call("test_answer", [mode, words, keys, text, !!caseSensitive]),
     analyze_answer: ({ text }) => call("analyze_answer", [text]),
     check_stations: ({ stations }) => call("check_stations", [stations.map(stripStation)]),
-    strength: ({ stations, levels, password }) => call("strength", [stations.map(stripStation), levels || null, password == null ? null : password]),
+    strength: ({ stations, levels, password, optional, optionalMiss }) => call("strength", [stations.map(stripStation), levels || null, password == null ? null : password, optional || null, optionalMiss || 0]),
 
     async create_stick({ req }) {
       const target = lookup(req.target);
@@ -435,7 +435,7 @@
         if (pool_total < decoy_need + areas) throw `Die gewählte Größe zum Auffüllen ist zu klein: mindestens ${(decoy_need + areas) * 4 + 4} MB.`;
       }
       cancelled = false;
-      const r = await call("build_vaults", [{ stations, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images, decoy: !!req.decoy, pool_total, decoy_need }]);
+      const r = await call("build_vaults", [{ stations, optional: req.optional || [], optional_miss: req.optional_miss || 0, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images, decoy: !!req.decoy, pool_total, decoy_need }]);
       p("Tresor anlegen", 0.85);
       for (const d of r.dirs) await dirAt(target, d);
       for (const f of r.files) await writePath(target, f.path, f.data);

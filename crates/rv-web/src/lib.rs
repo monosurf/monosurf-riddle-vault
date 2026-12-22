@@ -11,11 +11,11 @@ use rv_core::vault::{BlobOpener, BlobSealer, PoolFile, VaultCore};
 use rv_core::{EntryKind, Header, KdfParams, RecoveryCode, SlotKind};
 use rv_riddle::attempts::{self, AttemptState, Counter};
 use rv_riddle::gate::{self, GatePublic, Manifest, MapView, VideoRef};
-use rv_riddle::hidden::{build_hidden, unlock_hidden, HiddenResult};
+use rv_riddle::hidden::{build_hidden_optional, unlock_hidden, HiddenResult};
 use rv_riddle::{
-    answer_would_match, combine_gated, estimate_levels, estimate_strength, public_of,
-    question_keys, unlock_level_gated, AnswerMode, AttemptPolicy, BuildOptions, Input, LevelResult,
-    Solution, StationKind, StationSpec, Thesaurus,
+    answer_would_match, combine_gated, estimate_strength, public_of, question_keys,
+    unlock_level_gated, AnswerMode, AttemptPolicy, BuildOptions, Input, LevelResult, Solution,
+    StationKind, StationSpec, Thesaurus,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -545,7 +545,13 @@ pub fn check_stations(stations: JsValue) -> R<JsValue> {
 }
 
 #[wasm_bindgen]
-pub fn strength(stations: JsValue, levels: JsValue, password: Option<String>) -> R<JsValue> {
+pub fn strength(
+    stations: JsValue,
+    levels: JsValue,
+    password: Option<String>,
+    optional: JsValue,
+    miss: Option<usize>,
+) -> R<JsValue> {
     let stations: Vec<StationReq> = from_js(stations)?;
     let levels: Option<Vec<usize>> = from_js(levels).unwrap_or(None);
     let kinds: Vec<StationKind> = stations.iter().map(|s| s.kind()).collect();
@@ -555,23 +561,35 @@ pub fn strength(stations: JsValue, levels: JsValue, password: Option<String>) ->
     let ends = levels
         .filter(|l| !l.is_empty())
         .unwrap_or_else(|| vec![kinds.len()]);
-    let la = estimate_levels(&kinds, &answers, &ends, 14.0);
-    let lb = estimate_levels(&kinds, &answers, &ends, 7.0);
+    let opt: Vec<usize> = from_js::<Option<Vec<usize>>>(optional)
+        .unwrap_or(None)
+        .unwrap_or_default();
+    let miss = miss.unwrap_or(0);
+    let mut start = 0;
+    let levels = ends
+        .iter()
+        .map(|&end| {
+            let r = start..end;
+            start = end;
+            let x = rv_riddle::optional_bits(&a.per_station, r.clone(), &opt, miss);
+            let y = rv_riddle::optional_bits(&b.per_station, r, &opt, miss);
+            LevelStrength {
+                strangers_bits: x,
+                strangers_rating: rv_riddle::rating(x),
+                acquaintances_bits: y,
+                acquaintances_rating: rv_riddle::rating(y),
+            }
+        })
+        .collect();
+    let all = 0..a.per_station.len();
+    let strangers = rv_riddle::optional_bits(&a.per_station, all.clone(), &opt, miss);
+    let known = rv_riddle::optional_bits(&b.per_station, all, &opt, miss);
     to_js(&StrengthInfo {
-        levels: la
-            .into_iter()
-            .zip(lb)
-            .map(|(x, y)| LevelStrength {
-                strangers_bits: x.total_bits,
-                strangers_rating: x.rating,
-                acquaintances_bits: y.total_bits,
-                acquaintances_rating: y.rating,
-            })
-            .collect(),
-        strangers_bits: a.total_bits,
-        strangers_rating: a.rating,
-        acquaintances_bits: b.total_bits,
-        acquaintances_rating: b.rating,
+        levels,
+        strangers_bits: strangers,
+        strangers_rating: rv_riddle::rating(strangers),
+        acquaintances_bits: known,
+        acquaintances_rating: rv_riddle::rating(known),
         per_station: a.per_station,
         password_bits: gate::password_bits(password.as_deref().unwrap_or("")),
     })
@@ -595,6 +613,11 @@ struct BuildReq {
     attempts: Option<AttemptPolicy>,
     #[serde(default)]
     levels: Vec<usize>,
+    /// Kann-Stationen (Indizes) und wie viele davon falsch sein dürfen.
+    #[serde(default)]
+    optional: Vec<usize>,
+    #[serde(default)]
+    optional_miss: usize,
     /// Scheintresor anlegen (Inhalt schreibt die Browser-Seite danach).
     #[serde(default)]
     decoy: bool,
@@ -842,9 +865,11 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         attempts: req.attempts,
         ..BuildOptions::default()
     };
-    let slots = build_hidden(
+    let slots = build_hidden_optional(
         &specs,
         &ends,
+        &req.optional,
+        req.optional_miss,
         req.decoy,
         code.secret(),
         opts,
@@ -1350,6 +1375,9 @@ struct RiddleView {
     levels: Vec<usize>,
     shuffle: bool,
     hidden: bool,
+    /// Kann-Stationen und wie viele davon stimmen müssen
+    optional: Vec<usize>,
+    optional_need: usize,
 }
 
 /// Öffentliche Rätseldaten. Bilder als Dateinamen in `riddle/` (die Browser-Seite lädt sie).
@@ -1503,6 +1531,16 @@ pub fn stick_riddle() -> R<JsValue> {
             shuffle: m.is_some_and(|m| m.shuffle_images),
             levels: public.level_ends(),
             hidden: public.hidden.is_some(),
+            optional: public
+                .hidden
+                .as_ref()
+                .and_then(|h| h.optional.as_ref())
+                .map_or(vec![], |o| o.stations.clone()),
+            optional_need: public
+                .hidden
+                .as_ref()
+                .and_then(|h| h.optional.as_ref())
+                .map_or(0, |o| o.stations.len().saturating_sub(o.miss)),
         })
     })
 }

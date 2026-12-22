@@ -7,8 +7,8 @@ use rv_core::vault::write_slot;
 use rv_core::{KdfParams, RecoveryCode, Vault};
 use rv_riddle::gate::{self, Manifest, MapView, VideoRef};
 use rv_riddle::{
-    answer_would_match, estimate_levels, estimate_strength, geo_cell_for, question_keys,
-    AnswerMode, BuildOptions, Solution, StationKind, StationSpec,
+    answer_would_match, estimate_strength, geo_cell_for, question_keys, AnswerMode, BuildOptions,
+    Solution, StationKind, StationSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -436,6 +436,8 @@ pub fn strength(
     stations: Vec<StationReq>,
     levels: Option<Vec<usize>>,
     password: Option<String>,
+    optional: Option<Vec<usize>>,
+    optional_miss: Option<usize>,
 ) -> StrengthInfo {
     let kinds: Vec<StationKind> = stations.iter().map(|s| s.kind_for_estimate()).collect();
     let answers: Vec<usize> = stations
@@ -450,24 +452,37 @@ pub fn strength(
     let ends = levels
         .filter(|l| !l.is_empty())
         .unwrap_or_else(|| vec![kinds.len()]);
-    let la = estimate_levels(&kinds, &answers, &ends, 14.0);
-    let lb = estimate_levels(&kinds, &answers, &ends, 7.0);
-    let levels = la
+    let (opt, miss) = (optional.unwrap_or_default(), optional_miss.unwrap_or(0));
+    let mut start = 0;
+    let level_bits: Vec<(f64, f64)> = ends
+        .iter()
+        .map(|&end| {
+            let r = start..end;
+            start = end;
+            (
+                rv_riddle::optional_bits(&a.per_station, r.clone(), &opt, miss),
+                rv_riddle::optional_bits(&b.per_station, r, &opt, miss),
+            )
+        })
+        .collect();
+    let all = 0..a.per_station.len();
+    let strangers = rv_riddle::optional_bits(&a.per_station, all.clone(), &opt, miss);
+    let known = rv_riddle::optional_bits(&b.per_station, all, &opt, miss);
+    let levels = level_bits
         .into_iter()
-        .zip(lb)
         .map(|(x, y)| LevelStrength {
-            strangers_bits: x.total_bits,
-            strangers_rating: x.rating,
-            acquaintances_bits: y.total_bits,
-            acquaintances_rating: y.rating,
+            strangers_bits: x,
+            strangers_rating: rv_riddle::rating(x),
+            acquaintances_bits: y,
+            acquaintances_rating: rv_riddle::rating(y),
         })
         .collect();
     StrengthInfo {
         levels,
-        strangers_bits: a.total_bits,
-        strangers_rating: a.rating,
-        acquaintances_bits: b.total_bits,
-        acquaintances_rating: b.rating,
+        strangers_bits: strangers,
+        strangers_rating: rv_riddle::rating(strangers),
+        acquaintances_bits: known,
+        acquaintances_rating: rv_riddle::rating(known),
         per_station: a.per_station,
         password_bits: gate::password_bits(password.as_deref().unwrap_or("")),
     }
@@ -494,6 +509,11 @@ pub struct CreateReq {
     /// Ebenen: Ende (exklusiv) der Stationen je Ebene. Leer = eine Ebene.
     #[serde(default)]
     pub levels: Vec<usize>,
+    /// Kann-Stationen (Indizes) und wie viele davon falsch sein dürfen.
+    #[serde(default)]
+    pub optional: Vec<usize>,
+    #[serde(default)]
+    pub optional_miss: usize,
     /// Scheintresor: öffnet, wenn nichts passt.
     #[serde(default)]
     pub decoy: Option<DecoyReq>,
@@ -1232,9 +1252,11 @@ pub fn create_stick_blocking<R: Runtime>(
         attempts: req.attempts,
         ..BuildOptions::default()
     };
-    let slots = rv_riddle::hidden::build_hidden(
+    let slots = rv_riddle::hidden::build_hidden_optional(
         &specs,
         &ends,
+        &req.optional,
+        req.optional_miss,
         req.decoy.is_some(),
         code.secret(),
         opts,
@@ -1372,6 +1394,8 @@ mod tests {
             videos: vec![],
             shuffle_images: false,
             fill_bytes: 6 * pool::SLOT_FILE_LEN as u64,
+            optional: vec![],
+            optional_miss: 0,
             password: "pw".into(),
             stations: vec![StationReq::Choice {
                 text: "Welche?".into(),
@@ -1503,6 +1527,8 @@ mod tests {
             videos: vec![],
             shuffle_images: false,
             fill_bytes: 0,
+            optional: vec![],
+            optional_miss: 0,
             password: "pw".into(),
             stations: vec![
                 StationReq::Match {
@@ -1617,6 +1643,8 @@ mod tests {
             videos: vec![src.join("teil2.webm").display().to_string()],
             shuffle_images: true,
             fill_bytes: 0,
+            optional: vec![],
+            optional_miss: 0,
             password: "Leuchtturm".into(),
             stations: vec![
                 StationReq::ImageSequence {
@@ -1796,6 +1824,8 @@ mod tests {
             videos: vec![],
             shuffle_images: false,
             fill_bytes: 0,
+            optional: vec![],
+            optional_miss: 0,
             password: String::new(),
             stations: vec![StationReq::Question {
                 text: "?".into(),

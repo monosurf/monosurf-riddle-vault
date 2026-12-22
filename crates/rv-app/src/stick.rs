@@ -343,6 +343,9 @@ pub struct RiddleView {
     shuffle: bool,
     /// Verborgene Ebenen: keine Ebenen-Anzeige
     hidden: bool,
+    /// Kann-Stationen und wie viele davon stimmen müssen
+    optional: Vec<usize>,
+    optional_need: usize,
 }
 
 /// Entschlüsselt eine mit dem Tor-Schlüssel verschlüsselte Datei blockweise.
@@ -384,6 +387,13 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
         let public = public_of(&header).map_err(err)?;
         let levels = public.level_ends();
         let hidden = public.hidden.is_some();
+        let (optional, optional_need) = public
+            .hidden
+            .as_ref()
+            .and_then(|h| h.optional.as_ref())
+            .map_or((vec![], 0), |o| {
+                (o.stations.clone(), o.stations.len().saturating_sub(o.miss))
+            });
         let img = |name: &str| -> CmdResult<String> {
             let file = Path::new(name).file_name().ok_or("Bildname ungültig")?;
             let path = riddle_dir(&root).join(file);
@@ -550,6 +560,8 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
                 stations,
                 levels,
                 hidden,
+                optional,
+                optional_need,
                 shuffle: m.as_ref().is_some_and(|m| m.shuffle_images),
             })
     })
@@ -1341,6 +1353,8 @@ mod tests {
             videos: vec![],
             shuffle_images: false,
             fill_bytes: 0,
+            optional: vec![],
+            optional_miss: 0,
             password: String::new(),
             stations: vec![
                 StationReq::ImageSequence {

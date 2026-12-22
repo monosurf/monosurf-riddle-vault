@@ -144,7 +144,7 @@ fn gf_inv(a: u8) -> u8 {
 }
 
 /// Teilt `secret` in `n` Anteile (x = 1..=n), `k` davon reichen.
-fn split(secret: &[u8; 32], n: usize, k: usize) -> Vec<[u8; 32]> {
+pub(crate) fn split(secret: &[u8; 32], n: usize, k: usize) -> Vec<[u8; 32]> {
     let coeffs: Vec<[u8; 32]> = (1..k).map(|_| random_array::<32>()).collect();
     (1..=n as u8)
         .map(|x| {
@@ -163,7 +163,7 @@ fn split(secret: &[u8; 32], n: usize, k: usize) -> Vec<[u8; 32]> {
 }
 
 /// Lagrange-Interpolation bei 0 aus Anteilen (x, Wert).
-fn combine(shares: &[(u8, [u8; 32])]) -> [u8; 32] {
+pub(crate) fn combine(shares: &[(u8, [u8; 32])]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (j, (xj, sj)) in shares.iter().enumerate() {
         let mut num = 1u8;

@@ -1882,3 +1882,38 @@ pub fn estimate_levels(
     }
     out
 }
+
+/// Stärke (Bit) eines Stationsbereichs mit Kann-Stationen: Pflicht zählt voll, von den
+/// Kann-Stationen nur die schwächsten, die reichen, abzüglich der Wahlmöglichkeiten.
+pub fn optional_bits(
+    per_station: &[f64],
+    range: std::ops::Range<usize>,
+    optional: &[usize],
+    miss: usize,
+) -> f64 {
+    let mut required = 0.0;
+    let mut maybe = Vec::new();
+    for i in range {
+        let bits = per_station.get(i).copied().unwrap_or(0.0);
+        if optional.contains(&i) {
+            maybe.push(bits);
+        } else {
+            required += bits;
+        }
+    }
+    maybe.sort_by(f64::total_cmp);
+    let m = maybe.len();
+    let k = m - miss.min(m);
+    let choices: f64 = (0..k).map(|j| (m - j) as f64 / (k - j) as f64).product();
+    (required + maybe[..k].iter().sum::<f64>() - choices.log2()).max(0.0)
+}
+
+/// Bewertung zu einer Stärke in Bit.
+pub fn rating(bits: f64) -> &'static str {
+    match bits as u32 {
+        0..=39 => "schwach",
+        40..=59 => "mittel",
+        60..=79 => "stark",
+        _ => "sehr stark",
+    }
+}

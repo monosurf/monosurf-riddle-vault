@@ -80,6 +80,14 @@ nur grobe Stufen; Werte nahe einer Stufengrenze werden beim Lösen auch als Nach
 - Grenzen: Wer zweimal Unsinn eingibt, landet zweimal im selben Tresor, und das Programm ist öffentlich. Der belegte
   Speicherplatz und Änderungszeiten der Dateien sind sichtbar. Ältere Sticks öffnen sich wie bisher.
 
+## Kann-Stationen (`rv-riddle/src/hidden.rs`)
+
+- Jede Station ist Pflicht oder Kann (höchstens 6 Kann-Stationen). Einstellbar ist, wie viele Kann-Stationen stimmen müssen (x von y).
+- Je Stationsanfang wird ein eigenes Zufallsgeheimnis per Shamir auf die Kann-Stationen darin verteilt; die Anteile haben keine Prüfmarke, einzelne Stationen werden also nie bestätigt.
+- Beim Öffnen werden die möglichen Auswahlen durchprobiert (Kombinationslimit wie bisher).
+- Stärkeanzeige: Pflicht-Stationen zählen voll, von den Kann-Stationen nur die schwächsten x, abzüglich log2 der Auswahlmöglichkeiten.
+- Jede Ebene muss mindestens eine richtige Antwort mehr verlangen als die darunter.
+
 ## Auffüllen, Rauschen, Auffrischen (abschaltbar, `rv-core/src/pool.rs`)
 - Der Datenordner besteht nur aus gleich großen Blöcken (4 MiB Nutzdaten), Anzahl = gewählte Gesamtgröße. Belegte Blöcke und Füllmaterial sehen gleich aus.
 - Jeder Block hat eine äußere Verschlüsselung mit einem Schlüssel aus dem Start-Passwort und eine innere mit dem Dateischlüssel. `index.bin` bekommt dieselbe äußere Schicht.
