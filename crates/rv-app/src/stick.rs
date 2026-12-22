@@ -265,12 +265,14 @@ pub enum StationView {
         pick: usize,
         ordered: bool,
         hint: String,
+        text: String,
     },
     ImagePoint {
         image: String,
         cols: u32,
         rows: u32,
         hint: String,
+        text: String,
     },
     Question {
         text: String,
@@ -343,9 +345,8 @@ pub struct RiddleView {
     shuffle: bool,
     /// Verborgene Ebenen: keine Ebenen-Anzeige
     hidden: bool,
-    /// Kann-Stationen und wie viele davon stimmen müssen
-    optional: Vec<usize>,
-    optional_need: usize,
+    /// Zu zweit öffnen
+    two: Option<gate::TwoPerson>,
 }
 
 /// Entschlüsselt eine mit dem Tor-Schlüssel verschlüsselte Datei blockweise.
@@ -387,13 +388,6 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
         let public = public_of(&header).map_err(err)?;
         let levels = public.level_ends();
         let hidden = public.hidden.is_some();
-        let (optional, optional_need) = public
-            .hidden
-            .as_ref()
-            .and_then(|h| h.optional.as_ref())
-            .map_or((vec![], 0), |o| {
-                (o.stations.clone(), o.stations.len().saturating_sub(o.miss))
-            });
         let img = |name: &str| -> CmdResult<String> {
             let file = Path::new(name).file_name().ok_or("Bildname ungültig")?;
             let path = riddle_dir(&root).join(file);
@@ -433,12 +427,14 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
                         pick: *pick,
                         ordered: *ordered,
                         hint: hint_of(i, &s.hint),
+                        text: text_of(i, ""),
                     },
                     StationKind::ImagePoint { image, cols, rows } => StationView::ImagePoint {
                         image: img(image)?,
                         cols: *cols,
                         rows: *rows,
                         hint: hint_of(i, &s.hint),
+                        text: text_of(i, ""),
                     },
                     StationKind::Question { text, words, .. } => StationView::Question {
                         text: text_of(i, text),
@@ -560,9 +556,8 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
                 stations,
                 levels,
                 hidden,
-                optional,
-                optional_need,
                 shuffle: m.as_ref().is_some_and(|m| m.shuffle_images),
+                two: m.as_ref().and_then(|m| m.two.clone()),
             })
     })
     .await
@@ -906,6 +901,7 @@ pub async fn stick_unlock<R: tauri::Runtime>(
     app: AppHandle<R>,
     level: usize,
     inputs: Vec<InputReq>,
+    second: Option<Vec<u8>>,
 ) -> CmdResult<UnlockReply> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -935,6 +931,17 @@ pub async fn stick_unlock<R: tauri::Runtime>(
             None
         };
         if public.hidden.is_some() {
+            // Zu zweit mit zwei Sticks: die Schlüsseldatei gehört zum Rätsel-Schlüssel.
+            let two = state
+                .gate
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|(_, m)| m.two.clone());
+            let gate = match (two, gate) {
+                (Some(t), Some(g)) => Some(t.riddle_gate(&g, second.as_deref())?),
+                (_, g) => g,
+            };
             return unlock_hidden_stick(&app, &state, &root, &inputs, gate.as_ref());
         }
         if matches!(
@@ -1355,9 +1362,11 @@ mod tests {
             fill_bytes: 0,
             optional: vec![],
             optional_miss: 0,
+            two: None,
             password: String::new(),
             stations: vec![
                 StationReq::ImageSequence {
+                    text: String::new(),
                     images: imgs.clone(),
                     pick: 2,
                     ordered: true,
@@ -1373,6 +1382,7 @@ mod tests {
                     case: false,
                 },
                 StationReq::ImagePoint {
+                    text: String::new(),
                     image: imgs[0].clone(),
                     cols: 12,
                     rows: 8,
@@ -1400,14 +1410,14 @@ mod tests {
         *state.root.lock().unwrap() = Some(stick.clone());
         let h = app.handle().clone();
         // Leeres Start-Passwort: ohne Eingabe kein Entsperren, falsches Passwort abgelehnt.
-        assert!(tauri::async_runtime::block_on(stick_unlock(h.clone(), 0, vec![])).is_err());
+        assert!(tauri::async_runtime::block_on(stick_unlock(h.clone(), 0, vec![], None)).is_err());
         assert!(!tauri::async_runtime::block_on(stick_gate_open(h.clone(), "x".into())).unwrap());
         assert!(tauri::async_runtime::block_on(stick_gate_open(h.clone(), "".into())).unwrap());
         let gate_again = || {
             assert!(tauri::async_runtime::block_on(stick_gate_open(h.clone(), " ".into())).unwrap())
         };
         let unlock = |inputs: Vec<InputReq>| {
-            tauri::async_runtime::block_on(stick_unlock(h.clone(), 0, inputs)).unwrap()
+            tauri::async_runtime::block_on(stick_unlock(h.clone(), 0, inputs, None)).unwrap()
         };
         let areas = || stick_areas(app.state::<AppState>());
         let q = |t: &str| InputReq::Question { text: t.into() };

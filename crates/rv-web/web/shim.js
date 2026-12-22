@@ -365,6 +365,14 @@
       VAULT = "cache"; RIDDLE = "assets"; // neue Sticks immer mit neuen Namen
       if (exists || (await tryDir(target, "cache")) || (await tryDir(target, "vault"))) throw "Auf diesem Stick liegt bereits ein Tresor. Bitte einen leeren Stick oder Ordner wählen.";
       if (!req.stations.length) throw "Mindestens eine Station ist nötig.";
+      // Zweiter Stick (Zu zweit): vorab prüfen, dass es ein anderer Ordner ist.
+      let keyDir = null;
+      if (req.two && req.two.sticks) {
+        if (!req.two.key_target) throw "Bitte den zweiten Stick auswählen.";
+        keyDir = lookup(req.two.key_target);
+        await ensurePermission(keyDir);
+        if ((await target.isSameEntry(keyDir)) || (await target.resolve(keyDir)) || (await keyDir.resolve(target))) throw "Der zweite Stick muss ein anderer Ordner oder Stick sein.";
+      }
       const p = (step, pct) => emit("create-progress", { step, pct });
       p("Passwort verarbeiten", 0.02);
       // Start-Passwort (darf leer sein): verschlüsselt Bilder, Video, Texte.
@@ -435,7 +443,7 @@
         if (pool_total < decoy_need + areas) throw `Die gewählte Größe zum Auffüllen ist zu klein: mindestens ${(decoy_need + areas) * 4 + 4} MB.`;
       }
       cancelled = false;
-      const r = await call("build_vaults", [{ stations, optional: req.optional || [], optional_miss: req.optional_miss || 0, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images, decoy: !!req.decoy, pool_total, decoy_need }]);
+      const r = await call("build_vaults", [{ stations, optional: req.optional || [], optional_miss: req.optional_miss || 0, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images, decoy: !!req.decoy, two: req.two ? { owner: req.two.owner, sticks: !!req.two.sticks } : null, pool_total, decoy_need }]);
       p("Tresor anlegen", 0.85);
       for (const d of r.dirs) await dirAt(target, d);
       for (const f of r.files) await writePath(target, f.path, f.data);
@@ -462,7 +470,7 @@
         await loadStick(target);
         const m = await readBytes(await getDir(target, INTRO), "intro.bin");
         await call("stick_gate_open", [req.password || "", m]);
-        const slot = await call("open_decoy");
+        const slot = await call("open_decoy", [r.second || null]);
         const used = [];
         const free = (n) => { let out = n, i = 2; const m2 = /^(.*?)(\.[^.]*)?$/.exec(n); while (used.includes(out.toLowerCase())) out = `${m2[1]} (${i++})${m2[2] || ""}`; used.push(out.toLowerCase()); return out; };
         const files = [...(zip ? [new File([zip.data], zip.name)] : []), ...loose];
@@ -472,6 +480,7 @@
       p("Startprogramm kopieren", 0.92);
       await writeBytes(target, "Start.html", new TextEncoder().encode(launcherHtml()));
       await writeBytes(target, "LIESMICH.txt", new TextEncoder().encode(readmeText(req.title)));
+      if (keyDir) await writeBytes(keyDir, "riddle-vault-zweitschluessel.rvkey", new Uint8Array(r.second));
       p("Fertig", 1);
       return { recovery_code: r.recovery_code, launchers: ["Start.html"] };
     },
@@ -544,15 +553,19 @@
 
     async stick_attempts() { return call("stick_attempts", [await readAttempts()]); },
 
-    async stick_unlock({ level, inputs }) {
+    async stick_unlock({ level, inputs, second }) {
       const vd = await vaultDir(0);
       const old = await readAttempts();
       const next = await call("attempts_begin", [old]);
       if (!next) return { result: "no_attempts_left", attempts: await call("stick_attempts", [old]) };
       // Der Versuch wird gespeichert, bevor die Prüfung startet.
       await writeBytes(vd, "attempts.json", next);
-      const r = await call("stick_unlock", [level, inputs, next], (pr) => emit("unlock-progress", pr));
-      if (r.result === "too_many") { if (old) await writeBytes(vd, "attempts.json", old); else await removeEntry(vd, "attempts.json"); }
+      const restore = async () => { if (old) await writeBytes(vd, "attempts.json", old); else await removeEntry(vd, "attempts.json"); };
+      let r;
+      // Ein Fehler (z. B. falsche Schlüsseldatei) ist kein Rateversuch.
+      try { r = await call("stick_unlock", [level, inputs, next, second || null], (pr) => emit("unlock-progress", pr)); }
+      catch (e) { await restore(); throw e; }
+      if (r.result === "too_many") await restore();
       // Der Scheintresor zählt als Fehlversuch: Zähler nur bei echtem Treffer zurücksetzen.
       if (r.result === "unlocked") { if (r.real) await removeEntry(vd, "attempts.json"); delete r.real; }
       if (r.result === "failed" && r.new_header) { await writeBytes(vd, "header.json", r.new_header); delete r.new_header; }
@@ -670,7 +683,7 @@
     }
     if (s.type === "melody") return { type: s.type, text: s.text || "", intervals: s.intervals || [], hint: s.hint || "" };
     if (s.type === "rhythm") return { type: s.type, text: s.text || "", iois: s.iois || [], hint: s.hint || "" };
-    if (s.type === "image_sequence") return { type: s.type, images: s.images, pick: s.pick, ordered: s.ordered, solution: s.solution || [], hint: s.hint || "" };
+    if (s.type === "image_sequence") return { type: s.type, images: s.images, pick: s.pick, ordered: s.ordered, solution: s.solution || [], hint: s.hint || "", text: s.text || "" };
     if (s.type === "places") return { type: s.type, text: s.text || "", image: s.image || null, aspect: s.aspect || 1, need: s.need || 1, places: (s.places || []).map((p) => ({ a: p.a, b: p.b, radius: p.radius, label: p.label || "" })), view: s.view || null, hint: s.hint || "" };
     if (s.type === "image_radius") return { type: s.type, image: s.image || "", x: s.x || 0, y: s.y || 0, radius: s.radius || 0.03, aspect: s.aspect || 1, text: s.text || "", hint: s.hint || "" };
     if (s.type === "image_point") return { type: s.type, image: s.image || "", cols: s.cols, rows: s.rows, x: s.x || 0, y: s.y || 0, hint: s.hint || "" };

@@ -197,6 +197,8 @@ pub enum StationReq {
         solution: Vec<usize>,
         #[serde(default)]
         hint: String,
+        #[serde(default)]
+        text: String,
     },
     ImagePoint {
         image: String,
@@ -208,6 +210,8 @@ pub enum StationReq {
         y: f32,
         #[serde(default)]
         hint: String,
+        #[serde(default)]
+        text: String,
     },
     Question {
         text: String,
@@ -596,6 +600,13 @@ pub fn strength(
 }
 
 #[derive(Deserialize)]
+struct TwoReq {
+    owner: Vec<u8>,
+    #[serde(default)]
+    sticks: bool,
+}
+
+#[derive(Deserialize)]
 struct BuildReq {
     stations: Vec<StationReq>,
     /// Intro-Text (kommt verschlüsselt ins Manifest)
@@ -618,6 +629,9 @@ struct BuildReq {
     optional: Vec<usize>,
     #[serde(default)]
     optional_miss: usize,
+    /// Zu zweit öffnen
+    #[serde(default)]
+    two: Option<TwoReq>,
     /// Scheintresor anlegen (Inhalt schreibt die Browser-Seite danach).
     #[serde(default)]
     decoy: bool,
@@ -648,6 +662,8 @@ struct BuildResult {
     files: Vec<OutFile>,
     /// Ordner, die angelegt werden müssen
     dirs: Vec<String>,
+    /// Inhalt der Schlüsseldatei für den zweiten Stick
+    second: Option<Vec<u8>>,
 }
 
 fn level_dir_name(k: usize) -> String {
@@ -795,9 +811,8 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
                 }
                 (text.clone(), hint.clone())
             }
-            StationReq::ImageSequence { hint, .. } | StationReq::ImagePoint { hint, .. } => {
-                (String::new(), hint.clone())
-            }
+            StationReq::ImageSequence { text, hint, .. }
+            | StationReq::ImagePoint { text, hint, .. } => (text.clone(), hint.clone()),
         };
         manifest.questions.push(q);
         manifest.hints.push(h);
@@ -860,6 +875,24 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
     } else {
         req.levels.clone()
     };
+    // Zu zweit: bei zwei Sticks fließt eine Zufallsdatei vom zweiten Stick in das Rätsel ein.
+    let mut second = None;
+    let mut riddle_gate = SecretKey(*gate_key.as_bytes());
+    if let Some(t) = &req.two {
+        let mut two = gate::TwoPerson {
+            owner: t.owner.clone(),
+            sticks: t.sticks,
+            check: String::new(),
+        };
+        two.validate(&ends, &req.optional).map_err(jerr)?;
+        if t.sticks {
+            let secret: [u8; 32] = rv_core::crypto::random_array();
+            two.check = gate::second_check(&secret);
+            riddle_gate = two.riddle_gate(&gate_key, Some(&secret)).map_err(jerr)?;
+            second = Some(secret.to_vec());
+        }
+        manifest.two = Some(two);
+    }
     let code = RecoveryCode::generate();
     let opts = BuildOptions {
         attempts: req.attempts,
@@ -873,7 +906,7 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         req.decoy,
         code.secret(),
         opts,
-        Some((&gate_public, &gate_key)),
+        Some((&gate_public, &riddle_gate)),
     )
     .map_err(jerr)?;
     let pool_key = (req.pool_total > 0).then(|| pool::key_from_gate(&gate_key));
@@ -933,6 +966,7 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         recovery_code: code.to_display(),
         files,
         dirs,
+        second,
     })
 }
 
@@ -1255,6 +1289,14 @@ pub fn stick_manifest() -> R<JsValue> {
     })
 }
 
+/// Zu zweit mit zwei Sticks: die Schlüsseldatei gehört zum Rätsel-Schlüssel.
+fn riddle_gate_of(st: &State, gate: SecretKey, second: Option<&[u8]>) -> R<SecretKey> {
+    match st.gate.as_ref().and_then(|(_, m)| m.two.as_ref()) {
+        Some(t) => t.riddle_gate(&gate, second).map_err(jerr),
+        None => Ok(gate),
+    }
+}
+
 fn gate_key_of(st: &State) -> R<SecretKey> {
     st.gate
         .as_ref()
@@ -1302,12 +1344,14 @@ enum StationView {
         pick: usize,
         ordered: bool,
         hint: String,
+        text: String,
     },
     ImagePoint {
         image: String,
         cols: u32,
         rows: u32,
         hint: String,
+        text: String,
     },
     Question {
         text: String,
@@ -1375,9 +1419,7 @@ struct RiddleView {
     levels: Vec<usize>,
     shuffle: bool,
     hidden: bool,
-    /// Kann-Stationen und wie viele davon stimmen müssen
-    optional: Vec<usize>,
-    optional_need: usize,
+    two: Option<gate::TwoPerson>,
 }
 
 /// Öffentliche Rätseldaten. Bilder als Dateinamen in `riddle/` (die Browser-Seite lädt sie).
@@ -1412,12 +1454,14 @@ pub fn stick_riddle() -> R<JsValue> {
                     pick: *pick,
                     ordered: *ordered,
                     hint: hint_of(i, &s.hint),
+                    text: text_of(i, ""),
                 },
                 StationKind::ImagePoint { image, cols, rows } => StationView::ImagePoint {
                     image: file(image),
                     cols: *cols,
                     rows: *rows,
                     hint: hint_of(i, &s.hint),
+                    text: text_of(i, ""),
                 },
                 StationKind::Question { text, words, .. } => StationView::Question {
                     text: text_of(i, text),
@@ -1529,18 +1573,9 @@ pub fn stick_riddle() -> R<JsValue> {
         to_js(&RiddleView {
             stations,
             shuffle: m.is_some_and(|m| m.shuffle_images),
+            two: m.and_then(|m| m.two.clone()),
             levels: public.level_ends(),
             hidden: public.hidden.is_some(),
-            optional: public
-                .hidden
-                .as_ref()
-                .and_then(|h| h.optional.as_ref())
-                .map_or(vec![], |o| o.stations.clone()),
-            optional_need: public
-                .hidden
-                .as_ref()
-                .and_then(|h| h.optional.as_ref())
-                .map_or(0, |o| o.stations.len().saturating_sub(o.miss)),
         })
     })
 }
@@ -1669,6 +1704,7 @@ pub fn stick_unlock(
     level: usize,
     inputs: JsValue,
     attempts: JsValue,
+    second: Option<Vec<u8>>,
     progress: &js_sys::Function,
 ) -> R<JsValue> {
     let inputs: Vec<InputReq> = from_js(inputs)?;
@@ -1693,7 +1729,13 @@ pub fn stick_unlock(
             .hidden
             .is_some()
         {
-            return to_js(&unlock_hidden_web(st, &inputs, c.used, progress)?);
+            return to_js(&unlock_hidden_web(
+                st,
+                &inputs,
+                c.used,
+                second.as_deref(),
+                progress,
+            )?);
         }
         let mut base = header_of(st, 0)?;
         let header = header_of(st, level)?;
@@ -1775,6 +1817,7 @@ fn unlock_hidden_web(
     st: &mut State,
     inputs: &[Input],
     used: u32,
+    second: Option<&[u8]>,
     progress: &js_sys::Function,
 ) -> R<UnlockReply> {
     let mut headers = Vec::new();
@@ -1784,7 +1827,7 @@ fn unlock_hidden_web(
     let public = public_of(&headers[0]).map_err(jerr)?;
     let exhausted = public.attempts.is_some_and(|p| used > p.max);
     let gate = if public.gate.is_some() {
-        Some(gate_key_of(st)?)
+        Some(riddle_gate_of(st, gate_key_of(st)?, second)?)
     } else {
         None
     };
@@ -1873,13 +1916,16 @@ pub fn stick_areas() -> R<JsValue> {
 
 /// Zum Befüllen beim Erstellen: öffnet den Scheintresor und liefert seinen Platz.
 #[wasm_bindgen]
-pub fn open_decoy() -> R<Option<usize>> {
+pub fn open_decoy(second: Option<Vec<u8>>) -> R<Option<usize>> {
     with(|st| {
         let mut headers = Vec::new();
         for k in 0..st.levels.len() {
             headers.push(header_of(st, k)?);
         }
-        let gate = gate_key_of(st).ok();
+        let gate = match gate_key_of(st).ok() {
+            Some(g) => Some(riddle_gate_of(st, g, second.as_deref())?),
+            None => None,
+        };
         let Some(o) = rv_riddle::hidden::open_decoy(&headers, gate.as_ref()).map_err(jerr)? else {
             return Ok(None);
         };

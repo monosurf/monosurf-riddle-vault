@@ -1390,6 +1390,11 @@ fn optional_stations_need_k_of_n() {
     assert_eq!(run([Some(1), Some(2), Some(3), Some(4)]), vec![2, 1]);
     assert_eq!(run([Some(1), Some(0), Some(3), Some(4)]), vec![2, 1]);
     assert_eq!(run([Some(1), Some(2), None, Some(4)]), vec![2, 1]);
+    // Welche Stationen Kann sind, steht nicht in den Stick-Daten; die Einträge sind immer gleich viele.
+    let public = serde_json::to_value(&headers[0].riddle).unwrap();
+    let opt = &public["hidden"]["optional"];
+    assert_eq!(opt.as_object().unwrap().len(), 2);
+    assert_eq!(opt["wraps"].as_array().unwrap().len(), 128);
     assert_eq!(run([Some(1), Some(2), Some(0), Some(0)]), vec![1]);
     assert_eq!(run([Some(1), None, None, None]), vec![1]);
     // Pflicht-Station falsch: nichts hilft

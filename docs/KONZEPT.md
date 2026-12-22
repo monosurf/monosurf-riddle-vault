@@ -82,11 +82,18 @@ nur grobe Stufen; Werte nahe einer Stufengrenze werden beim Lösen auch als Nach
 
 ## Kann-Stationen (`rv-riddle/src/hidden.rs`)
 
-- Jede Station ist Pflicht oder Kann (höchstens 6 Kann-Stationen). Einstellbar ist, wie viele Kann-Stationen stimmen müssen (x von y).
-- Je Stationsanfang wird ein eigenes Zufallsgeheimnis per Shamir auf die Kann-Stationen darin verteilt; die Anteile haben keine Prüfmarke, einzelne Stationen werden also nie bestätigt.
-- Beim Öffnen werden die möglichen Auswahlen durchprobiert (Kombinationslimit wie bisher).
-- Stärkeanzeige: Pflicht-Stationen zählen voll, von den Kann-Stationen nur die schwächsten x, abzüglich log2 der Auswahlmöglichkeiten.
+- Jede Station ist Pflicht oder Kann (höchstens 6 Kann-Stationen, höchstens 2 davon dürfen falsch sein).
+- Welche Stationen Kann sind, steht nicht in den Stick-Daten: Je erlaubter Stationsauswahl gibt es einen Eintrag (Ebenen-Schlüssel XOR Argon2 aus den Antworten), auf 128 Einträge mit Zufall aufgefüllt. Sichtbar ist nur, dass es Kann-Stationen gibt und wie viele falsch sein dürfen.
+- Beim Öffnen werden Auswahlen mit 0, 1 und 2 ausgelassenen Stationen probiert; deshalb hat Argon2 hier halben Speicher (etwa 1 Bit weniger je Versuch).
+- Beim Lösen sehen alle Stationen gleich aus und müssen beantwortet werden.
+- Stärkeanzeige: Pflicht-Stationen zählen voll, von den Kann-Stationen nur die schwächsten nötigen, abzüglich log2 der Auswahlmöglichkeiten.
 - Jede Ebene muss mindestens eine richtige Antwort mehr verlangen als die darunter.
+
+## Zu zweit öffnen (abschaltbar, `rv-riddle/src/gate.rs`)
+
+- Jede Station gehört Person 1 oder 2; jede braucht in der ersten Ebene eine Pflicht-Station. Die Zuordnung steht verschlüsselt im Manifest.
+- Ein Stick: beide lösen nacheinander. Zwei Sticks: zusätzlich liegt auf dem zweiten eine 32-Byte-Schlüsseldatei, die in den Rätsel-Schlüssel einfließt.
+- Der Notfall-Code öffnet allein.
 
 ## Auffüllen, Rauschen, Auffrischen (abschaltbar, `rv-core/src/pool.rs`)
 - Der Datenordner besteht nur aus gleich großen Blöcken (4 MiB Nutzdaten), Anzahl = gewählte Gesamtgröße. Belegte Blöcke und Füllmaterial sehen gleich aus.

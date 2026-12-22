@@ -261,6 +261,7 @@ const C = {
   previews: {},     // Pfad -> Data-URL
   result: null, creating: false, progress: { step: "", pct: 0 }, error: null, limitOn: false, limitMax: 5,
   shuffle: true,   // Bilder auf dem Stick bei jedem Start mischen
+  two: { on: false, sticks: false, keyTarget: null },
   optNeed: null,   // so viele Kann-Stationen müssen stimmen (null = alle bis auf eine)
   fillOn: false, fillGb: 4, // Stick mit gleich aussehenden Blöcken auffüllen
   levelsOn: false, // Stationen in Ebenen aufteilen; st.newLevel markiert den Beginn einer Ebene
@@ -365,7 +366,7 @@ const GLOSSARY = [
   [/Notfall-Code[a-z]*/, "Ein langer Code, der den Stick ohne Rätsel öffnet. Ausdrucken und getrennt vom Stick aufbewahren."],
   [/Start-Passwort[a-z]*/, "Wird abgefragt, bevor Video, Bilder und Fragen erscheinen. Darf leer bleiben."],
   [/Ebenen?(?![a-zäöü])/, "Stufen im Rätsel. Wer mehr Stationen richtig löst, sieht mehr Dateien."],
-  [/Kann-Station[a-z]*/, "Diese Station darf falsch oder leer sein, solange genug andere Kann-Stationen stimmen."],
+  [/Kann-Station[a-z]*/, "Diese Station darf falsch sein, solange genug andere Kann-Stationen stimmen. Beim Lösen merkt man ihr das nicht an."],
   [/Pflicht-Station[a-z]*/, "Diese Station muss stimmen. Alle Stationen ohne Haken bei „Kann-Station“ sind Pflicht."],
   [/Stationen?(?![a-zäöü])/, "Eine einzelne Aufgabe im Rätsel, zum Beispiel eine Frage oder ein Bild."],
   [/Stick auffüllen|[Aa]uffüllen|Auffüllens/, "Der Stick wird mit unlesbaren Blöcken vollgeschrieben. So sieht niemand, wie viele Daten wirklich darauf sind."],
@@ -453,7 +454,7 @@ function maxStep() {
   if (!(C.target && C.targetInfo && !C.targetInfo.has_vault)) return 0;
   if (!introValid()) return 1;
   if (!(C.stations.length && C.stations.every(stationValid))) return 2;
-  if (optionalProblem()) return 2;
+  if (optionalProblem() || twoProblem()) return 2;
   if (decoyProblem()) return 3;
   return 5;
 }
@@ -633,6 +634,8 @@ async function stationEditor(st, idx) {
   const head = (title) => h("div", { class: "head" }, h("h3", {}, `Station ${idx + 1}: ${title}`, h("span", { class: "muted small" }, lvl)),
     h("div", { class: "row" },
       h("label", { class: "check small", style: "margin:0" }, h("input", { type: "checkbox", checked: !!st.optional, onchange: (e) => { st.optional = e.target.checked; rerender(); } }), "Kann-Station (darf falsch sein)"),
+      C.two.on ? h("select", { class: "person", style: "width:auto", onchange: (e) => { st.person = Number(e.target.value); rerender(); } },
+        [1, 2].map((p) => h("option", { value: p, selected: personOf(st, idx) === p }, `Person ${p} löst`))) : null,
       h("button", { onclick: () => move(-1), title: "nach oben" }, "↑"), h("button", { onclick: () => move(1), title: "nach unten" }, "↓"), remove));
   const hint = [h("label", {}, "Hinweis (optional, wird angezeigt)"),
     h("input", { type: "text", value: st.hint, oninput: (e) => st.hint = e.target.value })];
@@ -644,6 +647,7 @@ async function stationEditor(st, idx) {
     const srcs = await Promise.all(st.images.map(preview));
     const n = st.images.length;
     return h("div", { class: "panel station" }, head("Bilder anklicken"),
+      promptField(st, "z. B. Welche Bilder gehören zu uns?"),
       h("p", { class: "muted small" }, `Wie viele Bilder, bestimmst du: ${MIN_IMAGES} bis ${MAX_IMAGES}. Klicke dann die richtigen an (beliebig viele).` + (st.ordered ? " Die Reihenfolge zählt." : "")),
       h("div", { class: "row" },
         h("button", { disabled: n >= MAX_IMAGES, onclick: async () => {
@@ -680,6 +684,7 @@ async function stationEditor(st, idx) {
     const [cols, rows] = GRIDS[st.grid];
     const src = st.image ? await preview(st.image) : null;
     return h("div", { class: "panel station" }, head("Stelle im Bild"),
+      promptField(st, "z. B. Wo lag der Schlüssel?"),
       h("p", { class: "muted small" }, "Wähle ein Bild und klicke die richtige Stelle an. Getroffen wird ein Feld des Rasters; knapp daneben wird toleriert."),
       h("div", { class: "row" },
         h("button", { onclick: async () => { const [p] = await invoke("pick_files", { kind: "image", multiple: false }); if (p) { st.image = p; st.point = null; rerender(); } } }, st.image ? "Anderes Bild" : "Bild wählen"),
@@ -947,7 +952,8 @@ function bubbles(items) {
 const MAX_OPTIONAL = 6;
 function optionalInfo() {
   const list = C.stations.map((st, i) => (st.optional ? i : -1)).filter((i) => i >= 0);
-  const n = list.length, need = n < 2 ? n : Math.min(Math.max(1, C.optNeed || n - 1), n - 1);
+  // Höchstens 2 dürfen falsch sein, damit das Öffnen kurz bleibt.
+  const n = list.length, need = n < 2 ? n : Math.min(Math.max(1, n - 2, C.optNeed || n - 1), n - 1);
   return { list, n, need, miss: n - need };
 }
 const optionalReq = () => { const o = optionalInfo(); return o.n >= 2 ? { optional: o.list, miss: o.miss } : { optional: [], miss: 0 }; };
@@ -973,11 +979,46 @@ function optionalPanel() {
     h("h3", {}, "Kann-Stationen"),
     o.n >= 2 ? h("div", { class: "row" }, h("span", {}, "Davon müssen stimmen:"),
       h("select", { style: "width:auto", onchange: (e) => { C.optNeed = Number(e.target.value); renderCreator(); } },
-        Array.from({ length: o.n - 1 }, (_, i) => i + 1).map((k) => h("option", { value: k, selected: k === o.need }, `${k} von ${o.n}`)))) : null,
+        Array.from({ length: o.n - 1 }, (_, i) => i + 1).filter((k) => k >= o.n - 2).map((k) => h("option", { value: k, selected: k === o.need }, `${k} von ${o.n}`)))) : null,
     problem ? msg("warn", problem) : null,
+    h("p", { class: "muted small" }, "Beim Lösen sehen alle Stationen gleich aus. Auch in den Stick-Daten steht nicht, welche Station eine Kann-Station ist. Höchstens zwei dürfen falsch sein."),
     o.n >= 2 ? bubbles([["+", "Du kommst auch hinein, wenn du dich bei einer Kann-Station vertust."],
       ["-", "Ein Angreifer muss weniger Stationen treffen: Es zählen nur die Pflicht-Stationen und die schwächsten Kann-Stationen."]]) : null);
 }
+
+// Zu zweit öffnen
+const personOf = (st, i) => st.person || (i < Math.ceil(C.stations.length / 2) ? 1 : 2);
+const twoReq = () => (C.two.on ? { owner: C.stations.map(personOf), sticks: C.two.sticks, key_target: C.two.sticks ? C.two.keyTarget : null } : null);
+function twoProblem() {
+  if (!C.two.on) return null;
+  const o = optionalInfo(), ends = levelEnds(), first = ends.length ? ends[0] : C.stations.length;
+  for (const p of [1, 2])
+    if (!C.stations.some((st, i) => i < first && personOf(st, i) === p && !(o.n >= 2 && st.optional)))
+      return `Zu zweit: Person ${p} braucht ${ends.length ? "in Ebene 1 " : ""}mindestens eine Station ohne Haken bei „Kann-Station“.`;
+  if (C.two.sticks && !C.two.keyTarget) return "Zu zweit: Bitte den zweiten Stick auswählen.";
+  if (C.two.sticks && C.two.keyTarget === C.target) return "Zu zweit: Der zweite Stick muss ein anderer sein als der erste.";
+  return null;
+}
+function twoPanel() {
+  const t = C.two, problem = twoProblem();
+  return h("div", { class: "panel", id: "two-panel", style: "background:var(--panel2);margin-top:12px" },
+    h("label", { class: "check", style: "margin:0" }, h("input", { type: "checkbox", checked: t.on, onchange: (e) => { t.on = e.target.checked; renderCreator(); } }), "Zu zweit öffnen (zwei Personen lösen je einen Teil)"),
+    !t.on ? null : h("div", {},
+      h("label", {}, "Ablauf"),
+      h("select", { style: "width:auto", onchange: (e) => { t.sticks = e.target.value === "2"; renderCreator(); } },
+        h("option", { value: "1", selected: !t.sticks }, "Ein Stick: beide lösen nacheinander"),
+        h("option", { value: "2", selected: t.sticks }, "Zwei Sticks: ohne den zweiten geht nichts")),
+      t.sticks ? h("div", { class: "row", style: "margin-top:8px" },
+        h("button", { onclick: async () => { const p = await invoke("pick_folder"); if (p) { t.keyTarget = p; renderCreator(); } } }, "Zweiten Stick wählen"),
+        t.keyTarget ? h("code", {}, t.keyTarget) : null) : null,
+      h("p", { class: "muted small", style: "margin-top:8px" }, "Bei jeder Station stellst du oben ein, wer sie löst." + (t.sticks ? " Auf den zweiten Stick kommt nur eine kleine Schlüsseldatei." : "")),
+      problem ? msg("warn", problem) : null,
+      bubbles([["+", "Keine Person kommt allein hinein."], ["-", "Der Notfall-Code öffnet trotzdem allein. Fällt eine Person aus, bleibt nur er."]])));
+}
+
+// Fragetext über dem Rätsel (bei Bild-Stationen)
+const promptField = (st, standard) => [h("label", {}, "Fragetext über dem Rätsel (leer = Standard)"),
+  h("input", { type: "text", class: "prompt-field", value: st.text || "", placeholder: standard, oninput: (e) => st.text = e.target.value })];
 
 // Auswahlfrage ohne leere Felder (die zählen nicht und werden nicht gespeichert).
 function choiceFilled(st) {
@@ -1017,7 +1058,7 @@ async function viewStations() {
   const ends = levelEnds();
   const add = (st) => { C.stations.push(Object.assign({ hint: "" }, st)); renderCreator(); };
   const stationsOk = C.stations.length > 0 && C.stations.every(stationValid);
-  const allValid = stationsOk && !optionalProblem();
+  const allValid = stationsOk && !optionalProblem() && !twoProblem();
   return h("div", {},
     h("div", { class: "panel" },
       h("h2", {}, "Stationen"),
@@ -1042,6 +1083,7 @@ async function viewStations() {
       C.levelsOn ? bubbles([["-", "Jede Ebene ist nur so stark wie ihre eigenen Stationen. Eine Ebene mit einer einzigen Frage ist schnell geknackt."],
         ["+", "Die wichtigsten Daten gehören in die oberste Ebene: Dort zählen alle Stationen zusammen."]]) : null,
       optionalPanel(),
+      twoPanel(),
       stationJumpBar()),
     editors,
     !stationsOk && C.stations.length ? h("div", { class: "msg warn" }, "Noch unvollständig: ",
@@ -1051,10 +1093,10 @@ async function viewStations() {
 
 function toReq(st) {
   if (st.type === "image_sequence")
-    return { type: st.type, images: st.images, pick: st.solution.length, ordered: st.ordered, solution: st.solution, hint: st.hint };
+    return { type: st.type, images: st.images, pick: st.solution.length, ordered: st.ordered, solution: st.solution, hint: st.hint, text: st.text || "" };
   if (st.type === "image_point") {
     const [cols, rows] = GRIDS[st.grid];
-    return { type: st.type, image: st.image, cols, rows, x: st.point.x, y: st.point.y, hint: st.hint };
+    return { type: st.type, image: st.image, cols, rows, x: st.point.x, y: st.point.y, hint: st.hint, text: st.text || "" };
   }
   if (st.type === "choice")
     return { type: st.type, text: st.text, ...choiceFilled(st), hidden: !!st.hidden, hint: st.hint };
@@ -1770,6 +1812,7 @@ async function viewWrite() {
       h("li", {}, "Ziel: ", h("code", {}, C.target)),
       h("li", {}, `${C.stations.length} Stationen` + (levelEnds().length ? `, ${levelEnds().length} Ebenen` : "")),
       h("li", {}, C.videos.length ? `Intro mit ${C.videos.length === 1 ? "einem Video" : C.videos.length + " Videos"} (verschlüsselt)` : "Intro ohne Video"),
+      C.two.on ? h("li", {}, C.two.sticks ? "Zu zweit öffnen mit zwei Sticks" : "Zu zweit öffnen mit einem Stick") : null,
       h("li", {}, C.password.trim() ? "Start-Passwort gesetzt" : "Start-Passwort leer (wird trotzdem abgefragt)"),
       h("li", {}, decoyDoc().on ? "Mit Scheintresor" : "Ohne Scheintresor (falsche Antworten: Fehlermeldung)")),
     h("div", { class: "panel", style: "background:var(--panel2)" },
@@ -1795,7 +1838,7 @@ async function viewWrite() {
         try {
           C.result = await invoke("create_stick", { req: {
             target: C.target, title: C.title, intro_text: C.introText, video: null, videos: C.videos, password: C.password, stations: C.stations.map(toReq),
-            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds(), optional: optionalReq().optional, optional_miss: optionalReq().miss, shuffle_images: C.shuffle, decoy: decoyReq(), fill_bytes: fillBytes() } });
+            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds(), optional: optionalReq().optional, optional_miss: optionalReq().miss, two: twoReq(), shuffle_images: C.shuffle, decoy: decoyReq(), fill_bytes: fillBytes() } });
         } catch (e) { C.error = errText(e); }
         C.creating = false; renderCreator();
       } }, "Stick jetzt schreiben")));
@@ -1842,6 +1885,20 @@ async function startStick() {
   await loadStickContent();
 }
 
+// Alle Antworten leeren und wieder bei Person 1 anfangen.
+function resetInputs() {
+  S.inputs = S.stations.map((st) =>
+    st.type === "image_sequence" ? { type: st.type, selection: [] } :
+    st.type === "image_point" || st.type === "image_radius" ? { type: "image_point", point: null } :
+    st.type === "choice" ? { type: st.type, selection: [] } :
+    st.type === "geo_point" ? { type: st.type, point: null, view: { ...MAP_DEFAULT, ...(st.view || {}) } } :
+    st.type === "places" ? { type: "places", marks: [], view: { ...MAP_DEFAULT, ...(st.view || {}) } } :
+    st.type === "match" ? { type: "match", sel: 0, pairs: st.left.map(() => null), points: st.left.map(() => null) } :
+    st.type === "melody" ? { type: "melody", rec: {} } : st.type === "rhythm" ? { type: "rhythm", rec: {} } : { type: "question", text: "" });
+  S.stations.forEach((st, i) => { if (st.type === "match") S.inputs[i].order = S.order[i]; });
+  S.openSt = null; S.turn = 1; S.handover = false; S.second = null; S.secondName = ""; S.peek = false;
+}
+
 async function loadStickContent() {
   S.phase = "intro"; S.error = null;
   mount(h("div", { class: "center muted" }, "Lade …"));
@@ -1850,7 +1907,7 @@ async function loadStickContent() {
   renderStick();
   const view = await invoke("stick_riddle").catch((e) => { S.error = errText(e); return { stations: [], levels: [0] }; });
   S.stations = view.stations; S.levels = view.levels; S.hidden = !!view.hidden;
-  S.optional = view.optional || []; S.optNeed = view.optional_need || 0;
+  S.two = view.two || null;
   // Bei jedem Start neue Reihenfolge der Bilder (falls beim Erstellen gewählt).
   S.order = S.stations.map((st) => {
     if (st.type === "match") { const o = st.right.map((_, i) => i); for (let i = o.length - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; } return o; }
@@ -1862,23 +1919,20 @@ async function loadStickContent() {
   await refreshLevels();
   const note = document.getElementById("levelnote");
   if (note) note.replaceChildren(...levelNote());
-  S.inputs = S.stations.map((st) =>
-    st.type === "image_sequence" ? { type: st.type, selection: [] } :
-    st.type === "image_point" || st.type === "image_radius" ? { type: "image_point", point: null } :
-    st.type === "choice" ? { type: st.type, selection: [] } :
-    st.type === "geo_point" ? { type: st.type, point: null, view: { ...MAP_DEFAULT, ...(st.view || {}) } } :
-    st.type === "places" ? { type: "places", marks: [], view: { ...MAP_DEFAULT, ...(st.view || {}) } } :
-    st.type === "match" ? { type: "match", sel: 0, pairs: st.left.map(() => null), points: st.left.map(() => null) } :
-    st.type === "melody" ? { type: "melody", rec: {} } : st.type === "rhythm" ? { type: "rhythm", rec: {} } : { type: "question", text: "" });
-  S.stations.forEach((st, i) => { if (st.type === "match") S.inputs[i].order = S.order[i]; });
+  resetInputs();
 }
 
 function renderStick() {
   if (S.phase === "gate") return mount(viewGate());
   if (S.phase === "intro") return mount(viewIntroScreen());
-  if (S.phase === "riddle") return viewRiddle().then((v) => mount(v));
+  if (S.phase === "riddle") return viewRiddle().then((v) => {
+    // Beim Neuzeichnen an derselben Stelle bleiben
+    const y = window.scrollY, inner = document.querySelector(".sheet")?.scrollTop || 0;
+    mount(v); window.scrollTo(0, y);
+    const sheet = document.querySelector(".sheet"); if (sheet) sheet.scrollTop = inner;
+  });
   if (S.phase === "recovery") return mount(viewRecovery());
-  if (S.phase === "files") return viewFiles().then((v) => mount(v));
+  if (S.phase === "files") return viewFiles().then((v) => mount(shell("files", v)));
 }
 
 function viewGate() {
@@ -1964,23 +2018,59 @@ function answered(st, inp) {
   return inp.text.trim().length > 0;
 }
 
-async function viewRiddle() {
-  if (!S.stations) return h("div", { class: "center muted" }, "Lade Rätsel …");
-  if (S.error) return h("div", { class: "wrap" }, msg("err", S.error));
-  const st = S.stations[S.cur], inp = S.inputs[S.cur];
+// Stationen, die jetzt dran sind (bei „Zu zweit“ nur die der aktuellen Person).
+function turnStations() {
   const [from, to] = levelRange();
-  const last = S.cur === to - 1;
-  const multi = S.levels.length > 1;
+  const all = Array.from({ length: to - from }, (_, i) => from + i);
+  return S.two ? all.filter((i) => S.two.owner[i] === S.turn) : all;
+}
+
+const KINDS = {
+  question: ["Frage", '<path d="M4 5h16v11H9l-5 4z"/><path d="M10 9a2 2 0 1 1 2.7 2c-.5.2-.7.6-.7 1.2M12 14v.01"/>'],
+  choice: ["Auswahl", '<path d="m4 6 1.5 1.5L8 5M4 12l1.5 1.5L8 11M4 18l1.5 1.5L8 17M11 6h9M11 12h9M11 18h9"/>'],
+  image_sequence: ["Bilder", '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m4 18 5-4 3 2 4-5 4 5"/>'],
+  image_point: ["Bildstelle", '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>'],
+  places: ["Ort", '<path d="M12 21s-7-6-7-11a7 7 0 0 1 14 0c0 5-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/>'],
+  match: ["Zuordnen", '<circle cx="5" cy="7" r="2"/><circle cx="19" cy="17" r="2"/><circle cx="5" cy="17" r="2"/><circle cx="19" cy="7" r="2"/><path d="M7 7c6 0 4 10 10 10M7 17c6 0 4-10 10-10"/>'],
+  melody: ["Melodie", '<circle cx="7" cy="18" r="3"/><circle cx="18" cy="16" r="3"/><path d="M10 18V6l11-2v12"/>'],
+  rhythm: ["Rhythmus", '<path d="M4 9v6M8 5v14M12 9v6M16 4v16M20 9v6"/>'],
+};
+KINDS.image_radius = KINDS.geo_point = KINDS.places;
+// Nur feste Zeichnungen, nie Inhalte vom Stick.
+const svg = (markup) => { const t = document.createElement("template"); t.innerHTML = markup; return t.content.firstChild; };
+const icon = (paths) => svg(`<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`);
+const cube = () => svg(`<svg class="cube" viewBox="0 0 200 215" fill="none"><g stroke="#a7f3d0" stroke-width="1.2"><path d="M100 8 186 56v102l-86 50-86-50V56z" fill="rgba(52,211,153,.07)"/><path d="M14 56l86 48 86-48M100 104v104" opacity=".8"/></g><g stroke="#34d399" stroke-width="2" fill="rgba(52,211,153,.12)">${[60, 90, 120, 150].map((y) => `<ellipse cx="100" cy="${y}" rx="40" ry="13"/><path d="M60 ${y}v14M140 ${y}v14"/>`).join("")}</g><circle class="ring" cx="100" cy="108" r="72" stroke="#34d399" stroke-dasharray="30 14 6 14" opacity=".7"/><g transform="translate(78 92)"><rect y="18" width="44" height="34" rx="6" fill="#34d399"/><path d="M9 18v-6a13 13 0 0 1 26 0v6" stroke="#34d399" stroke-width="6"/><circle cx="22" cy="33" r="5" fill="#04231a"/></g></svg>`);
+
+// Rahmen mit Kopfzeile und Seitenleiste
+function shell(area, content) {
+  const open = area === "files";
+  const nav = (label, on, paths) => h("div", { class: "nav" + (on ? " on" : "") }, icon(paths), label);
+  return h("div", { class: "shell" },
+    h("header", {}, icon('<path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>'),
+      h("div", {}, h("b", {}, (S.intro && S.intro.title) || "riddle-vault"), h("small", {}, "RÄTSEL-TRESOR")),
+      h("span", { class: "status" }, open ? "● TRESOR OFFEN" : "● TRESOR GESPERRT")),
+    h("div", { class: "shell-body" },
+      h("aside", {}, h("h4", {}, "BEREICHE"),
+        nav("Rätsel", !open, KINDS.choice[1]),
+        nav("Daten-Tresor", open, '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>')),
+      h("div", { class: "shell-main" }, content)));
+}
+
+// Inhalt einer geöffneten Kachel
+function stationBody(idx) {
+  const st = S.stations[idx], inp = S.inputs[idx];
+  S.cur = idx;
   let body;
   if (st.type === "image_sequence") {
     body = h("div", {},
+      st.text ? h("h2", {}, st.text) : null,
       h("p", {}, st.ordered ? `Wähle ${st.pick} Bilder in der richtigen Reihenfolge.` : `Wähle die ${st.pick} richtigen Bilder.`),
       imagePicker({ images: st.images, selection: inp.selection, ordered: st.ordered, order: S.order && S.order[S.cur],
         onToggle: (i) => { const p = inp.selection.indexOf(i);
           if (p >= 0) inp.selection.splice(p, 1); else if (inp.selection.length < st.pick) inp.selection.push(i);
           renderStick(); } }));
   } else if (st.type === "image_point") {
-    body = h("div", {}, h("p", {}, "Tippe die richtige Stelle an."),
+    body = h("div", {}, st.text ? h("h2", {}, st.text) : null, h("p", {}, "Tippe die richtige Stelle an."),
       pointPicker({ src: st.image, cols: st.cols, rows: st.rows, point: inp.point, showGrid: false, onPick: (p) => { inp.point = p; renderStick(); } }));
   } else if (st.type === "image_radius") {
     body = h("div", {}, h("h2", {}, st.text || "Wo ist es?"),
@@ -2002,7 +2092,7 @@ async function viewRiddle() {
     const add = (p) => { if (inp.marks.length < st.count) { inp.marks.push(st.image ? [p.x, p.y] : [p.lat, p.lon]); renderStick(); } };
     const names = st.labels.map((l, i) => l || `Ort ${i + 1}`);
     const marks = inp.marks.map(([a, b], i) => st.image ? { x: a, y: b, r: 0, n: i + 1 } : { lat: a, lon: b, radius: 0, n: i + 1 });
-    body = h("div", {}, h("h2", {}, st.text ? `Ortsrätsel „${st.text}“` : "Ortsrätsel"),
+    body = h("div", {}, h("h2", {}, st.text || "Ortsrätsel"),
       h("p", {}, st.count === 1 ? "Markiere den richtigen Ort." : `Markiere die gesuchten Orte. Mindestens ${st.need} von ${st.count} müssen stimmen. Die Reihenfolge der Markierungen ist egal.`),
       st.labels.some(Boolean) ? h("p", { class: "muted" }, "Gesucht: " + names.join(" · ")) : null,
       st.image ? imageMarks({ src: st.image, marks, onPick: add })
@@ -2018,69 +2108,111 @@ async function viewRiddle() {
     const mel = st.type === "melody";
     body = h("div", {}, h("h2", {}, st.text || (mel ? "Sing oder summe die Melodie" : "Klopfe den Rhythmus")),
       h("p", {}, mel ? `Sing oder summe die Melodie am Stück (${st.notes} Töne). Tonart und Tempo sind egal.` : `Klopfe den Rhythmus (${st.taps} Schläge). Das Tempo ist egal.`),
-      (mel ? melodyRecorder : rhythmRecorder)({ rec: inp.rec, max: mel ? st.notes : st.taps, onChange: () => { nextBtn.disabled = !answered(st, inp) || S.busy; } }));
+      (mel ? melodyRecorder : rhythmRecorder)({ rec: inp.rec, max: mel ? st.notes : st.taps, onChange: () => {} }));
   } else if (st.type === "geo_point") {
     body = h("div", {}, h("h2", {}, st.text || "Wo ist es?"),
       h("p", { class: "muted small" }, "Suche oder verschiebe die Karte, zoome hinein und klicke den richtigen Ort an. Braucht Internet."),
       geoMap({ view: inp.view, point: inp.point, radius: 0, onPick: (p) => { inp.point = p; renderStick(); } }));
   } else {
     const chips = h("div", { class: "chips" });
-    const ta = h("textarea", { placeholder: "Antworte in normalen Worten …" }, inp.text);
+    const ta = h("textarea", { placeholder: "Antworte in normalen Worten …", autocomplete: "off", spellcheck: "false", class: S.peek ? "" : "secret" }, inp.text);
     const update = async () => {
       const ws = await invoke("analyze_answer", { text: ta.value });
       chips.replaceChildren(...(ws.length ? [h("span", { class: "muted small" }, "erkannt:")] : []), ...ws.map((w) => h("span", { class: "chip" }, w)));
     };
-    ta.addEventListener("input", () => { inp.text = ta.value; nextBtn.disabled = !answered(st, inp); update(); });
+    ta.addEventListener("input", () => { inp.text = ta.value; update(); });
     setTimeout(() => { ta.focus(); update(); }, 0);
-    body = h("div", {}, h("h2", {}, st.text), ta, chips,
+    chips.hidden = !S.peek;
+    body = h("div", {}, h("h2", {}, st.text), ta,
+      h("label", { class: "check small" }, h("input", { type: "checkbox", checked: S.peek, onchange: (e) => { S.peek = e.target.checked; renderStick(); } }), "Eingabe anzeigen"),
+      chips,
       h("p", { class: "muted small", style: "margin-top:8px" }, "Kurze Antworten funktionieren am besten."));
   }
-  const next = () => last ? doUnlock() : (S.cur++, renderStick());
-  const nextBtn = h("button", { class: "primary", disabled: !answered(st, inp) || S.busy, onclick: next },
-    last ? (multi ? `Ebene ${S.level + 1} entsperren` : "Entsperren") : "Weiter →");
-  const opt = S.optional.includes(S.cur);
-  return h("div", { class: "wrap" },
-    h("div", { class: "dots" }, S.stations.slice(from, to).map((_, i) => h("i", { class: from + i <= S.cur ? "on" : "" }))),
-    h("div", { class: "panel" },
-      h("div", { class: "muted small" }, (multi ? `Ebene ${S.level + 1} von ${S.levels.length} · ` : "") + `Station ${S.cur - from + 1} von ${to - from}`),
-      opt ? h("p", { class: "msg warn" }, `Kann-Station: Von den ${S.optional.length} Kann-Stationen müssen ${S.optNeed} stimmen. Weißt du diese nicht, überspringe sie.`) : null,
+  return body;
+}
+
+function closeStation() { S.openSt = null; renderStick(); }
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.phase === "riddle" && S.openSt != null) closeStation(); });
+
+function stationSheet(list) {
+  const i = S.openSt, st = S.stations[i], pos = list.indexOf(i), next = list[pos + 1];
+  const grow = S.grow; S.grow = false;
+  return h("div", { class: "veil", onclick: (e) => { if (e.target.classList.contains("veil")) closeStation(); } },
+    h("div", { class: "sheet" + (grow ? " grow" : ""), role: "dialog" },
+      h("div", { class: "muted small" }, `Station ${pos + 1} von ${list.length}`),
       st.hint ? h("p", { class: "muted" }, "Hinweis: " + st.hint) : null,
-      body),
-    S.busy ? h("div", { class: "panel" }, h("p", { id: "ustep" }, "Prüfe das Rätsel …"), h("div", { class: "progress" }, h("div", { id: "ubar", style: "width:5%" }))) : null,
-    S.unlockMsg ? S.unlockMsg : null,
-    h("div", { class: "row spread" },
-      h("button", { disabled: S.busy, onclick: () => { if (S.cur > from) S.cur--; else S.phase = S.open.some(Boolean) ? "files" : "intro"; S.unlockMsg = null; renderStick(); } }, "← Zurück"),
-      h("div", { class: "row" },
-        opt ? h("button", { disabled: S.busy, onclick: () => { const inp2 = S.inputs[S.cur];
-          // Halbe Antworten verwerfen, damit „übersprungen“ eindeutig ist
-          if ("text" in inp2) inp2.text = ""; if (inp2.selection) inp2.selection.length = 0; if (inp2.marks) inp2.marks.length = 0;
-          if ("point" in inp2) inp2.point = null; if (inp2.pairs) inp2.pairs.fill(null); if (inp2.points) inp2.points.fill(null);
-          next(); } }, "Überspringen") : null,
-        nextBtn)));
+      stationBody(i),
+      h("div", { class: "row spread", style: "margin-top:16px" },
+        h("button", { class: "to-overview", onclick: closeStation }, "Zur Übersicht"),
+        h("button", { class: "primary apply", onclick: () => { if (next == null) return closeStation(); S.openSt = next; S.grow = true; renderStick(); } },
+          next == null ? "Übernehmen" : "Übernehmen und weiter →"))));
+}
+
+async function viewRiddle() {
+  if (!S.stations) return h("div", { class: "center muted" }, "Lade Rätsel …");
+  if (S.error) return h("div", { class: "wrap" }, msg("err", S.error));
+  const [from] = levelRange();
+  const multi = S.levels.length > 1;
+  if (S.handover) return shell("riddle", h("div", { class: "panel hero-text", style: "text-align:center" }, cube(),
+    h("h2", {}, "Jetzt ist Person 2 dran"), h("p", { class: "muted" }, "Gib das Gerät weiter. Die Antworten von Person 1 werden nicht angezeigt."),
+    h("button", { class: "primary", onclick: () => { S.handover = false; renderStick(); } }, "Ich bin Person 2")));
+  const list = turnStations();
+  const done = list.filter((i) => answered(S.stations[i], S.inputs[i])).length;
+  const first = S.two && S.turn === 1;
+  const needKey = S.two && S.two.sticks && !first;
+  const ready = list.length > 0 && done === list.length && !(needKey && !S.second) && !S.busy;
+  const keyInput = h("input", { type: "file", accept: ".rvkey", id: "keyfile", onchange: async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    S.second = Array.from(new Uint8Array(await file.slice(0, 1024).arrayBuffer())); S.secondName = file.name; renderStick();
+  } });
+  return h("div", {}, shell("riddle", h("div", {},
+    h("div", { class: "panel hero" }, cube(),
+      h("div", {},
+        h("h2", {}, S.two ? `Person ${S.turn}: Löse deinen Teil` : "Löse das Rätsel"),
+        h("p", { class: "muted" }, (multi ? `Ebene ${S.level + 1} von ${S.levels.length} · ` : "") + "Klicke eine Kachel an. Ob alles stimmt, zeigt sich erst am Ende."),
+        h("div", { class: "progress" }, h("div", { style: `width:${list.length ? done / list.length * 100 : 0}%` })),
+        h("p", { class: "muted small" }, `${done} von ${list.length} beantwortet`),
+        needKey ? h("div", {}, h("label", { for: "keyfile" }, "Schlüsseldatei vom zweiten Stick (riddle-vault-zweitschluessel.rvkey)"), keyInput,
+          S.secondName ? h("p", { class: "small ok-text" }, "✓ " + S.secondName) : null) : null,
+        S.busy ? h("div", {}, h("p", { id: "ustep" }, "Prüfe das Rätsel …"), h("div", { class: "progress" }, h("div", { id: "ubar", style: "width:5%" }))) : null,
+        S.unlockMsg ? S.unlockMsg : null,
+        h("div", { class: "row spread" },
+          h("button", { disabled: S.busy, onclick: () => { resetInputs(); S.phase = S.open.some(Boolean) ? "files" : "intro"; S.unlockMsg = null; renderStick(); } }, "← Zurück"),
+          h("button", { class: "primary unlock", disabled: !ready, onclick: () => {
+            if (first) { S.turn = 2; S.handover = true; S.unlockMsg = null; return renderStick(); }
+            doUnlock();
+          } }, first ? "Fertig, an Person 2 übergeben" : multi ? `Ebene ${S.level + 1} entsperren` : "Tresor entsperren")))),
+    h("div", { class: "tiles" }, list.map((i, pos) => {
+      const st = S.stations[i], [label, paths] = KINDS[st.type] || KINDS.question;
+      return h("button", { class: "tile", "data-i": i, disabled: S.busy, onclick: () => { S.openSt = i; S.grow = true; renderStick(); } },
+        icon(paths), answered(st, S.inputs[i]) ? h("span", { class: "done" }, "✓ beantwortet") : null,
+        h("span", {}, h("span", { class: "n" }, `STATION ${pos + 1}`), h("span", { class: "t" }, label)));
+    })))),
+    S.openSt != null && !S.busy && list.includes(S.openSt) ? stationSheet(list) : null);
 }
 
 async function doUnlock() {
   S.busy = true; S.unlockMsg = null; renderStick();
   try {
     const [from, to] = levelRange();
-    const inputs = S.inputs.slice(from, to).map((i, k) =>
-      // Übersprungene Kann-Station: leere Antwort
-      S.optional.includes(from + k) && !answered(S.stations[from + k], i) ? { type: "question", text: "" } :
+    const inputs = S.inputs.slice(from, to).map((i) =>
       i.type === "image_point" ? { type: i.type, x: i.point.x, y: i.point.y } :
       i.type === "geo_point" ? { type: i.type, lat: i.point.lat, lon: i.point.lon } :
       i.type === "places" ? { type: "places", marks: i.marks } :
       i.type === "match" ? { type: "match", pairs: i.pairs, points: i.points } :
       i.type === "melody" ? { type: "melody", intervals: intervalsOf(i.rec.notes || []) } :
       i.type === "rhythm" ? { type: "rhythm", iois: ioisOf(i.rec.taps || []) } : i);
-    const r = await invoke("stick_unlock", { level: S.level, inputs });
+    const r = await invoke("stick_unlock", { level: S.level, inputs, second: S.second });
     S.busy = false;
-    if (r.result === "unlocked") { S.fsLevel = S.level; await showOpened(); }
+    if (r.result === "unlocked") { resetInputs(); S.fsLevel = S.level; await showOpened(); }
     else if (r.result === "too_many") S.unlockMsg = msg("warn", "Deine Antworten enthalten zu viele Wörter. Bitte die Antworten kürzer fassen und erneut versuchen.");
     else {
       S.attempts = r.attempts;
       if (r.result === "no_attempts_left" || (r.attempts && r.attempts.state !== "remaining" && r.attempts.state !== "unlimited")) { S.phase = "intro"; return renderStick(); }
       const left = r.attempts && r.attempts.state === "remaining" ? ` Noch ${r.attempts.left} Versuch(e).` : "";
-      S.unlockMsg = msg("err", "Das Rätsel ist nicht gelöst. Welche Station falsch ist, verrät der Stick nicht – prüfe deine Antworten." + left); S.cur = levelRange()[0];
+      S.unlockMsg = msg("err", "Das Rätsel ist nicht gelöst. Welche Station falsch ist, verrät der Stick nicht – prüfe deine Antworten." + left); S.openSt = null;
+      // Zu zweit: alles leeren, sonst sähe die eine Person die Antworten der anderen.
+      if (S.two) { const note = S.unlockMsg; resetInputs(); S.unlockMsg = note; }
     }
   } catch (e) { S.busy = false; S.unlockMsg = msg("err", errText(e)); }
   renderStick();

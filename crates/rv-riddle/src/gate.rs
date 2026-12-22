@@ -14,7 +14,7 @@
 //! nicht als Bild oder Video lesbar.
 
 use crate::normalize::canonical_phrase;
-use rv_core::crypto::{argon2id, random_array, SecretKey};
+use rv_core::crypto::{argon2id, random_array, sha256, SecretKey};
 use rv_core::vault::{BlobOpener, BlobSealer, CHUNK_SIZE};
 use rv_core::{Error, KdfParams};
 use serde::{Deserialize, Serialize};
@@ -146,6 +146,66 @@ pub fn open_bytes(gate: &SecretKey, name: &str, data: &[u8]) -> Result<Vec<u8>, 
     Ok(out)
 }
 
+/// Name der Schlüsseldatei auf dem zweiten Stick.
+pub const SECOND_FILE: &str = "riddle-vault-zweitschluessel.rvkey";
+
+/// Zu zweit öffnen: wem welche Station gehört und ob ein zweiter Stick nötig ist.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TwoPerson {
+    /// Je Station 1 oder 2
+    pub owner: Vec<u8>,
+    #[serde(default)]
+    pub sticks: bool,
+    /// Prüfwert der Schlüsseldatei (leer ohne zweiten Stick)
+    #[serde(default)]
+    pub check: String,
+}
+
+impl TwoPerson {
+    /// Jede Person braucht in der ersten Ebene eine eigene Pflicht-Station, sonst käme eine
+    /// allein hinein.
+    pub fn validate(&self, level_ends: &[usize], optional: &[usize]) -> Result<(), String> {
+        let n = level_ends.last().copied().unwrap_or(0);
+        if self.owner.len() != n || self.owner.iter().any(|&p| p != 1 && p != 2) {
+            return Err("Zu zweit: Jede Station braucht Person 1 oder Person 2.".into());
+        }
+        let first = level_ends.first().copied().unwrap_or(0);
+        for person in [1, 2] {
+            if !(0..first).any(|i| self.owner[i] == person && !optional.contains(&i)) {
+                return Err(format!(
+                    "Zu zweit: Person {person} braucht in der ersten Ebene eine Pflicht-Station."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Tor-Schlüssel des Rätsels, wenn die Schlüsseldatei des zweiten Sticks dazugehört.
+    pub fn riddle_gate(
+        &self,
+        gate: &SecretKey,
+        second: Option<&[u8]>,
+    ) -> Result<SecretKey, String> {
+        if !self.sticks {
+            return Ok(SecretKey(*gate.as_bytes()));
+        }
+        let secret = second.ok_or("Bitte die Schlüsseldatei vom zweiten Stick auswählen.")?;
+        if second_check(secret) != self.check {
+            return Err("Diese Schlüsseldatei gehört nicht zu diesem Stick.".into());
+        }
+        Ok(SecretKey(sha256(&[
+            b"rv/second/v1",
+            gate.as_bytes(),
+            secret,
+        ])))
+    }
+}
+
+/// Prüfwert einer Schlüsseldatei.
+pub fn second_check(secret: &[u8]) -> String {
+    hex::encode(sha256(&[b"rv/second/check", secret]))
+}
+
 /// Verschlüsselte Inhalte: alles, was Fremde ohne Passwort nicht sehen sollen.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
@@ -180,6 +240,8 @@ pub struct Manifest {
     /// Aufgefüllter Stick: Anzahl der Blöcke im Datenordner (0 = nicht aufgefüllt)
     #[serde(default)]
     pub pool: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two: Option<TwoPerson>,
 }
 
 /// Wörter einer Zuordnen-Station (links/rechts, "" = Bild)
@@ -323,6 +385,26 @@ mod tests {
         // Pfadanteile werden ignoriert
         let ct = seal_bytes(&k, "x/../a.bin", b"hi").unwrap();
         assert_eq!(open_bytes(&k, "a.bin", &ct).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn two_person_rules_and_key_file() {
+        let secret = [7u8; 32];
+        let t = TwoPerson {
+            owner: vec![1, 2, 2],
+            sticks: true,
+            check: second_check(&secret),
+        };
+        assert!(t.validate(&[3], &[]).is_ok());
+        // Person 1 hätte nur eine Kann-Station
+        assert!(t.validate(&[3], &[0]).is_err());
+        // Person 2 fehlt in der ersten Ebene
+        assert!(t.validate(&[1, 3], &[]).is_err());
+        let gate = SecretKey::random();
+        assert!(t.riddle_gate(&gate, None).is_err());
+        assert!(t.riddle_gate(&gate, Some(&[8u8; 32])).is_err());
+        let mixed = t.riddle_gate(&gate, Some(&secret)).unwrap();
+        assert_ne!(mixed.as_bytes(), gate.as_bytes());
     }
 
     #[test]

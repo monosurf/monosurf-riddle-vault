@@ -30,68 +30,113 @@ pub struct HiddenPublic {
     pub optional: Option<Optional>,
 }
 
-/// Höchstzahl der Kann-Stationen (hält das Durchprobieren beim Öffnen klein).
+/// Höchstzahl der Kann-Stationen.
 pub const MAX_OPTIONAL: usize = 6;
+/// Höchstzahl der Kann-Stationen, die falsch sein dürfen (hält das Öffnen kurz).
+pub const MAX_MISS: usize = 2;
+/// Feste Anzahl der Einträge, damit ihre Zahl nichts über Ebenen oder Stationen verrät.
+const WRAPS: usize = 128;
+/// Obergrenze aller Versuche eines Öffnens mit Kann-Stationen.
+const MAX_TRIES: usize = 512;
 
-/// Kann-Stationen: höchstens `miss` davon dürfen falsch oder leer sein.
+/// Kann-Stationen. Welche es sind, steht nirgends: Je erlaubter Stationsauswahl gibt es einen
+/// Eintrag (Ebenen-Schlüssel XOR Ableitung aus den Antworten), dazwischen Zufall.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Optional {
-    /// Indizes der Kann-Stationen, aufsteigend
-    pub stations: Vec<usize>,
+    /// So viele Stationen dürfen höchstens falsch sein.
     pub miss: usize,
-    /// Je Stationsanfang (1..n) ein Anteil pro Kann-Station darin; leer, wenn dort keine nötig ist.
-    pub shares: Vec<Vec<String>>,
-}
-
-impl Optional {
-    /// Kann-Stationen im Stationsanfang `end` und wie viele davon stimmen müssen.
-    pub fn part(&self, end: usize) -> (&[usize], usize) {
-        let m = self.stations.iter().take_while(|&&i| i < end).count();
-        (&self.stations[..m], m.saturating_sub(self.miss))
-    }
-}
-
-fn mask(end: usize, station: usize, secret: &SecretKey) -> [u8; 32] {
-    sha256(&[
-        b"rv/optional/v1",
-        &[end as u8, station as u8],
-        secret.as_bytes(),
-    ])
+    /// 33 Bytes je Eintrag: Schlüssel und (verdeckt) „höchste Ebene“.
+    pub wraps: Vec<String>,
 }
 
 fn xor(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     std::array::from_fn(|i| a[i] ^ b[i])
 }
 
-/// Alle Auswahlen von `k` aus `0..m`.
-fn subsets(m: usize, k: usize) -> Vec<Vec<usize>> {
-    (0u32..1 << m)
-        .filter(|b| b.count_ones() as usize == k)
-        .map(|b| (0..m).filter(|i| b & (1 << i) != 0).collect())
-        .collect()
+/// Ableitung für eine Stationsauswahl `set` (Bit i = Station i) mit ihren Antwort-Geheimnissen.
+fn set_key(
+    gate: Option<&SecretKey>,
+    set: u64,
+    secrets: &[&SecretKey],
+    salt: &[u8],
+    kdf: KdfParams,
+) -> Result<SecretKey, Error> {
+    let tag = SecretKey(sha256(&[b"rv/set/v1", &set.to_le_bytes()]));
+    let mut refs = vec![&tag];
+    refs.extend_from_slice(secrets);
+    level_key(gate, &refs, salt, kdf)
 }
 
-/// Ein Durchprobier-Fall eines Stationsanfangs: je Station in `stations` ein Kandidat.
-struct Case {
-    stations: Vec<usize>,
-    /// Anzahl Pflicht-Stationen am Anfang von `stations`
-    required: usize,
+fn top_mask(key: &SecretKey) -> u8 {
+    sha256(&[b"rv/set/top", key.as_bytes()])[0]
 }
 
-fn cases(end: usize, opt: Option<&Optional>) -> Vec<Case> {
-    let (optional, need) = opt.map_or((&[][..], 0), |o| o.part(end));
-    let required: Vec<usize> = (0..end).filter(|i| !optional.contains(i)).collect();
-    subsets(optional.len(), need)
-        .into_iter()
-        .map(|s| Case {
-            required: required.len(),
-            stations: required
-                .iter()
-                .copied()
-                .chain(s.into_iter().map(|j| optional[j]))
-                .collect(),
-        })
-        .collect()
+/// Schlüssel der nächst niedrigeren Ebene.
+fn level_down(key: &SecretKey) -> SecretKey {
+    key.derive(b"rv/level/down")
+}
+
+fn members(set: u64) -> Vec<usize> {
+    (0..64).filter(|i| set & (1 << i) != 0).collect()
+}
+
+/// Alle Stationsanfänge mit höchstens `miss` ausgelassenen Stationen; die wahrscheinlichsten zuerst.
+fn sets(n: usize, miss: usize) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for end in (1..=n).rev() {
+        let full = (1u64 << end) - 1;
+        let mut level = vec![full];
+        for _ in 0..=miss {
+            let mut next = Vec::new();
+            for &s in &level {
+                if s != 0 && !out.contains(&s) {
+                    out.push(s);
+                }
+                for i in members(s) {
+                    let t = s & !(1 << i);
+                    if !next.contains(&t) {
+                        next.push(t);
+                    }
+                }
+            }
+            level = next;
+        }
+    }
+    out
+}
+
+/// Alle Kandidaten-Kombinationen der Stationen; `f` bricht mit `true` ab.
+fn each_combo(
+    cand: &[Vec<SecretKey>],
+    stations: &[usize],
+    f: &mut dyn FnMut(&[usize], &[&SecretKey]) -> Result<bool, RiddleError>,
+) -> Result<bool, RiddleError> {
+    if stations.iter().any(|&i| cand[i].is_empty()) {
+        return Ok(false);
+    }
+    let mut idx = vec![0usize; stations.len()];
+    loop {
+        let refs: Vec<&SecretKey> = stations
+            .iter()
+            .zip(&idx)
+            .map(|(&i, &k)| &cand[i][k])
+            .collect();
+        if f(&idx, &refs)? {
+            return Ok(true);
+        }
+        let mut p = idx.len();
+        loop {
+            if p == 0 {
+                return Ok(false);
+            }
+            p -= 1;
+            idx[p] += 1;
+            if idx[p] < cand[stations[p]].len() {
+                break;
+            }
+            idx[p] = 0;
+        }
+    }
 }
 
 /// Ein Tresor-Platz nach dem Bauen.
@@ -154,48 +199,24 @@ pub fn build_hidden_optional(
     optional.sort_unstable();
     optional.dedup();
     if !optional.is_empty() {
-        if optional.len() > MAX_OPTIONAL {
+        if optional.len() > MAX_OPTIONAL || specs.len() > 60 {
             return Err(RiddleError::Invalid(format!(
                 "Höchstens {MAX_OPTIONAL} Kann-Stationen"
             )));
         }
-        if optional.iter().any(|&i| i >= specs.len()) || miss == 0 || miss >= optional.len() {
+        if optional.iter().any(|&i| i >= specs.len())
+            || miss == 0
+            || miss >= optional.len()
+            || miss > MAX_MISS
+        {
             return Err(RiddleError::Invalid("Kann-Stationen ungültig".into()));
         }
     }
-    let (stations, secrets) = build_stations(specs, &opts)?;
-    // Je Stationsanfang ein eigenes Teilgeheimnis; so verraten die Daten keine Ebenen.
-    let mut shared: Vec<Option<SecretKey>> = vec![None; specs.len()];
-    let opt = (!optional.is_empty()).then(|| {
-        let mut o = Optional {
-            stations: optional.clone(),
-            miss,
-            shares: Vec::new(),
-        };
-        for end in 1..=specs.len() {
-            let (part, need) = o.part(end);
-            let mut row = Vec::new();
-            if need > 0 {
-                let s = SecretKey::random();
-                for (share, &i) in crate::places::split(s.as_bytes(), part.len(), need)
-                    .iter()
-                    .zip(part)
-                {
-                    row.push(hex::encode(xor(share, &mask(end, i, &secrets[i]))));
-                }
-                shared[end - 1] = Some(s);
-            }
-            o.shares.push(row);
-        }
-        o
-    });
     // Jede Ebene muss mindestens eine richtige Antwort mehr verlangen als die darunter.
     let mut before = 0;
     for &end in level_ends {
-        let needed = opt.as_ref().map_or(end, |o| {
-            let (part, need) = o.part(end);
-            end - part.len() + need
-        });
+        let m = optional.iter().filter(|&&i| i < end).count();
+        let needed = end - m.min(miss);
         if needed <= before {
             return Err(RiddleError::Invalid(
                 "Eine Ebene verlangt durch die Kann-Stationen nichts Zusätzliches: dort eine Pflicht-Station setzen.".into(),
@@ -203,12 +224,61 @@ pub fn build_hidden_optional(
         }
         before = needed;
     }
+    let (stations, secrets) = build_stations(specs, &opts)?;
     // Ein Durchlauf je Argon2 (t = 1), weil je Versuch mehrere Ableitungen nötig sind.
-    let kdf = KdfParams {
+    let mut kdf = KdfParams {
         t: 1,
         ..opts.riddle_kdf
     };
+    // Mit Kann-Stationen sind es noch mehr Ableitungen: halber Speicher.
+    if !optional.is_empty() {
+        kdf.m_kib = (kdf.m_kib / 2).max(KdfParams::TEST.m_kib);
+    }
     let salt: [u8; 16] = random_array();
+    let gate_key = gate.map(|(_, k)| k);
+    // Ebenen-Schlüssel, niedrigste Ebene zuerst
+    let mut level_keys: Vec<SecretKey> = Vec::new();
+    let opt = if optional.is_empty() {
+        for &end in level_ends {
+            let refs: Vec<&SecretKey> = secrets[..end].iter().collect();
+            level_keys.push(level_key(gate_key, &refs, &salt, kdf)?);
+        }
+        None
+    } else {
+        let mut key = SecretKey::random();
+        for _ in level_ends {
+            level_keys.push(SecretKey(*key.as_bytes()));
+            key = level_down(&key);
+        }
+        level_keys.reverse();
+        let mut wraps: Vec<String> = Vec::new();
+        for (k, &end) in level_ends.iter().enumerate() {
+            let here: Vec<usize> = optional.iter().copied().filter(|&i| i < end).collect();
+            for skip in 0u32..1 << here.len() {
+                if skip.count_ones() as usize > miss {
+                    continue;
+                }
+                let set = here
+                    .iter()
+                    .enumerate()
+                    .filter(|(b, _)| skip & (1 << b) != 0)
+                    .fold((1u64 << end) - 1, |s, (_, &i)| s & !(1 << i));
+                let refs: Vec<&SecretKey> = members(set).into_iter().map(|i| &secrets[i]).collect();
+                let d = set_key(gate_key, set, &refs, &salt, kdf)?;
+                let mut entry = xor(level_keys[k].as_bytes(), d.as_bytes()).to_vec();
+                entry.push(u8::from(k + 1 == level_ends.len()) ^ top_mask(&d));
+                wraps.push(hex::encode(entry));
+            }
+        }
+        while wraps.len() < WRAPS {
+            let mut e = random_array::<32>().to_vec();
+            e.extend(random_array::<1>());
+            wraps.push(hex::encode(e));
+        }
+        // Reihenfolge verrät nichts
+        wraps.sort();
+        Some(Optional { miss, wraps })
+    };
     let public = RiddlePublic {
         version: crate::riddle::RIDDLE_VERSION,
         station_kdf: opts.station_kdf,
@@ -237,29 +307,14 @@ pub fn build_hidden_optional(
     if decoy {
         ranks[order[level_ends.len()]] = Some(0);
     }
-    let gate_key = gate.map(|(_, k)| k);
     let mut out = Vec::new();
     for rank in ranks {
         let master = SecretKey::random();
         let mut header = Header::new();
         header.riddle = json.clone();
         let wrap = match rank {
-            Some(r) => {
-                let end = if r == 0 {
-                    0
-                } else {
-                    level_ends[r as usize - 1]
-                };
-                let part: &[usize] = opt.as_ref().map_or(&[], |o| o.part(end).0);
-                let mut refs: Vec<&SecretKey> = (0..end)
-                    .filter(|i| !part.contains(i))
-                    .map(|i| &secrets[i])
-                    .collect();
-                if end > 0 {
-                    refs.extend(shared[end - 1].as_ref());
-                }
-                level_key(gate_key, &refs, &salt, kdf)?
-            }
+            Some(0) => level_key(gate_key, &[], &salt, kdf)?,
+            Some(r) => SecretKey(*level_keys[r as usize - 1].as_bytes()),
             None => SecretKey::random(),
         };
         header.set_slot_with_key(&master, SlotKind::Riddle, kdf, &salt, &wrap)?;
@@ -342,38 +397,46 @@ pub fn unlock_hidden(
     }
     let cand = filtered_candidates_from(&public, 0, inputs, thesaurus)?;
     let opt = hidden.optional.as_ref();
-    if let Some(o) = opt {
-        let ok = o.stations.len() <= MAX_OPTIONAL
-            && o.stations.windows(2).all(|w| w[0] < w[1])
-            && o.stations.iter().all(|&i| i < n)
-            && o.shares.len() == n;
-        if !ok {
-            return Err(RiddleError::Invalid("Kann-Stationen".into()));
+    let wraps: Vec<([u8; 32], u8)> = match opt {
+        Some(o) => {
+            if o.miss > MAX_MISS || o.wraps.len() > WRAPS || n > 60 {
+                return Err(RiddleError::Invalid("Kann-Stationen".into()));
+            }
+            o.wraps
+                .iter()
+                .map(|h| {
+                    let v = hex::decode(h).ok()?;
+                    Some((v.get(..32)?.try_into().ok()?, *v.get(32)?))
+                })
+                .collect::<Option<_>>()
+                .ok_or_else(|| RiddleError::Invalid("Eintrag".into()))?
         }
-    }
-    let product = |c: &Case| {
-        c.stations
-            .iter()
-            .fold(1usize, |a, &i| a.saturating_mul(cand[i].len()))
+        None => Vec::new(),
     };
-    // Kombinationen je Stationsanfang (0 = zu viele Stationen ohne Kandidaten)
-    let mut counts = Vec::with_capacity(n);
-    for end in 1..=n {
-        let combos = cases(end, opt)
+    // Stationsauswahlen, die probiert werden (ohne Kann: nur die Stationsanfänge)
+    let tries: Vec<u64> = match opt {
+        Some(o) => sets(n, o.miss),
+        None => (1..=n)
+            .rev()
+            .map(|e| if e >= 64 { u64::MAX } else { (1u64 << e) - 1 })
+            .collect(),
+    };
+    let mut total = 0usize;
+    for &set in &tries {
+        let combos = members(set)
             .iter()
-            .fold(0usize, |a, c| a.saturating_add(product(c)));
-        if combos > public.max_combinations {
+            .fold(1usize, |a, &i| a.saturating_mul(cand[i].len()));
+        total = total.saturating_add(if opt.is_none() { combos.max(1) } else { combos });
+        if combos > public.max_combinations || (opt.is_some() && total > MAX_TRIES) {
             return Ok(HiddenResult::TooManyCombinations {
-                combinations: combos,
+                combinations: combos.max(total),
             });
         }
-        counts.push(combos);
     }
+    total += 1;
     if !before_attempt() {
         return Ok(HiddenResult::Refused);
     }
-    // Jeder Stationsanfang kostet mindestens eine Ableitung, damit die Dauer nichts verrät.
-    let total: usize = counts.iter().map(|&c| c.max(1)).sum::<usize>() + 1;
     let mut done = 0usize;
     let try_slots = |wrap: &SecretKey| -> Vec<Opened> {
         headers
@@ -386,88 +449,78 @@ pub fn unlock_hidden(
             })
             .collect()
     };
+    // Höchste Ebene zuerst
     let mut areas: Vec<Opened> = Vec::new();
-    // Gefundener Kandidat je Station der längsten Lösung
-    let mut solved: Vec<Option<usize>> = vec![None; n];
-    for end in (1..=n).rev() {
-        let combos = counts[end - 1];
-        if combos == 0 || exhausted {
-            level_key(gate, &[], &salt, hidden.kdf)?;
-            done += combos.max(1);
-            progress(done.min(total), total);
-            continue;
-        }
-        let before = done;
-        'end: for case in cases(end, opt) {
-            // Bekannte Kandidaten einer höheren Ebene nicht neu durchprobieren.
-            let range: Vec<Vec<usize>> = case
-                .stations
-                .iter()
-                .map(|&i| match solved[i] {
-                    Some(k) => vec![k],
-                    None => (0..cand[i].len()).collect(),
-                })
-                .collect();
-            if range.iter().any(|r| r.is_empty()) {
-                continue;
+    if opt.is_some() {
+        for &set in &tries {
+            if exhausted {
+                break;
             }
-            let mut idx = vec![0usize; range.len()];
-            loop {
-                let picked: Vec<usize> = idx.iter().zip(&range).map(|(&j, r)| r[j]).collect();
-                let key_of = |p: usize| &cand[case.stations[p]][picked[p]];
-                let mut refs: Vec<&SecretKey> = (0..case.required).map(key_of).collect();
-                // Teilgeheimnis aus den gewählten Kann-Stationen zusammensetzen.
-                let shared = match opt {
-                    Some(o) if case.stations.len() > case.required => {
-                        let part = o.part(end).0;
-                        let mut shares = Vec::new();
-                        for p in case.required..case.stations.len() {
-                            let st = case.stations[p];
-                            let enc: [u8; 32] = part
-                                .iter()
-                                .position(|&x| x == st)
-                                .and_then(|x| o.shares[end - 1].get(x))
-                                .and_then(|h| hex::decode(h).ok())
-                                .and_then(|v| v.try_into().ok())
-                                .ok_or_else(|| RiddleError::Invalid("Anteil".into()))?;
-                            let x = part.iter().position(|&x| x == st).unwrap_or(0) + 1;
-                            shares.push((x as u8, xor(&enc, &mask(end, st, key_of(p)))));
-                        }
-                        Some(SecretKey(crate::places::combine(&shares)))
-                    }
-                    _ => None,
-                };
-                refs.extend(shared.as_ref());
-                let hit = try_slots(&level_key(gate, &refs, &salt, hidden.kdf)?);
+            let stations = members(set);
+            let top = each_combo(&cand, &stations, &mut |_, refs| {
+                let d = set_key(gate, set, refs, &salt, hidden.kdf)?;
                 done += 1;
                 progress(done.min(total), total);
-                if !hit.is_empty() {
-                    // Zwei Stationsanfänge können denselben Schlüssel haben (entbehrliche Station).
-                    for o in hit {
-                        if !areas.iter().any(|a| a.slot == o.slot) {
-                            areas.push(o);
-                        }
+                let mut top = false;
+                for (enc, flag) in &wraps {
+                    let mut key = SecretKey(xor(enc, d.as_bytes()));
+                    let mut hit = try_slots(&key);
+                    if hit.is_empty() {
+                        continue;
                     }
-                    for (&st, &k) in case.stations.iter().zip(&picked) {
-                        solved[st].get_or_insert(k);
+                    top |= flag ^ top_mask(&d) == 1;
+                    // Höhere Ebene öffnet alle darunter.
+                    let mut found = Vec::new();
+                    while !hit.is_empty() {
+                        found.append(&mut hit);
+                        key = level_down(&key);
+                        hit = try_slots(&key);
                     }
-                    break 'end;
+                    if found.len() > areas.len() {
+                        areas = found;
+                    }
                 }
-                let mut k = idx.len();
-                loop {
-                    if k == 0 {
-                        continue 'end;
-                    }
-                    k -= 1;
-                    idx[k] += 1;
-                    if idx[k] < range[k].len() {
-                        break;
-                    }
-                    idx[k] = 0;
+                Ok(top)
+            })?;
+            if top {
+                break;
+            }
+        }
+        if done == 0 {
+            level_key(gate, &[], &salt, hidden.kdf)?;
+        }
+    } else {
+        // Gefundener Kandidat je Station der längsten Lösung
+        let mut known: Vec<Vec<SecretKey>> = cand;
+        for &set in &tries {
+            let stations = members(set);
+            // Jeder Stationsanfang kostet mindestens eine Ableitung, damit die Dauer nichts verrät.
+            if exhausted || stations.iter().any(|&i| known[i].is_empty()) {
+                level_key(gate, &[], &salt, hidden.kdf)?;
+                done += 1;
+                progress(done.min(total), total);
+                continue;
+            }
+            let mut solved = None;
+            each_combo(&known, &stations, &mut |idx, refs| {
+                let hit = try_slots(&level_key(gate, refs, &salt, hidden.kdf)?);
+                done += 1;
+                progress(done.min(total), total);
+                if hit.is_empty() {
+                    return Ok(false);
+                }
+                areas.extend(hit);
+                solved = Some(idx.to_vec());
+                Ok(true)
+            })?;
+            // Bekannte Kandidaten nicht neu durchprobieren.
+            if let Some(idx) = solved {
+                for (&i, &k) in stations.iter().zip(&idx) {
+                    let key = SecretKey(*known[i][k].as_bytes());
+                    known[i] = vec![key];
                 }
             }
         }
-        done = before + combos;
     }
     let decoy = try_slots(&level_key(gate, &[], &salt, hidden.kdf)?);
     progress(total, total);

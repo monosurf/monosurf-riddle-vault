@@ -5,7 +5,7 @@ use rv_core::crypto::SecretKey;
 use rv_core::pool;
 use rv_core::vault::write_slot;
 use rv_core::{KdfParams, RecoveryCode, Vault};
-use rv_riddle::gate::{self, Manifest, MapView, VideoRef};
+use rv_riddle::gate::{self, Manifest, MapView, TwoPerson, VideoRef};
 use rv_riddle::{
     answer_would_match, estimate_strength, geo_cell_for, question_keys, AnswerMode, BuildOptions,
     Solution, StationKind, StationSpec,
@@ -94,6 +94,9 @@ pub enum StationReq {
         ordered: bool,
         solution: Vec<usize>,
         hint: String,
+        /// Fragetext über dem Rätsel (leer = Standard)
+        #[serde(default)]
+        text: String,
     },
     ImagePoint {
         image: String,
@@ -102,6 +105,8 @@ pub enum StationReq {
         x: f32,
         y: f32,
         hint: String,
+        #[serde(default)]
+        text: String,
     },
     Question {
         text: String,
@@ -520,6 +525,19 @@ pub struct CreateReq {
     /// Stick bis zu dieser Größe auffüllen (Byte, 0 = nicht auffüllen).
     #[serde(default)]
     pub fill_bytes: u64,
+    /// Zu zweit öffnen
+    #[serde(default)]
+    pub two: Option<TwoReq>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+pub struct TwoReq {
+    pub owner: Vec<u8>,
+    #[serde(default)]
+    pub sticks: bool,
+    /// Ordner auf dem zweiten Stick
+    #[serde(default)]
+    pub key_target: Option<String>,
 }
 
 /// Inhalt des Scheintresors.
@@ -948,9 +966,8 @@ fn build_specs<R: Runtime>(
             | StationReq::Match { text, hint, .. }
             | StationReq::Melody { text, hint, .. }
             | StationReq::Rhythm { text, hint, .. } => (text.clone(), hint.clone()),
-            StationReq::ImageSequence { hint, .. } | StationReq::ImagePoint { hint, .. } => {
-                (String::new(), hint.clone())
-            }
+            StationReq::ImageSequence { text, hint, .. }
+            | StationReq::ImagePoint { text, hint, .. } => (text.clone(), hint.clone()),
         };
         if let StationReq::Question { text, .. } = s {
             if text.trim().is_empty() {
@@ -1224,6 +1241,38 @@ pub fn create_stick_blocking<R: Runtime>(
             ext: ext_of(&src),
         });
     }
+    // Zu zweit: bei zwei Sticks fließt eine Zufallsdatei vom zweiten Stick in das Rätsel ein.
+    let mut second: Option<(PathBuf, [u8; 32])> = None;
+    let mut riddle_gate = SecretKey(*gate_key.as_bytes());
+    if let Some(t) = &req.two {
+        let mut two = TwoPerson {
+            owner: t.owner.clone(),
+            sticks: t.sticks,
+            check: String::new(),
+        };
+        let ends = if req.levels.is_empty() {
+            vec![specs.len()]
+        } else {
+            req.levels.clone()
+        };
+        two.validate(&ends, &req.optional)?;
+        if t.sticks {
+            let dir = PathBuf::from(
+                t.key_target
+                    .as_deref()
+                    .filter(|d| !d.is_empty())
+                    .ok_or("Bitte den zweiten Stick auswählen.")?,
+            );
+            if !dir.is_dir() || dir.starts_with(&target) || target.starts_with(&dir) {
+                return Err("Der zweite Stick muss ein anderer Ordner oder Stick sein.".into());
+            }
+            let secret: [u8; 32] = rv_core::crypto::random_array();
+            two.check = gate::second_check(&secret);
+            riddle_gate = two.riddle_gate(&gate_key, Some(&secret))?;
+            second = Some((dir.join(gate::SECOND_FILE), secret));
+        }
+        manifest.two = Some(two);
+    }
     std::fs::write(
         intro_dir.join(gate::MANIFEST_FILE),
         gate::seal_manifest(&gate_key, &manifest).map_err(err)?,
@@ -1260,7 +1309,7 @@ pub fn create_stick_blocking<R: Runtime>(
         req.decoy.is_some(),
         code.secret(),
         opts,
-        Some((&gate_public, &gate_key)),
+        Some((&gate_public, &riddle_gate)),
     )
     .map_err(err)?;
     emit(app, "Tresor anlegen", 0.85);
@@ -1328,6 +1377,9 @@ pub fn create_stick_blocking<R: Runtime>(
     }
     hide(&riddle_dir);
     let launchers = copy_launchers(&target, app)?;
+    if let Some((path, secret)) = second {
+        std::fs::write(path, secret).map_err(|e| format!("Zweiter Stick: {e}"))?;
+    }
     std::fs::write(target.join("LIESMICH.txt"), readme_text(&intro.title)).map_err(err)?;
     emit(app, "Fertig", 1.0);
     Ok(CreateResult {
@@ -1396,6 +1448,7 @@ mod tests {
             fill_bytes: 6 * pool::SLOT_FILE_LEN as u64,
             optional: vec![],
             optional_miss: 0,
+            two: None,
             password: "pw".into(),
             stations: vec![StationReq::Choice {
                 text: "Welche?".into(),
@@ -1529,6 +1582,7 @@ mod tests {
             fill_bytes: 0,
             optional: vec![],
             optional_miss: 0,
+            two: None,
             password: "pw".into(),
             stations: vec![
                 StationReq::Match {
@@ -1645,9 +1699,11 @@ mod tests {
             fill_bytes: 0,
             optional: vec![],
             optional_miss: 0,
+            two: None,
             password: "Leuchtturm".into(),
             stations: vec![
                 StationReq::ImageSequence {
+                    text: String::new(),
                     images: imgs.clone(),
                     pick: 3,
                     ordered: true,
@@ -1663,6 +1719,7 @@ mod tests {
                     case: false,
                 },
                 StationReq::ImagePoint {
+                    text: String::new(),
                     image: imgs[0].clone(),
                     cols: 12,
                     rows: 8,
@@ -1826,6 +1883,7 @@ mod tests {
             fill_bytes: 0,
             optional: vec![],
             optional_miss: 0,
+            two: None,
             password: String::new(),
             stations: vec![StationReq::Question {
                 text: "?".into(),
