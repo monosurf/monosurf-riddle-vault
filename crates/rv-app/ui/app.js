@@ -262,7 +262,93 @@ const C = {
   result: null, creating: false, progress: { step: "", pct: 0 }, error: null, limitOn: false, limitMax: 5,
   shuffle: true,   // Bilder auf dem Stick bei jedem Start mischen
   levelsOn: false, // Stationen in Ebenen aufteilen; st.newLevel markiert den Beginn einer Ebene
+  decoy: { on: true, zipPassword: "", zipName: "Privat", template: "konten", docName: "", docText: null, zipFiles: [], files: [] },
 };
+// Höchstens 5 Ebenen: Der Stick hat immer 6 gleiche Tresor-Plätze, einer bleibt für den Scheintresor.
+const MAX_LEVELS = 5;
+
+// Vorlagen für das Köder-Dokument. Alles erfunden, ohne echte Firmen oder Personen.
+function randDigits(n) { return Array.from(crypto.getRandomValues(new Uint8Array(n)), (x) => x % 10).join(""); }
+function randCode(n) { const a = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!%?#"; return Array.from(crypto.getRandomValues(new Uint32Array(n)), (x) => a[x % a.length]).join(""); }
+const DECOY_TEMPLATES = {
+  konten: { label: "Zugangsdaten und Codes", name: "Zugangsdaten.txt", text: () => `PRIVAT - nicht weitergeben
+
+E-Mail (privat)
+  Passwort: ${randCode(12)}
+
+Online-Banking
+  Zugangsnummer: ${randDigits(10)}
+  PIN: ${randDigits(5)}
+
+Tresor im Keller
+  Code: ${randDigits(2)}-${randDigits(2)}-${randDigits(2)}
+
+Ersatzschlüssel: hinter der Verkleidung, linke Seite
+` },
+  versteck: { label: "Notiz über ein Versteck", name: "Nicht_vergessen.txt", text: () => `Nur für mich.
+
+Das Bargeld liegt nicht mehr am alten Platz.
+Neuer Ort: Schuppen, unter der dritten Diele von der Tür aus.
+Die Kassette hat den Code ${randDigits(4)}.
+
+Im Umschlag: ${randDigits(1)}.${randDigits(3)} Euro, Stand letzter Sommer.
+Niemandem davon erzählen.
+` },
+  leer: { label: "kein Dokument (nur eigene Dateien)", name: "", text: () => "" },
+};
+function decoyDoc() {
+  const d = C.decoy;
+  if (d.docText == null) { const t = DECOY_TEMPLATES[d.template]; d.docName = t.name; d.docText = t.text(); }
+  return d;
+}
+const decoyZipUsed = () => { const d = decoyDoc(); return !!(d.docText.trim() || d.zipFiles.length); };
+const decoyProblem = () => {
+  const d = decoyDoc();
+  if (!d.on) return null;
+  if (decoyZipUsed() && !d.zipPassword) return "Scheintresor: Für die ZIP-Datei fehlt ein Passwort.";
+  if (!decoyZipUsed() && !d.files.length) return "Scheintresor: Er wäre leer. Ein Dokument oder eigene Dateien hinzufügen.";
+  return null;
+};
+const decoyReq = () => { const d = decoyDoc(); return d.on ? { zip_password: d.zipPassword, zip_name: d.zipName, doc_name: d.docName, doc_text: d.docText, zip_files: d.zipFiles, files: d.files } : null; };
+
+function decoyPanel() {
+  const d = decoyDoc();
+  const rerender = () => renderCreator();
+  const fileList = (list) => h("div", {}, list.map((p, i) => h("div", { class: "row" }, h("span", { class: "chip" }, fileLabel(p)),
+    h("button", { class: "x", title: "entfernen", onclick: () => { list.splice(i, 1); rerender(); } }, "×"))),
+    h("button", { onclick: async () => { const ps = await invoke("pick_files", { kind: "any", multiple: true }); list.push(...ps); rerender(); } }, "+ Dateien"));
+  const problem = h("div", {}, decoyProblem() ? msg("warn", decoyProblem()) : null);
+  // Beim Tippen nicht neu zeichnen (sonst springt der Cursor), nur Hinweis und Weiter-Knopf anpassen.
+  const refresh = () => { problem.replaceChildren(...(decoyProblem() ? [msg("warn", decoyProblem())] : [])); setNext(C.stations.length > 0 && C.stations.every(stationValid) && !decoyProblem()); };
+  return h("div", { class: "panel", id: "decoy-panel" },
+    h("h2", {}, "Scheintresor"),
+    h("label", { class: "check" }, h("input", { type: "checkbox", checked: d.on, onchange: (e) => { d.on = e.target.checked; rerender(); } }),
+      "Scheintresor anlegen: Passen die Antworten zu keiner Ebene, öffnet sich still dieser Tresor statt einer Fehlermeldung."),
+    d.on ? h("div", {},
+      h("h3", { style: "margin-top:14px" }, "Köder-Dokument (in einer ZIP mit Passwort)"),
+      h("label", {}, "Vorlage"),
+      h("select", { style: "width:auto", onchange: (e) => { d.template = e.target.value; d.docText = null; rerender(); } },
+        Object.entries(DECOY_TEMPLATES).map(([k, t]) => h("option", { value: k, selected: k === d.template }, t.label))),
+      d.template === "leer" ? null : h("div", {},
+        h("label", {}, "Name des Dokuments"),
+        h("input", { type: "text", value: d.docName, oninput: (e) => d.docName = e.target.value }),
+        h("label", {}, "Inhalt (frei änderbar)"),
+        h("textarea", { class: "decoy-text", rows: 10, oninput: (e) => { d.docText = e.target.value; refresh(); } }, d.docText)),
+      h("label", {}, "Name der ZIP-Datei"),
+      h("input", { type: "text", value: d.zipName, oninput: (e) => d.zipName = e.target.value }),
+      h("label", {}, "Passwort der ZIP-Datei"),
+      h("input", { type: "text", id: "zip-password", autocomplete: "off", value: d.zipPassword, placeholder: "steht danach nirgends auf dem Stick", oninput: (e) => { d.zipPassword = e.target.value; refresh(); } }),
+      h("label", {}, "Weitere Dateien mit in die ZIP"), fileList(d.zipFiles),
+      h("h3", { style: "margin-top:14px" }, "Dateien offen im Scheintresor"),
+      fileList(d.files),
+      problem,
+      bubbles([
+        ["+", "Leg ein paar glaubwürdige Dateien dazu (Fotos, Unterlagen). Ein Tresor mit nur einer Datei fällt auf."],
+        d.zipPassword && d.zipPassword.length < 8 ? ["-", "Kurzes ZIP-Passwort: in Minuten geknackt, dann fliegt der Köder auf."] : ["+", "AES-verschlüsselt: Zum Öffnen braucht man 7-Zip, der Windows-Explorer kann das nicht."],
+        ["-", "Wer zweimal Unsinn eingibt, landet zweimal hier. Gegen Kenner des Programms hilft der Scheintresor nicht."],
+        ["-", "Vertippst du dich selbst, landest du ohne Fehlermeldung hier. Deine echten Dateien sind dann nur nicht sichtbar."],
+      ])) : null);
+}
 
 // Ende (exklusiv) der Stationen je Ebene; leer = eine Ebene.
 function levelEnds() {
@@ -723,7 +809,7 @@ async function stationEditor(st, idx) {
   const multi = st.answers.length > 1 || st.answers.some((a) => a.altCount > 0);
   box.append(
     h("label", {}, "Frage"),
-    h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => { st.text = e.target.value; setNext(C.stations.length > 0 && C.stations.every(stationValid)); } }),
+    h("input", { type: "text", value: st.text, placeholder: "z. B. Wo waren wir im Sommer 2019?", oninput: (e) => { st.text = e.target.value; setNext(C.stations.length > 0 && C.stations.every(stationValid) && !decoyProblem()); } }),
     h("label", {}, `Richtige Antworten (je 1–${MAX_WORDS} Schlüsselwörter; weitere Antworten = eigene Synonyme)`),
     ...answerRows,
     h("div", { class: "row", style: "margin-top:6px" }, h("div", { class: "grow" }, addInput), h("button", { onclick: addAnswer }, "Hinzufügen")),
@@ -792,13 +878,14 @@ async function viewStations() {
   for (let i = 0; i < C.stations.length; i++) {
     const st = C.stations[i];
     if (C.levelsOn && i > 0) editors.push(h("label", { class: "check level-mark" + (st.newLevel ? " on" : "") },
-      h("input", { type: "checkbox", checked: st.newLevel, onchange: (e) => { st.newLevel = e.target.checked; renderCreator(); } }),
+      h("input", { type: "checkbox", checked: st.newLevel, disabled: !st.newLevel && levelEnds().length >= MAX_LEVELS, onchange: (e) => { st.newLevel = e.target.checked; renderCreator(); } }),
       st.newLevel ? `Hier beginnt Ebene ${levelOf(i) + 1}` : "Hier eine neue Ebene beginnen"));
     editors.push(h("div", { id: `st-${i}`, class: "station-anchor" }, await stationEditor(st, i)));
   }
   const ends = levelEnds();
   const add = (st) => { C.stations.push(Object.assign({ hint: "" }, st)); renderCreator(); };
-  const allValid = C.stations.length > 0 && C.stations.every(stationValid);
+  const stationsOk = C.stations.length > 0 && C.stations.every(stationValid);
+  const allValid = stationsOk && !decoyProblem();
   return h("div", {},
     h("div", { class: "panel" },
       h("h2", {}, "Stationen"),
@@ -820,13 +907,14 @@ async function viewStations() {
         h("input", { type: "checkbox", checked: C.levelsOn, onchange: (e) => { C.levelsOn = e.target.checked; renderCreator(); } }),
         "Ebenen verwenden (je mehr Stationen gelöst, desto mehr Daten öffnen sich)"),
       C.levelsOn ? h("p", { class: "muted small" }, ends.length
-        ? `${ends.length} Ebenen. Jede Ebene ist ein eigener Tresor. Wer Ebene 1 löst, sieht nur deren Dateien; eine höhere Ebene öffnet alle darunter mit. Der Notfall-Code öffnet alles.`
+        ? `${ends.length} von höchstens ${MAX_LEVELS} Ebenen. Beim Öffnen werden alle Stationen am Stück abgefragt; danach erscheint ohne Ebenen-Anzeige, was zu den richtigen Antworten passt. Wer nur die Stationen bis Ebene 1 richtig hat, sieht nur deren Dateien. Der Notfall-Code öffnet alles.`
         : "Setze zwischen den Stationen einen Haken bei „Hier eine neue Ebene beginnen“.") : null,
       C.levelsOn ? bubbles([["-", "Jede Ebene ist nur so stark wie ihre eigenen Stationen. Eine Ebene mit einer einzigen Frage ist schnell geknackt."],
         ["+", "Die wichtigsten Daten gehören in die oberste Ebene: Dort zählen alle Stationen zusammen."]]) : null,
       stationJumpBar()),
     editors,
-    !allValid && C.stations.length ? h("div", { class: "msg warn" }, "Noch unvollständig: ",
+    decoyPanel(),
+    !stationsOk && C.stations.length ? h("div", { class: "msg warn" }, "Noch unvollständig: ",
       C.stations.map((st, i) => stationValid(st) ? null : h("button", { class: "link small", onclick: () => jumpToStation(i) }, `Station ${i + 1} (${stationTitle(st)})`))) : null,
     navButtons(allValid));
 }
@@ -1398,6 +1486,7 @@ function formatNote() {
 
 async function viewWrite() {
   const problems = C.result || C.creating ? [] : await stationProblems();
+  if (!C.result && !C.creating && decoyProblem()) problems.push([-1, decoyProblem()]);
   if (C.result) {
     return h("div", { class: "panel" },
       h("h2", {}, "Fertig! Der Stick ist verschlüsselt."),
@@ -1406,7 +1495,7 @@ async function viewWrite() {
       h("div", { class: "row" }, h("button", { class: "primary", onclick: () => printCode(C.result.recovery_code) }, "Notfall-Code drucken")),
       h("p", { class: "muted small", style: "margin-top:14px" },
         C.result.launchers.length ? "Startprogramme auf dem Stick: " + C.result.launchers.join(", ") : "Hinweis: Es wurde kein Startprogramm kopiert."),
-      h("p", { class: "muted small" }, "Dateien legst du in den Tresor, indem du den Stick öffnest und das Rätsel löst."),
+      h("p", { class: "muted small" }, "Dateien legst du in den Tresor, indem du den Stick öffnest und das Rätsel löst. Sie landen in der höchsten Ebene, die du gerade gelöst hast; für Ebene 1 also die späteren Stationen absichtlich falsch beantworten."),
       formatNote(),
       h("div", { class: "row" }, h("button", { onclick: async () => {
         try { await invoke("open_stick", { path: C.target }); startStick(); } catch (e) { alertErr(e); }
@@ -1423,13 +1512,16 @@ async function viewWrite() {
       h("li", {}, "Ziel: ", h("code", {}, C.target)),
       h("li", {}, `${C.stations.length} Stationen` + (levelEnds().length ? `, ${levelEnds().length} Ebenen` : "")),
       h("li", {}, C.videos.length ? `Intro mit ${C.videos.length === 1 ? "einem Video" : C.videos.length + " Videos"} (verschlüsselt)` : "Intro ohne Video"),
-      h("li", {}, C.password.trim() ? "Start-Passwort gesetzt" : "Start-Passwort leer (wird trotzdem abgefragt)")),
+      h("li", {}, C.password.trim() ? "Start-Passwort gesetzt" : "Start-Passwort leer (wird trotzdem abgefragt)"),
+      h("li", {}, decoyDoc().on ? "Mit Scheintresor" : "Ohne Scheintresor")),
     h("div", { class: "panel", style: "background:var(--panel2)" },
       h("h3", {}, "Versuche"),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: C.limitOn, onchange: (e) => { C.limitOn = e.target.checked; renderCreator(); } }), "Anzahl der Versuche begrenzen"),
       C.limitOn ? h("div", { class: "row", style: "margin-top:6px" }, h("span", {}, "Erlaubte Versuche:"),
         h("input", { type: "text", value: String(C.limitMax), style: "width:90px", oninput: (e) => C.limitMax = parseInt(e.target.value, 10) || 0 })) : null,
-      C.limitOn ? h("p", { class: "muted small", style: "margin-top:6px" }, "Sind alle Versuche verbraucht, ist das Rätsel gesperrt. Öffnen geht dann nur noch mit dem Notfall-Code, danach zählen die Versuche neu.") : null,
+      C.limitOn ? h("p", { class: "muted small", style: "margin-top:6px" }, decoyDoc().on
+        ? "Gezählt wird unsichtbar. Sind alle Versuche verbraucht, öffnet sich nur noch der Scheintresor, auch bei richtigen Antworten. Zurück geht es mit dem Notfall-Code."
+        : "Sind alle Versuche verbraucht, ist das Rätsel gesperrt. Öffnen geht dann nur noch mit dem Notfall-Code, danach zählen die Versuche neu.") : null,
       bubbles([C.limitOn ? ["+", "Hilft gegen Leute, die am Stick herumprobieren."] : ["-", "Unbegrenzte Versuche: Man kann beliebig oft raten."],
         ["-", "Wer den Stick vorher kopiert, umgeht jedes Limit."]])),
     msg("warn", "Merke dir die Antworten gut. Ohne Rätsel-Lösung oder Notfall-Code sind die Daten nicht wiederherstellbar."),
@@ -1444,7 +1536,7 @@ async function viewWrite() {
         try {
           C.result = await invoke("create_stick", { req: {
             target: C.target, title: C.title, intro_text: C.introText, video: null, videos: C.videos, password: C.password, stations: C.stations.map(toReq),
-            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds(), shuffle_images: C.shuffle } });
+            attempts: C.limitOn ? { max: C.limitMax, on_exhausted: "lock" } : null, levels: levelEnds(), shuffle_images: C.shuffle, decoy: decoyReq() } });
         } catch (e) { C.error = errText(e); }
         C.creating = false; renderCreator();
       } }, "Stick jetzt schreiben")));
@@ -1472,7 +1564,15 @@ function levelRange() {
   return [hi >= 0 ? S.levels[hi] : 0, S.levels[S.level]];
 }
 const firstClosed = () => S.open.findIndex((o) => !o);
-async function refreshLevels() { S.open = await invoke("stick_levels").catch(() => S.levels.map(() => false)); }
+async function refreshLevels() {
+  // Verborgene Ebenen: nach außen gibt es nur „das Rätsel“.
+  if (S.hidden) { S.open = [false]; return; }
+  S.open = await invoke("stick_levels").catch(() => S.levels.map(() => false));
+}
+async function showOpened() {
+  if (S.hidden) { S.areas = await invoke("stick_areas"); S.decoyView = false; } else await refreshLevels();
+  S.phase = "files"; S.cwd = "/"; S.sel.clear();
+}
 function startLevel(k) { S.level = k; S.cur = levelRange()[0]; S.unlockMsg = null; S.phase = "riddle"; renderStick(); }
 
 async function startStick() {
@@ -1490,7 +1590,7 @@ async function loadStickContent() {
   S.attempts = await invoke("stick_attempts").catch(() => null);
   renderStick();
   const view = await invoke("stick_riddle").catch((e) => { S.error = errText(e); return { stations: [], levels: [0] }; });
-  S.stations = view.stations; S.levels = view.levels;
+  S.stations = view.stations; S.levels = view.levels; S.hidden = !!view.hidden;
   // Bei jedem Start neue Reihenfolge der Bilder (falls beim Erstellen gewählt).
   S.order = S.stations.map((st) => {
     if (st.type === "match") { const o = st.right.map((_, i) => i); for (let i = o.length - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; } return o; }
@@ -1703,7 +1803,7 @@ async function doUnlock() {
       i.type === "rhythm" ? { type: "rhythm", iois: ioisOf(i.rec.taps || []) } : i);
     const r = await invoke("stick_unlock", { level: S.level, inputs });
     S.busy = false;
-    if (r.result === "unlocked") { await refreshLevels(); S.fsLevel = S.level; S.phase = "files"; S.cwd = "/"; S.sel.clear(); }
+    if (r.result === "unlocked") { S.fsLevel = S.level; await showOpened(); }
     else if (r.result === "too_many") S.unlockMsg = msg("warn", "Deine Antworten enthalten zu viele Wörter. Bitte die Antworten kürzer fassen und erneut versuchen.");
     else {
       S.attempts = r.attempts;
@@ -1727,7 +1827,14 @@ function viewRecovery() {
     go.disabled = true; out.replaceChildren(h("p", { class: "muted" }, "Prüfe …"));
     try {
       const ok = await invoke("stick_unlock_recovery", { code: inp.value });
-      if (ok) { await refreshLevels(); S.fsLevel = S.open.length - 1; S.attempts = await invoke("stick_attempts").catch(() => null); S.phase = "files"; S.cwd = "/"; return renderStick(); }
+      if (ok) {
+        // Notfall-Code vor der Passwortabfrage: ob der Stick verborgene Ebenen hat, weiß dann nur das Backend.
+        const a = await invoke("stick_areas");
+        S.hidden = a.hidden;
+        if (!S.hidden) { await refreshLevels(); S.fsLevel = S.open.length - 1; }
+        S.attempts = await invoke("stick_attempts").catch(() => null); if (S.hidden) { S.areas = a; S.decoyView = false; }
+        S.phase = "files"; S.cwd = "/"; S.sel.clear(); return renderStick();
+      }
       out.replaceChildren(msg("err", "Dieser Code passt nicht zu diesem Stick."));
     } catch (e) { out.replaceChildren(msg("err", errText(e))); }
     go.disabled = false;
@@ -1739,10 +1846,35 @@ function viewRecovery() {
 }
 
 // --- Datei-Browser ---
+// Tresore, die gerade zusammen angezeigt werden (höchste Ebene zuerst) bzw. der gewählte.
+function shownAreas() {
+  if (!S.hidden) return [S.fsLevel];
+  return S.decoyView ? [S.areas.decoy] : S.areas.areas;
+}
 async function refreshFiles() {
-  S.files = await invoke("fs_list", { level: S.fsLevel, dir: S.cwd });
-  S.total = (await invoke("fs_stats", { level: S.fsLevel })).total_size;
-  S.sel = new Set([...S.sel].filter((p) => S.files.some((f) => f.path === p)));
+  const areas = shownAreas();
+  const merged = new Map();
+  let total = 0;
+  for (const level of areas) {
+    let list;
+    // Einen Ordner gibt es vielleicht nicht in jedem Tresor.
+    try { list = await invoke("fs_list", { level, dir: S.cwd }); } catch (e) { if (areas.length === 1) throw e; list = []; }
+    for (const f of list) {
+      const key = f.is_dir ? f.path : `${f.path}|${level}`;
+      const have = merged.get(key);
+      if (have) have.levels.push(level); else merged.set(key, { ...f, key, levels: [level] });
+    }
+    total += (await invoke("fs_stats", { level })).total_size;
+  }
+  S.files = [...merged.values()].sort((a, b) => (b.is_dir - a.is_dir) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  S.total = total;
+  S.sel = new Set([...S.sel].filter((k) => S.files.some((f) => f.key === k)));
+}
+// Neues landet im obersten gezeigten Tresor; fehlt dort der aktuelle Ordner, wird er angelegt.
+async function writeArea() {
+  const level = shownAreas()[0];
+  if (S.cwd !== "/") await invoke("fs_mkdir", { level, path: S.cwd });
+  return level;
 }
 const childPath = (name) => (S.cwd === "/" ? "" : S.cwd) + "/" + name;
 
@@ -1755,21 +1887,26 @@ async function fsAction(fn) {
 
 async function viewFiles() {
   await refreshFiles().catch((e) => { S.error = errText(e); });
-  const selected = [...S.sel];
-  const one = selected.length === 1 ? S.files.find((f) => f.path === selected[0]) : null;
+  const selected = S.files.filter((f) => S.sel.has(f.key));
+  const one = selected.length === 1 ? selected[0] : null;
+  const taken = (name) => S.files.some((f) => f.name.toLowerCase() === name.toLowerCase());
   const parts = S.cwd.split("/").filter(Boolean);
   const crumbs = h("div", { class: "row crumbs" },
     h("button", { onclick: () => { S.cwd = "/"; S.sel.clear(); renderStick(); } }, S.levels.length > 1 ? `Ebene ${S.fsLevel + 1}` : "Tresor"),
     parts.map((p, i) => [h("span", { class: "muted" }, "›"),
       h("button", { onclick: () => { S.cwd = "/" + parts.slice(0, i + 1).join("/"); S.sel.clear(); renderStick(); } }, p)]));
   const rows = S.files.map((f) => h("tr", {
-      class: S.sel.has(f.path) ? "sel" : "",
-      onclick: (e) => { if (!(e.ctrlKey || e.metaKey)) S.sel.clear(); S.sel.has(f.path) ? S.sel.delete(f.path) : S.sel.add(f.path); renderStick(); },
-      ondblclick: () => { if (f.is_dir) { S.cwd = f.path; S.sel.clear(); renderStick(); } else fsAction(() => invoke("fs_open", { level: S.fsLevel, path: f.path })); } },
+      class: S.sel.has(f.key) ? "sel" : "",
+      onclick: (e) => { if (!(e.ctrlKey || e.metaKey)) S.sel.clear(); S.sel.has(f.key) ? S.sel.delete(f.key) : S.sel.add(f.key); renderStick(); },
+      ondblclick: () => { if (f.is_dir) { S.cwd = f.path; S.sel.clear(); renderStick(); } else fsAction(() => invoke("fs_open", { level: f.levels[0], path: f.path })); } },
     h("td", {}, (f.is_dir ? "📁 " : "📄 ") + f.name), h("td", {}, f.is_dir ? "" : fmtSize(f.size)), h("td", { class: "muted small" }, fmtDate(f.modified))));
   return h("div", { class: "wrap" },
     h("div", { class: "row spread" }, h("h1", {}, (S.intro && S.intro.title) || "Tresor"),
       h("button", { onclick: async () => { await invoke("stick_lock"); await refreshLevels(); S.attempts = await invoke("stick_attempts").catch(() => null); S.sel.clear(); startStick(); } }, "🔒 Sperren")),
+    // Nur mit Notfall-Code sichtbar: der Scheintresor neben den echten Dateien.
+    S.hidden && S.areas.decoy != null ? h("div", { class: "row tabs" },
+      [[false, "Deine Dateien"], [true, "Scheintresor"]].map(([d, t]) => h("button", { class: d === S.decoyView ? "primary" : "",
+        onclick: () => { S.decoyView = d; S.cwd = "/"; S.sel.clear(); renderStick(); } }, t))) : null,
     S.levels.length > 1 ? h("div", { class: "row tabs" },
       S.levels.map((_, k) => h("button", { class: k === S.fsLevel ? "primary" : "", disabled: !S.open[k],
         onclick: () => { S.fsLevel = k; S.cwd = "/"; S.sel.clear(); renderStick(); } }, (S.open[k] ? "" : "🔒 ") + `Ebene ${k + 1}`)),
@@ -1779,25 +1916,36 @@ async function viewFiles() {
       h("div", { class: "row", style: "margin-bottom:12px" },
         h("button", { class: "primary", onclick: () => fsAction(async () => {
           const ps = await invoke("pick_files", { kind: "any", multiple: true });
-          if (ps.length) { S.fsProgress = { label: "Verschlüssele …", done: 0, total: 1 }; renderStick(); await invoke("fs_add", { level: S.fsLevel, sources: ps, destDir: S.cwd }); }
+          if (ps.length) { S.fsProgress = { label: "Verschlüssele …", done: 0, total: 1 }; renderStick(); await invoke("fs_add", { level: await writeArea(), sources: ps, destDir: S.cwd }); }
         }) }, "+ Dateien"),
         h("button", { onclick: () => fsAction(async () => {
           const p = await invoke("pick_folder");
-          if (p) { S.fsProgress = { label: "Verschlüssele …", done: 0, total: 1 }; renderStick(); await invoke("fs_add", { level: S.fsLevel, sources: [p], destDir: S.cwd }); }
+          if (p) { S.fsProgress = { label: "Verschlüssele …", done: 0, total: 1 }; renderStick(); await invoke("fs_add", { level: await writeArea(), sources: [p], destDir: S.cwd }); }
         }) }, "+ Ordner hinzufügen"),
         h("button", { onclick: () => fsAction(async () => {
-          const n = await askText("Neuer Ordner", "Name"); if (n) await invoke("fs_mkdir", { level: S.fsLevel, path: childPath(n) });
+          const n = await askText("Neuer Ordner", "Name"); if (n) await invoke("fs_mkdir", { level: await writeArea(), path: childPath(n) });
         }) }, "Neuer Ordner"),
         h("span", { class: "grow" }),
-        h("button", { disabled: !one || one.is_dir, onclick: () => fsAction(() => invoke("fs_open", { level: S.fsLevel, path: one.path })) }, "Öffnen"),
+        h("button", { disabled: !one || one.is_dir, onclick: () => fsAction(() => invoke("fs_open", { level: one.levels[0], path: one.path })) }, "Öffnen"),
         h("button", { disabled: !selected.length, onclick: () => fsAction(async () => {
-          const d = await invoke("pick_folder"); if (d) { S.fsProgress = { label: "Entschlüssele …", done: 0, total: 0 }; renderStick(); await invoke("fs_export", { level: S.fsLevel, paths: selected, destDir: d }); }
+          const d = await invoke("pick_folder");
+          if (!d) return;
+          S.fsProgress = { label: "Entschlüssele …", done: 0, total: 0 }; renderStick();
+          // Ein Ordner kann in mehreren Tresoren liegen: nacheinander in dasselbe Ziel.
+          for (const f of selected) {
+            const levels = [...f.levels].reverse();
+            for (let i = 0; i < levels.length; i++) await invoke("fs_export", { level: levels[i], paths: [f.path], destDir: d, merge: i > 0 });
+          }
         }) }, "Exportieren"),
         h("button", { disabled: !one, onclick: () => fsAction(async () => {
-          const n = await askText("Umbenennen", "Neuer Name", one.name); if (n && n !== one.name) await invoke("fs_rename", { level: S.fsLevel, from: one.path, to: childPath(n) });
+          const n = await askText("Umbenennen", "Neuer Name", one.name);
+          if (!n || n === one.name) return;
+          if (taken(n) && n.toLowerCase() !== one.name.toLowerCase()) throw `${n} existiert bereits.`;
+          for (const level of one.levels) await invoke("fs_rename", { level, from: one.path, to: childPath(n) });
         }) }, "Umbenennen"),
         h("button", { class: "danger", disabled: !selected.length, onclick: () => fsAction(async () => {
-          if (await confirmBox("Löschen", `${selected.length} Element(e) endgültig aus dem Tresor löschen?`, "Löschen", true)) await invoke("fs_remove", { level: S.fsLevel, paths: selected });
+          if (!await confirmBox("Löschen", `${selected.length} Element(e) endgültig aus dem Tresor löschen?`, "Löschen", true)) return;
+          for (const f of selected) for (const level of f.levels) await invoke("fs_remove", { level, paths: [f.path] });
         }) }, "Löschen")),
       crumbs,
       S.fsProgress ? h("div", { style: "margin:10px 0" }, h("div", { id: "fslabel", class: "small" }, S.fsProgress.label), h("div", { class: "progress" }, h("div", { id: "fsbar", style: "width:3%" }))) : null,

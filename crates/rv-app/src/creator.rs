@@ -2,11 +2,11 @@
 
 use crate::common::*;
 use rv_core::crypto::SecretKey;
-use rv_core::{Header, KdfParams, RecoveryCode, SlotKind, Vault};
+use rv_core::{KdfParams, RecoveryCode, Vault};
 use rv_riddle::gate::{self, Manifest, MapView, VideoRef};
 use rv_riddle::{
-    answer_would_match, build_levels_gated, estimate_levels, estimate_strength, geo_cell_for,
-    question_keys, AnswerMode, BuildOptions, Solution, StationKind, StationSpec,
+    answer_would_match, estimate_levels, estimate_strength, geo_cell_for, question_keys,
+    AnswerMode, BuildOptions, Solution, StationKind, StationSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -491,6 +491,60 @@ pub struct CreateReq {
     /// Ebenen: Ende (exklusiv) der Stationen je Ebene. Leer = eine Ebene.
     #[serde(default)]
     pub levels: Vec<usize>,
+    /// Scheintresor: öffnet, wenn nichts passt.
+    #[serde(default)]
+    pub decoy: Option<DecoyReq>,
+}
+
+/// Inhalt des Scheintresors.
+#[derive(Deserialize, Clone, Default)]
+pub struct DecoyReq {
+    #[serde(default)]
+    pub zip_password: String,
+    #[serde(default)]
+    pub zip_name: String,
+    #[serde(default)]
+    pub doc_name: String,
+    #[serde(default)]
+    pub doc_text: String,
+    /// Dateien, die mit in die ZIP kommen
+    #[serde(default)]
+    pub zip_files: Vec<String>,
+    /// Dateien, die offen im Scheintresor liegen
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+fn file_name_of(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Datei".into())
+}
+
+/// ZIP des Scheintresors (vor dem Schreiben, damit Fehler früh auffallen).
+fn decoy_zip(d: &DecoyReq) -> CmdResult<Option<Vec<u8>>> {
+    let mut extra = Vec::new();
+    for p in &d.zip_files {
+        let data = std::fs::read(p).map_err(|e| format!("{p} kann nicht gelesen werden: {e}"))?;
+        extra.push((file_name_of(p), data));
+    }
+    rv_riddle::decoy::pack(&d.doc_name, &d.doc_text, extra, &d.zip_password)
+}
+
+fn fill_decoy(v: &mut Vault, d: &DecoyReq, zip: Option<Vec<u8>>) -> CmdResult<()> {
+    let mut used = Vec::new();
+    if let Some(z) = zip {
+        let name =
+            rv_riddle::decoy::unique_name(&rv_riddle::decoy::zip_file_name(&d.zip_name), &mut used);
+        v.write_bytes(&format!("/{name}"), &z).map_err(err)?;
+    }
+    for p in &d.files {
+        let name = rv_riddle::decoy::unique_name(&file_name_of(p), &mut used);
+        v.add_file(Path::new(p), &format!("/{name}"), &mut |_| {})
+            .map_err(err)?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Clone)]
@@ -1117,36 +1171,39 @@ pub fn create_stick_blocking<R: Runtime>(
         req.levels.clone()
     };
     let code = RecoveryCode::generate();
-    let masters: Vec<SecretKey> = ends.iter().map(|_| SecretKey::random()).collect();
-    let mut headers: Vec<Header> = Vec::new();
-    for m in &masters {
-        let mut h = Header::new();
-        h.set_slot(m, SlotKind::Recovery, code.secret(), KdfParams::RECOVERY)
-            .map_err(err)?;
-        headers.push(h);
-    }
     if let Some(a) = req.attempts {
         if a.max == 0 || a.max > 999 {
             return Err("Versuchsanzahl muss zwischen 1 und 999 liegen.".into());
         }
     }
+    let zip = match &req.decoy {
+        Some(d) => decoy_zip(d)?,
+        None => None,
+    };
     let opts = BuildOptions {
         attempts: req.attempts,
         ..BuildOptions::default()
     };
-    build_levels_gated(
-        &mut headers,
-        &masters,
+    let slots = rv_riddle::hidden::build_hidden(
         &specs,
         &ends,
+        req.decoy.is_some(),
+        code.secret(),
         opts,
         Some((&gate_public, &gate_key)),
     )
     .map_err(err)?;
     emit(app, "Tresor anlegen", 0.85);
-    for (k, (h, m)) in headers.into_iter().zip(masters).enumerate() {
+    let data = level_dir(&target, 0).join(rv_core::vault::DATA_DIR);
+    let mut zip = zip;
+    for (k, slot) in slots.into_iter().enumerate() {
         let dir = level_dir(&target, k);
-        Vault::create(&dir, h, m).map_err(err)?;
+        let rank = slot.rank;
+        let mut v =
+            Vault::create_shared(&dir, &data, slot.header, slot.master, rank).map_err(err)?;
+        if let (Some(0), Some(d)) = (rank, &req.decoy) {
+            fill_decoy(&mut v, d, zip.take())?;
+        }
         hide(&dir);
     }
     hide(&riddle_dir);
@@ -1173,7 +1230,26 @@ fn readme_text(title: &str) -> String {
 mod tests {
     use super::*;
     use rv_core::Header;
-    use rv_riddle::{public_of, unlock_level_gated, Input, LevelResult};
+    use rv_core::SlotKind;
+    use rv_riddle::hidden::{unlock_hidden, HiddenResult, Opened};
+    use rv_riddle::{public_of, Input};
+
+    fn open_all(headers: &[Header], inputs: &[Input], gate: &SecretKey) -> Option<Vec<Opened>> {
+        match unlock_hidden(
+            headers,
+            inputs,
+            thesaurus(),
+            Some(gate),
+            false,
+            &mut |_, _| {},
+            &mut || true,
+        )
+        .unwrap()
+        {
+            HiddenResult::Opened { areas, real: true } => Some(areas),
+            _ => None,
+        }
+    }
 
     fn make_image(path: &Path, shade: u8) {
         let img = image::RgbImage::from_fn(64, 48, |x, y| {
@@ -1260,6 +1336,7 @@ mod tests {
             ],
             attempts: None,
             levels: vec![],
+            decoy: None,
         };
         assert!(check_stations(req.stations.clone())
             .iter()
@@ -1291,18 +1368,10 @@ mod tests {
             Input::Melody(vec![1.6, 2.3, 1.2, 1.8, 0.3, 1.9, -0.2, 0.4, -1.7]),
             Input::Rhythm(vec![310.0, 290.0, 600.0, 300.0, 305.0, 590.0, 880.0]),
         ];
-        let r = unlock_level_gated(
-            &h,
-            0,
-            &[],
-            &inputs,
-            thesaurus(),
-            Some(&gk),
-            &mut |_, _| {},
-            &mut || true,
-        )
-        .unwrap();
-        assert!(matches!(r, LevelResult::Unlocked { .. }));
+        let headers: Vec<Header> = (0..rv_riddle::hidden::SLOTS)
+            .map(|k| Header::load(&level_dir(&stick, k)).unwrap())
+            .collect();
+        assert!(open_all(&headers, &inputs, &gk).is_some());
     }
 
     /// Ganzer Ablauf wie in der App: Stick schreiben, dann mit Rätsel und Notfall-Code öffnen.
@@ -1401,6 +1470,7 @@ mod tests {
             ],
             attempts: None,
             levels: vec![2, 6],
+            decoy: None,
         };
         let res = create_stick_blocking(app.handle(), req).unwrap();
         assert!(!res.launchers.is_empty());
@@ -1461,9 +1531,10 @@ mod tests {
             assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
         }
 
-        assert!(level_dir(&stick, 1).join("header.json").is_file());
-        let vault_dir = level_dir(&stick, 1);
-        let h = Header::load(&vault_dir).unwrap();
+        // Immer gleich viele Tresor-Ordner, egal wie viele Ebenen
+        let headers: Vec<Header> = (0..rv_riddle::hidden::SLOTS)
+            .map(|k| Header::load(&level_dir(&stick, k)).unwrap())
+            .collect();
         let inputs = vec![
             Input::ImageSequence(vec![4, 1, 7]),
             Input::Question("an der Ostsee war das".into()),
@@ -1475,27 +1546,28 @@ mod tests {
             Input::Choice(vec![2]),
             Input::Places(vec![(0.81, 0.9), (0.6, 0.51)]),
         ];
-        let r = unlock_level_gated(
-            &h,
-            1,
-            &[],
-            &inputs,
-            thesaurus(),
-            Some(&gk),
-            &mut |_, _| {},
-            &mut || true,
+        let areas = open_all(&headers, &inputs, &gk).unwrap();
+        assert_eq!(areas.len(), 2);
+        let top = areas[0].slot;
+        let data = level_dir(&stick, 0).join("data");
+        let mut v = Vault::open_shared(
+            &level_dir(&stick, top),
+            &data,
+            headers[top].clone(),
+            areas.into_iter().next().unwrap().master,
         )
         .unwrap();
-        let LevelResult::Unlocked { master, .. } = r else {
-            panic!("Rätsel sollte aufgehen")
-        };
-        let mut v = Vault::open(&vault_dir, h, master).unwrap();
+        assert_eq!(v.rank(), Some(2));
         v.write_bytes("/notiz.txt", b"geheim").unwrap();
+        assert_eq!(v.collect_garbage().unwrap(), 0);
 
         let code = RecoveryCode::parse(&res.recovery_code).unwrap();
-        let v2 = Vault::open_with_recovery(&vault_dir, &code).unwrap();
+        let master = headers[top]
+            .unlock(SlotKind::Recovery, code.secret())
+            .unwrap();
+        let v2 = Vault::open_shared(&level_dir(&stick, top), &data, headers[top].clone(), master)
+            .unwrap();
         assert_eq!(v2.read_bytes("/notiz.txt").unwrap(), b"geheim");
-        assert!(Vault::open_with_recovery(&level_dir(&stick, 0), &code).is_ok());
 
         // Zweites Schreiben auf denselben Stick wird abgelehnt
         let again = CreateReq {
@@ -1516,6 +1588,7 @@ mod tests {
             }],
             attempts: None,
             levels: vec![],
+            decoy: None,
         };
         assert!(create_stick_blocking(app.handle(), again.clone()).is_err());
 

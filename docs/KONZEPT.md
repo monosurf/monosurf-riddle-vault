@@ -68,6 +68,18 @@ Empfehlung: mindestens 6 bis 8 Stationen, davon 2 mit Bildern. Beim Erstellen ze
 Zuordnen nutzt dasselbe Anteils-Verfahren wie das Ortsrätsel (ein Anteil je Paar). Summen und Klopfen speichern
 nur grobe Stufen; Werte nahe einer Stufengrenze werden beim Lösen auch als Nachbarstufe probiert (höchstens 4 Stellen).
 
+## Verborgene Ebenen und Scheintresor
+
+- Jeder neue Stick hat 6 gleich aussehende Tresor-Ordner in zufälliger Zuordnung, mit einem gemeinsamen Datenordner.
+  Höchstens 5 Ebenen, ein Platz für den Scheintresor, der Rest ist Zufall. `index.bin` ist auf 32-KiB-Stufen aufgefüllt.
+- Alle Stationen werden am Stück abgefragt. Je Stationsanfang wird ein Schlüssel abgeleitet (Argon2id, 1 Durchlauf)
+  und an allen Plätzen probiert; die Dauer ist unabhängig davon, was aufgeht.
+- Der Scheintresor entspricht dem Stationsanfang der Länge 0. Sein Dokument liegt in einer AES-256-ZIP; das Passwort
+  steht nirgends auf dem Stick.
+- Versuchslimit: zählt unsichtbar; danach öffnet nur noch der Scheintresor. Der Notfall-Code öffnet alles.
+- Grenzen: Wer zweimal Unsinn eingibt, landet zweimal im selben Tresor, und das Programm ist öffentlich. Der belegte
+  Speicherplatz und Änderungszeiten der Dateien sind sichtbar. Ältere Sticks öffnen sich wie bisher.
+
 ## „Sprachverständnis“ bei Fragen
 1. Beim Erstellen legt der Besitzer pro Frage einen oder mehrere **Kernbegriffe** fest. Die App schlägt aus einem Offline-Thesaurus (OpenThesaurus) Synonyme vor, der Besitzer bestätigt.
 2. Beim Entsperren: Satz → Kleinschreibung, Umlaute, Grundform, Füllwörter raus → Begriffe → auf Synonymgruppen abbilden.

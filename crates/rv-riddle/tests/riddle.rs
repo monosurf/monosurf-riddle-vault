@@ -1217,3 +1217,116 @@ fn rhythm_tempo_invariant() {
         250.0, 500.0, 250.0, 250.0, 500.0, 250.0, 750.0, 250.0, 250.0
     ]));
 }
+
+#[test]
+fn hidden_levels_and_decoy() {
+    use rv_riddle::hidden::*;
+    let t = Thesaurus::from_text(THES);
+    let q = |key: &str| StationSpec {
+        kind: StationKind::Choice {
+            count: 8,
+            pick: 1,
+            options: vec![],
+            hidden: false,
+        },
+        hint: String::new(),
+        solution: Solution::Choice(vec![key.parse().unwrap()]),
+    };
+    let specs = vec![q("1"), q("2"), q("3")];
+    let built = build_hidden(
+        &specs,
+        &[1, 3],
+        true,
+        b"notfall",
+        BuildOptions::for_tests(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(built.len(), SLOTS);
+    let headers: Vec<Header> = built.iter().map(|b| b.header.clone()).collect();
+    // Alle Plätze sehen gleich aus
+    for h in &headers {
+        assert_eq!(h.riddle, headers[0].riddle);
+        assert_eq!(h.slots.len(), 2);
+        assert_eq!(h.slots[0].salt, headers[0].slots[0].salt);
+    }
+    let json = serde_json::to_string(&headers[0].riddle).unwrap();
+    assert!(!json.contains("\"levels\"") && !json.contains("decoy"));
+    let run = |a: usize, b: usize, c: usize, exhausted: bool| {
+        let inputs: Vec<Input> = [a, b, c].iter().map(|&x| Input::Choice(vec![x])).collect();
+        let mut steps = 0;
+        let r = unlock_hidden(
+            &headers,
+            &inputs,
+            &t,
+            None,
+            exhausted,
+            &mut |_, _| steps += 1,
+            &mut || true,
+        )
+        .unwrap();
+        let HiddenResult::Opened { areas, real } = r else {
+            panic!("es muss etwas aufgehen")
+        };
+        let ranks: Vec<u8> = areas
+            .iter()
+            .map(|o| {
+                assert_eq!(o.master.as_bytes(), built[o.slot].master.as_bytes());
+                built[o.slot].rank.unwrap()
+            })
+            .collect();
+        (ranks, real)
+    };
+    assert_eq!(run(1, 2, 3, false), (vec![2, 1], true));
+    assert_eq!(run(1, 2, 0, false), (vec![1], true));
+    assert_eq!(run(1, 0, 3, false), (vec![1], true));
+    assert_eq!(run(0, 2, 3, false), (vec![0], false));
+    // Limit verbraucht: auch die richtige Lösung öffnet nur den Scheintresor
+    assert_eq!(run(1, 2, 3, true), (vec![0], false));
+    // Notfall-Code: alle belegten Plätze, Füllplätze nicht
+    let recovered = headers
+        .iter()
+        .filter(|h| h.unlock(SlotKind::Recovery, b"notfall").is_ok())
+        .count();
+    assert_eq!(recovered, 3);
+
+    // Ohne Scheintresor: falsche Antworten öffnen nichts
+    let built = build_hidden(
+        &specs,
+        &[3],
+        false,
+        b"notfall",
+        BuildOptions::for_tests(),
+        None,
+    )
+    .unwrap();
+    let headers: Vec<Header> = built.iter().map(|b| b.header.clone()).collect();
+    let inputs = vec![Input::Choice(vec![0]); 3];
+    let r = unlock_hidden(
+        &headers,
+        &inputs,
+        &t,
+        None,
+        false,
+        &mut |_, _| {},
+        &mut || true,
+    )
+    .unwrap();
+    assert!(matches!(r, HiddenResult::Failed));
+    assert!(open_decoy(&headers, None).unwrap().is_none());
+}
+
+#[test]
+fn decoy_zip_needs_password() {
+    let z = rv_riddle::decoy::make_zip(
+        &[
+            ("Zugang.txt".into(), b"streng geheim".to_vec()),
+            ("zugang.txt".into(), b"zwei".to_vec()),
+        ],
+        "hallo123",
+    )
+    .unwrap();
+    assert!(!z.windows(13).any(|w| w == b"streng geheim"));
+    std::fs::write("/tmp/decoy-test.zip", &z).unwrap();
+    assert!(rv_riddle::decoy::make_zip(&[], "").is_err());
+}

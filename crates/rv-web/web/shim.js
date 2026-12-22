@@ -126,7 +126,7 @@
   const blobToDataUrl = (b) => new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
 
   // ---------------------------------------------------------------- Stick-Zustand
-  const S = { root: null, levels: 0, urls: [], openUrls: [], videoUrls: null };
+  const S = { root: null, levels: 0, hidden: false, urls: [], openUrls: [], videoUrls: null };
   function revoke(list) { list.splice(0).forEach((u) => URL.revokeObjectURL(u)); }
 
   async function loadStick(dir) {
@@ -142,6 +142,7 @@
     await call("stick_load", [levels]);
     forgetDecrypted();
     S.root = dir; S.levels = levels.length;
+    S.hidden = await call("stick_is_hidden");
   }
   // Entschlüsselte Bilder/Video/Dateien aus dem Speicher werfen.
   function forgetDecrypted() { revoke(S.urls); revoke(S.openUrls); if (S.videoUrls) { S.videoUrls.forEach((u) => URL.revokeObjectURL(u)); S.videoUrls = null; } }
@@ -152,13 +153,15 @@
   }
   function root() { if (!S.root) throw "Kein Stick geöffnet"; return S.root; }
   async function vaultDir(level) { return getDir(root(), levelDir(level)); }
+  // Ordner mit den verschlüsselten Dateien (bei verborgenen Ebenen für alle derselbe).
+  async function dataDir(level, create = false) { return getDir(await vaultDir(S.hidden ? 0 : level), "data", create); }
   async function readAttempts() { return readBytes(await vaultDir(0), "attempts.json"); }
 
   async function applyChange(level, ch) {
     const d = await vaultDir(level);
     await writeBytes(d, "index.bin", ch.index);
     if (ch.drop_blobs && ch.drop_blobs.length) {
-      const data = await getDir(d, "data");
+      const data = await dataDir(level);
       for (const b of ch.drop_blobs) await removeEntry(data, b);
     }
   }
@@ -166,7 +169,7 @@
   // Eine Datei verschlüsselt in den Tresor schreiben.
   async function addFile(level, file, dest, onBytes) {
     const ws = await call("fs_write_begin", [level, dest]);
-    const data = await getDir(await vaultDir(level), "data", true);
+    const data = await dataDir(level, true);
     const fh = await data.getFileHandle(ws.blob, { create: true });
     const w = await fh.createWritable();
     try {
@@ -193,7 +196,7 @@
   // Eine Datei aus dem Tresor entschlüsseln; `sink(bytes)` erhält die Blöcke der Reihe nach.
   async function readFile(level, path, sink, onBytes) {
     const rs = await call("fs_read_begin", [level, path]);
-    const data = await getDir(await vaultDir(level), "data");
+    const data = await dataDir(level);
     await readBlob(rs, await (await data.getFileHandle(rs.blob)).getFile(), sink, onBytes);
   }
   // Verschlüsselte Datei (Tresor-Blob oder Intro-Video) blockweise entschlüsseln.
@@ -360,10 +363,30 @@
       }
       await writeBytes(introDir, "intro.json", new TextEncoder().encode(JSON.stringify(intro, null, 2)));
       p("Schlüssel berechnen (dauert ein paar Sekunden)", 0.65);
-      const r = await call("build_vaults", [{ stations, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images }]);
+      // Inhalt des Scheintresors vorab lesen und packen, damit Fehler früh auffallen.
+      let zip = null; const loose = [];
+      if (req.decoy) {
+        const inZip = [];
+        for (const t of req.decoy.zip_files || []) { const f = lookup(t); inZip.push([f.name, new Uint8Array(await f.arrayBuffer())]); }
+        zip = await call("decoy_zip", [req.decoy.zip_name || "", req.decoy.doc_name || "", req.decoy.doc_text || "", inZip, req.decoy.zip_password || ""]);
+        for (const t of req.decoy.files || []) loose.push(lookup(t));
+      }
+      const r = await call("build_vaults", [{ stations, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images, decoy: !!req.decoy }]);
       p("Tresor anlegen", 0.85);
       for (const d of r.dirs) await dirAt(target, d);
       for (const f of r.files) await writePath(target, f.path, f.data);
+      if (req.decoy && (zip || loose.length)) {
+        p("Scheintresor füllen", 0.88);
+        await loadStick(target);
+        const m = await readBytes(await getDir(target, INTRO), "intro.bin");
+        await call("stick_gate_open", [req.password || "", m]);
+        const slot = await call("open_decoy");
+        const used = [];
+        const free = (n) => { let out = n, i = 2; const m2 = /^(.*?)(\.[^.]*)?$/.exec(n); while (used.includes(out.toLowerCase())) out = `${m2[1]} (${i++})${m2[2] || ""}`; used.push(out.toLowerCase()); return out; };
+        const files = [...(zip ? [new File([zip.data], zip.name)] : []), ...loose];
+        for (const f of files) await addFile(slot, f, "/" + free(safeName(f.name)), () => {});
+        await call("stick_lock");
+      }
       p("Startprogramm kopieren", 0.92);
       await writeBytes(target, "Start.html", new TextEncoder().encode(launcherHtml()));
       await writeBytes(target, "LIESMICH.txt", new TextEncoder().encode(readmeText(req.title)));
@@ -448,7 +471,8 @@
       await writeBytes(vd, "attempts.json", next);
       const r = await call("stick_unlock", [level, inputs, next], (pr) => emit("unlock-progress", pr));
       if (r.result === "too_many") { if (old) await writeBytes(vd, "attempts.json", old); else await removeEntry(vd, "attempts.json"); }
-      if (r.result === "unlocked") await removeEntry(vd, "attempts.json");
+      // Der Scheintresor zählt als Fehlversuch: Zähler nur bei echtem Treffer zurücksetzen.
+      if (r.result === "unlocked") { if (r.real) await removeEntry(vd, "attempts.json"); delete r.real; }
       if (r.result === "failed" && r.new_header) { await writeBytes(vd, "header.json", r.new_header); delete r.new_header; }
       return r;
     },
@@ -460,6 +484,7 @@
     },
 
     stick_levels: () => call("stick_levels"),
+    stick_areas: () => call("stick_areas"),
     async stick_lock() { await call("stick_lock"); forgetDecrypted(); },
 
     fs_list: ({ level, dir }) => call("fs_list", [level, dir]),
@@ -497,7 +522,8 @@
       emit("fs-progress", { label: "Fertig", done: total, total });
     },
 
-    async fs_export({ level, paths, destDir }) {
+    // `merge`: Ordner, die es schon gibt, ergänzen (verborgene Ebenen: ein Ordner aus mehreren Tresoren).
+    async fs_export({ level, paths, destDir, merge }) {
       const dest = lookup(destDir);
       await ensurePermission(dest);
       async function exportOne(path, dir) {
@@ -517,7 +543,8 @@
       }
       for (const p of paths) {
         const name = safeName(p.split("/").pop() || "datei");
-        if (await tryFile(dest, name) || await tryDir(dest, name)) throw `${name} existiert bereits im Zielordner.`;
+        const isDir = merge && (await call("fs_stat", [level, p])).is_dir;
+        if (await tryFile(dest, name) || (!isDir && await tryDir(dest, name))) throw `${name} existiert bereits im Zielordner.`;
         await exportOne(p, dest);
       }
       emit("fs-progress", { label: "Fertig", done: 1, total: 1 });

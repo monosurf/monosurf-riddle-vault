@@ -46,6 +46,7 @@ fn main() {
             stick::stick_lock,
             stick::stick_attempts,
             stick::stick_levels,
+            stick::stick_areas,
             stick::fs_list,
             stick::fs_stats,
             stick::fs_mkdir,

@@ -156,6 +156,9 @@ pub struct RiddlePublic {
     /// Leer = eine einzige Ebene.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub levels: Vec<usize>,
+    /// Neue Sticks: verborgene Ebenen (siehe [`crate::hidden`]); `levels` bleibt dann leer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<crate::hidden::HiddenPublic>,
 }
 
 impl RiddlePublic {
@@ -1126,6 +1129,40 @@ pub fn build_levels_gated(
     {
         return Err(RiddleError::Invalid("Ebenen-Einteilung ungültig".into()));
     }
+    let (stations, secrets) = build_stations(specs, &opts)?;
+    let public = RiddlePublic {
+        version: RIDDLE_VERSION,
+        station_kdf: opts.station_kdf,
+        stations,
+        max_combinations: opts.max_combinations,
+        attempts: opts.attempts,
+        gate: gate.map(|(p, _)| p.clone()),
+        hidden: None,
+        levels: if level_ends.len() > 1 {
+            level_ends.to_vec()
+        } else {
+            vec![]
+        },
+    };
+    let json = serde_json::to_value(&public).map_err(|e| RiddleError::Invalid(e.to_string()))?;
+    for ((header, master), &end) in headers.iter_mut().zip(masters).zip(level_ends) {
+        header.riddle = json.clone();
+        let refs: Vec<&SecretKey> = secrets[..end].iter().collect();
+        header.set_slot(
+            master,
+            SlotKind::Riddle,
+            &combine_gated(gate.map(|(_, k)| k), &refs),
+            opts.riddle_kdf,
+        )?;
+    }
+    Ok(())
+}
+
+/// Erzeugt je Station die öffentlichen Daten und das zugehörige Geheimnis.
+pub(crate) fn build_stations(
+    specs: &[StationSpec],
+    opts: &BuildOptions,
+) -> Result<(Vec<Station>, Vec<SecretKey>), RiddleError> {
     let mut stations = Vec::new();
     let mut secrets = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
@@ -1352,31 +1389,7 @@ pub fn build_levels_gated(
         });
         secrets.push(secret);
     }
-    let public = RiddlePublic {
-        version: RIDDLE_VERSION,
-        station_kdf: opts.station_kdf,
-        stations,
-        max_combinations: opts.max_combinations,
-        attempts: opts.attempts,
-        gate: gate.map(|(p, _)| p.clone()),
-        levels: if level_ends.len() > 1 {
-            level_ends.to_vec()
-        } else {
-            vec![]
-        },
-    };
-    let json = serde_json::to_value(&public).map_err(|e| RiddleError::Invalid(e.to_string()))?;
-    for ((header, master), &end) in headers.iter_mut().zip(masters).zip(level_ends) {
-        header.riddle = json.clone();
-        let refs: Vec<&SecretKey> = secrets[..end].iter().collect();
-        header.set_slot(
-            master,
-            SlotKind::Riddle,
-            &combine_gated(gate.map(|(_, k)| k), &refs),
-            opts.riddle_kdf,
-        )?;
-    }
-    Ok(())
+    Ok((stations, secrets))
 }
 
 pub fn public_of(header: &Header) -> Result<RiddlePublic, RiddleError> {
@@ -1500,6 +1513,11 @@ pub fn filtered_candidates_from(
         per_station.push(keep);
     }
     Ok(per_station)
+}
+
+/// Zahl der Varianten einer Eingabe (je eine Argon2-Berechnung).
+pub(crate) fn candidate_count(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> usize {
+    candidates(kind, input, thesaurus).len()
 }
 
 /// Ergebnis eines Entsperrversuchs.

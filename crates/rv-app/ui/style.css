@@ -184,3 +184,5 @@ ul.coach li { margin: 4px 0; }
 .hold-btn { font-size: 17px; padding: 14px 24px; user-select: none; touch-action: none; }
 .hold-btn.on { background: var(--ok); color: #fff; transform: scale(.97); }
 .panel.inner { background: var(--panel2); margin-top: 12px; }
+
+.decoy-text { width: 100%; min-height: 180px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }

@@ -158,6 +158,47 @@ impl Header {
         Ok(())
     }
 
+    /// Slot mit bereits abgeleitetem Schlüssel setzen (mehrere Header mit gleichem Salt
+    /// brauchen so nur eine Argon2-Berechnung).
+    pub fn set_slot_with_key(
+        &mut self,
+        master: &SecretKey,
+        kind: SlotKind,
+        kdf: KdfParams,
+        salt: &[u8],
+        wrap_key: &SecretKey,
+    ) -> Result<()> {
+        kdf.validate()?;
+        let aad = self.slot_aad(kind, kdf, salt);
+        let wrapped = seal(wrap_key, master.as_bytes(), &aad);
+        self.slots.retain(|s| s.kind != kind);
+        self.slots.push(Slot {
+            kind,
+            kdf,
+            salt: salt.to_vec(),
+            wrapped,
+        });
+        Ok(())
+    }
+
+    /// Gegenstück zu [`Header::set_slot_with_key`].
+    pub fn unlock_with_key(&self, kind: SlotKind, wrap_key: &SecretKey) -> Result<SecretKey> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|s| s.kind == kind)
+            .ok_or(Error::WrongKey)?;
+        let aad = self.slot_aad(kind, slot.kdf, &slot.salt);
+        let mut pt = open(wrap_key, &slot.wrapped, &aad).map_err(|_| Error::WrongKey)?;
+        if pt.len() != KEY_LEN {
+            return Err(Error::Format("Master-Key-Länge".into()));
+        }
+        let mut k = [0u8; KEY_LEN];
+        k.copy_from_slice(&pt);
+        zeroize::Zeroize::zeroize(&mut pt);
+        Ok(SecretKey(k))
+    }
+
     pub fn has_slot(&self, kind: SlotKind) -> bool {
         self.slots.iter().any(|s| s.kind == kind)
     }

@@ -336,6 +336,8 @@ pub struct RiddleView {
     levels: Vec<usize>,
     /// Bilder in zufälliger Reihenfolge anzeigen
     shuffle: bool,
+    /// Verborgene Ebenen: keine Ebenen-Anzeige
+    hidden: bool,
 }
 
 /// Entschlüsselt eine mit dem Tor-Schlüssel verschlüsselte Datei blockweise.
@@ -376,6 +378,7 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
         let header = Header::load(&vault_base(&root)).map_err(err)?;
         let public = public_of(&header).map_err(err)?;
         let levels = public.level_ends();
+        let hidden = public.hidden.is_some();
         let img = |name: &str| -> CmdResult<String> {
             let file = Path::new(name).file_name().ok_or("Bildname ungültig")?;
             let path = riddle_dir(&root).join(file);
@@ -541,6 +544,7 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
             .map(|stations| RiddleView {
                 stations,
                 levels,
+                hidden,
                 shuffle: m.as_ref().is_some_and(|m| m.shuffle_images),
             })
     })
@@ -598,7 +602,131 @@ pub enum UnlockReply {
 pub fn stick_attempts(state: State<AppState>) -> CmdResult<AttemptState> {
     let dir = vault_base(&state.root()?);
     let header = Header::load(&dir).map_err(err)?;
+    // Verborgene Ebenen: den Zähler nicht anzeigen (verriete, ob etwas gezählt hat).
+    if public_of(&header).map_err(err)?.hidden.is_some() {
+        return Ok(AttemptState::Unlimited);
+    }
     Ok(attempts::state(&dir, &header))
+}
+
+/// Blob-Ordner: bei verborgenen Ebenen für alle Tresore derselbe.
+fn data_dir(root: &Path, level: usize) -> PathBuf {
+    let hidden = Header::load(&vault_base(root))
+        .ok()
+        .and_then(|h| public_of(&h).ok())
+        .is_some_and(|p| p.hidden.is_some());
+    level_dir(root, if hidden { 0 } else { level }).join(rv_core::vault::DATA_DIR)
+}
+
+fn open_area(root: &Path, level: usize, header: Header, master: SecretKey) -> CmdResult<Vault> {
+    Vault::open_shared(
+        &level_dir(root, level),
+        &data_dir(root, level),
+        header,
+        master,
+    )
+    .map_err(err)
+}
+
+#[derive(Serialize)]
+pub struct Areas {
+    /// Geöffnete Tresore, höchste Ebene zuerst
+    areas: Vec<usize>,
+    /// Scheintresor, falls zusätzlich zu echten Ebenen offen (Notfall-Code)
+    decoy: Option<usize>,
+    hidden: bool,
+}
+
+#[tauri::command]
+pub fn stick_areas(state: State<AppState>) -> Areas {
+    let g = state.vaults.lock().unwrap();
+    let mut open: Vec<(u8, usize)> = g
+        .iter()
+        .enumerate()
+        .filter_map(|(k, v)| v.as_ref().map(|v| (v.rank().unwrap_or(0), k)))
+        .collect();
+    open.sort_by(|a, b| b.cmp(a));
+    let real = open.iter().any(|(r, _)| *r > 0);
+    let hidden = state
+        .root()
+        .ok()
+        .and_then(|r| Header::load(&vault_base(&r)).ok())
+        .and_then(|h| public_of(&h).ok())
+        .is_some_and(|p| p.hidden.is_some());
+    Areas {
+        hidden,
+        areas: open
+            .iter()
+            .filter(|(r, _)| !real || *r > 0)
+            .map(|(_, k)| *k)
+            .collect(),
+        decoy: open.iter().find(|(r, _)| real && *r == 0).map(|(_, k)| *k),
+    }
+}
+
+/// Entsperren bei verborgenen Ebenen: alle Stationen auf einmal.
+fn unlock_hidden_stick<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    root: &Path,
+    inputs: &[Input],
+    gate: Option<&SecretKey>,
+) -> CmdResult<UnlockReply> {
+    let base = vault_base(root);
+    let base_header = Header::load(&base).map_err(err)?;
+    let mut headers = Vec::new();
+    for k in 0..level_count(root) {
+        headers.push(Header::load(&level_dir(root, k)).map_err(err)?);
+    }
+    let exhausted = matches!(
+        attempts::state(&base, &base_header),
+        AttemptState::Locked | AttemptState::Wiped
+    );
+    let res = rv_riddle::hidden::unlock_hidden(
+        &headers,
+        inputs,
+        thesaurus(),
+        gate,
+        exhausted,
+        &mut |done, total| {
+            let _ = app.emit("unlock-progress", UnlockProgress { done, total });
+        },
+        // Der Versuch wird gezählt, bevor die harte Prüfung startet (auch bei Absturz).
+        &mut || {
+            if !exhausted {
+                let _ = attempts::begin(&base, &base_header);
+            }
+            true
+        },
+    )
+    .map_err(err)?;
+    use rv_riddle::hidden::HiddenResult;
+    Ok(match res {
+        HiddenResult::Opened { areas, real } => {
+            if real {
+                attempts::reset(&base);
+            }
+            clear_vaults(state);
+            for o in areas {
+                let v = open_area(root, o.slot, headers[o.slot].clone(), o.master)?;
+                store_vault(state, o.slot, v);
+            }
+            UnlockReply::Unlocked
+        }
+        HiddenResult::Failed if exhausted => UnlockReply::NoAttemptsLeft {
+            attempts: AttemptState::Locked,
+        },
+        HiddenResult::Failed => UnlockReply::Failed {
+            attempts: match attempts::state(&base, &base_header) {
+                AttemptState::Locked => AttemptState::Locked,
+                _ => AttemptState::Unlimited,
+            },
+        },
+        HiddenResult::TooManyCombinations { combinations } => UnlockReply::TooMany { combinations },
+        HiddenResult::Refused => UnlockReply::NoAttemptsLeft {
+            attempts: AttemptState::Locked,
+        },
+    })
 }
 
 #[derive(Serialize, Clone)]
@@ -667,6 +795,15 @@ pub async fn stick_unlock<R: tauri::Runtime>(
                 InputReq::Question { text } => Input::Question(text),
             })
             .collect();
+        let public = public_of(&base_header).map_err(err)?;
+        let gate = if public.gate.is_some() {
+            Some(gate_key(&state).ok_or("Bitte zuerst das Passwort eingeben.")?)
+        } else {
+            None
+        };
+        if public.hidden.is_some() {
+            return unlock_hidden_stick(&app, &state, &root, &inputs, gate.as_ref());
+        }
         if matches!(
             attempts::state(&base, &base_header),
             AttemptState::Locked | AttemptState::Wiped
@@ -676,12 +813,6 @@ pub async fn stick_unlock<R: tauri::Runtime>(
             });
         }
         let known: Vec<SecretKey> = state.known.lock().unwrap().clone();
-        let public = public_of(&base_header).map_err(err)?;
-        let gate = if public.gate.is_some() {
-            Some(gate_key(&state).ok_or("Bitte zuerst das Passwort eingeben.")?)
-        } else {
-            None
-        };
         let res = unlock_level_gated(
             &header,
             level,
@@ -699,11 +830,7 @@ pub async fn stick_unlock<R: tauri::Runtime>(
         Ok(match res {
             LevelResult::Unlocked { master, secrets } => {
                 attempts::reset(&base);
-                store_vault(
-                    &state,
-                    level,
-                    Vault::open(&dir, header, master).map_err(err)?,
-                );
+                store_vault(&state, level, open_area(&root, level, header, master)?);
                 open_lower_levels(&root, &state, level, &secrets, gate.as_ref())?;
                 *state.known.lock().unwrap() = secrets;
                 UnlockReply::Unlocked
@@ -742,17 +869,27 @@ pub async fn stick_unlock_recovery(app: AppHandle, code: String) -> CmdResult<bo
         let code = RecoveryCode::parse(&code)
             .map_err(|_| "Der Notfall-Code ist ungültig (Tippfehler?).".to_string())?;
         let n = level_count(&root);
+        let hidden = public_of(&Header::load(&vault_base(&root)).map_err(err)?)
+            .map_err(err)?
+            .hidden
+            .is_some();
         let mut opened = Vec::new();
         for k in 0..n {
-            match Vault::open_with_recovery(&level_dir(&root, k), &code) {
-                Ok(v) => opened.push(v),
+            let header = Header::load(&level_dir(&root, k)).map_err(err)?;
+            match header.unlock(SlotKind::Recovery, code.secret()) {
+                Ok(master) => opened.push((k, open_area(&root, k, header, master)?)),
+                // Verborgene Ebenen: Füllplätze lassen sich mit keinem Code öffnen.
+                Err(rv_core::Error::WrongKey) if hidden => {}
                 Err(rv_core::Error::WrongKey) => return Ok(false),
                 Err(e) => return Err(err(e)),
             }
         }
+        if opened.is_empty() {
+            return Ok(false);
+        }
         attempts::reset(&vault_base(&root));
         clear_vaults(&state);
-        for (k, v) in opened.into_iter().enumerate() {
+        for (k, v) in opened {
             store_vault(&state, k, v);
         }
         Ok(true)
@@ -927,6 +1064,8 @@ pub async fn fs_export(
     level: usize,
     paths: Vec<String>,
     dest_dir: String,
+    // Ordner, die es schon gibt, ergänzen (verborgene Ebenen: ein Ordner aus mehreren Tresoren)
+    merge: Option<bool>,
 ) -> CmdResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -934,7 +1073,8 @@ pub async fn fs_export(
         for p in &paths {
             let name = p.rsplit('/').next().unwrap_or("datei").to_string();
             let target = dest_dir.join(&name);
-            if target.exists() {
+            let is_dir = with_vault(&state, level, |v| Ok(v.stat(p)?.kind == EntryKind::Dir))?;
+            if target.exists() && !(merge == Some(true) && is_dir && target.is_dir()) {
                 return Err(format!("{} existiert bereits im Zielordner", name));
             }
             let label = format!("Entschlüssele {name}");
@@ -1038,10 +1178,11 @@ pub fn stick_lock(state: State<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::creator::DecoyReq;
     use crate::creator::{create_stick_blocking, CreateReq, StationReq};
     use rv_riddle::{question_keys, AnswerMode};
 
-    /// Ebenen wie in der App: Ebene 1 lösen, dann Ebene 2; nach dem Sperren direkt Ebene 2.
+    /// Verborgene Ebenen wie in der App: alle Stationen auf einmal, Scheintresor, Versuchslimit.
     #[test]
     fn stick_levels_flow() {
         let app = tauri::test::mock_app();
@@ -1091,8 +1232,19 @@ mod tests {
                     hint: String::new(),
                 },
             ],
-            attempts: None,
+            attempts: Some(rv_riddle::AttemptPolicy {
+                max: 2,
+                on_exhausted: rv_riddle::OnExhausted::Lock,
+            }),
             levels: vec![2, 3],
+            decoy: Some(DecoyReq {
+                zip_password: "koeder".into(),
+                zip_name: "Privat".into(),
+                doc_name: "Konten.txt".into(),
+                doc_text: "PIN 4711".into(),
+                zip_files: vec![imgs[1].clone()],
+                files: vec![imgs[2].clone()],
+            }),
         };
         create_stick_blocking(app.handle(), req).unwrap();
         let state = app.state::<AppState>();
@@ -1105,45 +1257,15 @@ mod tests {
         let gate_again = || {
             assert!(tauri::async_runtime::block_on(stick_gate_open(h.clone(), " ".into())).unwrap())
         };
-        let unlock = |level: usize, inputs: Vec<InputReq>| {
-            tauri::async_runtime::block_on(stick_unlock(h.clone(), level, inputs)).unwrap()
+        let unlock = |inputs: Vec<InputReq>| {
+            tauri::async_runtime::block_on(stick_unlock(h.clone(), 0, inputs)).unwrap()
         };
-        let lv = || stick_levels(app.state::<AppState>()).unwrap();
+        let areas = || stick_areas(app.state::<AppState>());
         let q = |t: &str| InputReq::Question { text: t.into() };
         let seq = || InputReq::ImageSequence {
             selection: vec![5, 2],
         };
-        let pt = || InputReq::ImagePoint { x: 0.5, y: 0.5 };
-
-        assert_eq!(lv(), vec![false, false]);
-        assert!(matches!(
-            unlock(0, vec![seq(), q("Nordsee")]),
-            UnlockReply::Failed { .. }
-        ));
-        assert!(matches!(
-            unlock(0, vec![seq(), q("Ostsee")]),
-            UnlockReply::Unlocked
-        ));
-        assert_eq!(lv(), vec![true, false]);
-        fs_mkdir(app.state::<AppState>(), 0, "/eins".into()).unwrap();
-        assert!(fs_list(app.state::<AppState>(), 1, "/".into()).is_err());
-        assert!(matches!(
-            unlock(1, vec![InputReq::ImagePoint { x: 0.05, y: 0.05 }]),
-            UnlockReply::Failed { .. }
-        ));
-        assert!(matches!(unlock(1, vec![pt()]), UnlockReply::Unlocked));
-        assert_eq!(lv(), vec![true, true]);
-        fs_mkdir(app.state::<AppState>(), 1, "/zwei".into()).unwrap();
-
-        stick_lock(app.state::<AppState>());
-        assert_eq!(lv(), vec![false, false]);
-        gate_again();
-        // Direkt die oberste Ebene: alle Stationen auf einmal, öffnet auch Ebene 1.
-        assert!(matches!(
-            unlock(1, vec![seq(), q("an der Ostsee"), pt()]),
-            UnlockReply::Unlocked
-        ));
-        assert_eq!(lv(), vec![true, true]);
+        let pt = |x: f32| InputReq::ImagePoint { x, y: x };
         let names = |l| {
             fs_list(app.state::<AppState>(), l, "/".into())
                 .unwrap()
@@ -1151,7 +1273,52 @@ mod tests {
                 .map(|f| f.name)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(0), vec!["eins"]);
-        assert_eq!(names(1), vec!["zwei"]);
+        let relock = || {
+            stick_lock(app.state::<AppState>());
+            gate_again();
+        };
+
+        // Alles falsch: es geht trotzdem etwas auf, nämlich der Scheintresor
+        assert!(matches!(
+            unlock(vec![seq(), q("Nordsee"), pt(0.5)]),
+            UnlockReply::Unlocked
+        ));
+        let a = areas();
+        assert_eq!((a.areas.len(), a.decoy), (1, None));
+        assert_eq!(names(a.areas[0]), vec!["b2.png", "Privat.zip"]);
+        relock();
+        // Nur Ebene 1 richtig
+        assert!(matches!(
+            unlock(vec![seq(), q("Ostsee"), pt(0.05)]),
+            UnlockReply::Unlocked
+        ));
+        let a = areas();
+        assert_eq!(a.areas.len(), 1);
+        assert!(names(a.areas[0]).is_empty());
+        fs_mkdir(app.state::<AppState>(), a.areas[0], "/eins".into()).unwrap();
+        relock();
+        // Alles richtig: beide Ebenen, höchste zuerst
+        assert!(matches!(
+            unlock(vec![seq(), q("an der Ostsee"), pt(0.5)]),
+            UnlockReply::Unlocked
+        ));
+        let a = areas();
+        assert_eq!((a.areas.len(), a.decoy), (2, None));
+        assert_eq!(names(a.areas[1]), vec!["eins"]);
+        assert_eq!(
+            stick_attempts(app.state::<AppState>()).unwrap(),
+            AttemptState::Unlimited
+        );
+        relock();
+        // Limit: nach 2 Fehlversuchen öffnet auch die richtige Lösung nur den Scheintresor
+        for _ in 0..2 {
+            unlock(vec![seq(), q("Nordsee"), pt(0.5)]);
+            relock();
+        }
+        assert!(matches!(
+            unlock(vec![seq(), q("Ostsee"), pt(0.5)]),
+            UnlockReply::Unlocked
+        ));
+        assert_eq!(names(areas().areas[0]), vec!["b2.png", "Privat.zip"]);
     }
 }

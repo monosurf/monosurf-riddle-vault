@@ -10,10 +10,11 @@ use rv_core::vault::{BlobOpener, BlobSealer, VaultCore};
 use rv_core::{EntryKind, Header, KdfParams, RecoveryCode, SlotKind};
 use rv_riddle::attempts::{self, AttemptState, Counter};
 use rv_riddle::gate::{self, GatePublic, Manifest, MapView, VideoRef};
+use rv_riddle::hidden::{build_hidden, unlock_hidden, HiddenResult};
 use rv_riddle::{
-    answer_would_match, build_levels_gated, combine_gated, estimate_levels, estimate_strength,
-    public_of, question_keys, unlock_level_gated, AnswerMode, AttemptPolicy, BuildOptions, Input,
-    LevelResult, Solution, StationKind, StationSpec, Thesaurus,
+    answer_would_match, combine_gated, estimate_levels, estimate_strength, public_of,
+    question_keys, unlock_level_gated, AnswerMode, AttemptPolicy, BuildOptions, Input, LevelResult,
+    Solution, StationKind, StationSpec, Thesaurus,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -586,6 +587,9 @@ struct BuildReq {
     attempts: Option<AttemptPolicy>,
     #[serde(default)]
     levels: Vec<usize>,
+    /// Scheintresor anlegen (Inhalt schreibt die Browser-Seite danach).
+    #[serde(default)]
+    decoy: bool,
 }
 
 #[derive(Deserialize)]
@@ -820,23 +824,15 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         req.levels.clone()
     };
     let code = RecoveryCode::generate();
-    let masters: Vec<SecretKey> = ends.iter().map(|_| SecretKey::random()).collect();
-    let mut headers = Vec::new();
-    for m in &masters {
-        let mut h = Header::new();
-        h.set_slot(m, SlotKind::Recovery, code.secret(), KdfParams::RECOVERY)
-            .map_err(jerr)?;
-        headers.push(h);
-    }
     let opts = BuildOptions {
         attempts: req.attempts,
         ..BuildOptions::default()
     };
-    build_levels_gated(
-        &mut headers,
-        &masters,
+    let slots = build_hidden(
         &specs,
         &ends,
+        req.decoy,
+        code.secret(),
         opts,
         Some((&gate_public, &gate_key)),
     )
@@ -845,10 +841,10 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         path: format!("intro/{}", gate::MANIFEST_FILE),
         data: gate::seal_manifest(&gate_key, &manifest).map_err(jerr)?,
     }];
-    let mut dirs = Vec::new();
-    for (k, (h, m)) in headers.into_iter().zip(masters).enumerate() {
+    for (k, slot) in slots.into_iter().enumerate() {
         let d = level_dir_name(k);
-        let core = VaultCore::new(h, m).map_err(jerr)?;
+        let mut core = VaultCore::new(slot.header, slot.master).map_err(jerr)?;
+        core.set_rank(slot.rank);
         files.push(OutFile {
             path: format!("{d}/header.json"),
             data: core.header().to_json().map_err(jerr)?,
@@ -857,8 +853,9 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
             path: format!("{d}/index.bin"),
             data: core.index_bin().map_err(jerr)?,
         });
-        dirs.push(format!("{d}/data"));
     }
+    // Alle Tresore teilen sich einen Datenordner.
+    let dirs = vec![format!("{}/data", level_dir_name(0))];
     with(|st| {
         st.new_gate = None;
         Ok(())
@@ -1097,6 +1094,7 @@ struct RiddleView {
     stations: Vec<StationView>,
     levels: Vec<usize>,
     shuffle: bool,
+    hidden: bool,
 }
 
 /// Öffentliche Rätseldaten. Bilder als Dateinamen in `riddle/` (die Browser-Seite lädt sie).
@@ -1249,6 +1247,7 @@ pub fn stick_riddle() -> R<JsValue> {
             stations,
             shuffle: m.is_some_and(|m| m.shuffle_images),
             levels: public.level_ends(),
+            hidden: public.hidden.is_some(),
         })
     })
 }
@@ -1265,7 +1264,25 @@ fn counter(bytes: &JsValue) -> Counter {
 /// Zustand des Versuchszählers. `attempts` = Inhalt von vault/attempts.json oder null.
 #[wasm_bindgen]
 pub fn stick_attempts(attempts: JsValue) -> R<JsValue> {
-    with(|st| to_js(&attempts::state_of(&counter(&attempts), &header_of(st, 0)?)))
+    with(|st| {
+        let header = header_of(st, 0)?;
+        // Verborgene Ebenen: den Zähler nicht anzeigen.
+        if public_of(&header).map_err(jerr)?.hidden.is_some() {
+            return to_js(&AttemptState::Unlimited);
+        }
+        to_js(&attempts::state_of(&counter(&attempts), &header))
+    })
+}
+
+/// Verborgene Ebenen? (dann teilen sich alle Tresore den Datenordner des ersten)
+#[wasm_bindgen]
+pub fn stick_is_hidden() -> R<bool> {
+    with(|st| {
+        Ok(public_of(&header_of(st, 0)?)
+            .map_err(jerr)?
+            .hidden
+            .is_some())
+    })
 }
 
 /// Vor einem Versuch: neuer Zählerinhalt zum Speichern, oder null wenn kein Versuch erlaubt.
@@ -1273,7 +1290,16 @@ pub fn stick_attempts(attempts: JsValue) -> R<JsValue> {
 pub fn attempts_begin(attempts: JsValue) -> R<JsValue> {
     with(|st| {
         let mut c = counter(&attempts);
-        Ok(match attempts::state_of(&c, &header_of(st, 0)?) {
+        let header = header_of(st, 0)?;
+        let public = public_of(&header).map_err(jerr)?;
+        // Verborgene Ebenen: immer weiter zählen, nie ablehnen (nur der Scheintresor geht dann noch).
+        if public.hidden.is_some() {
+            if public.attempts.is_some() {
+                c.used = c.used.saturating_add(1);
+            }
+            return Ok(js_sys::Uint8Array::from(&c.to_bytes()[..]).into());
+        }
+        Ok(match attempts::state_of(&c, &header) {
             AttemptState::Unlimited => js_sys::Uint8Array::from(&c.to_bytes()[..]).into(),
             AttemptState::Remaining { .. } => {
                 c.used += 1;
@@ -1324,7 +1350,10 @@ enum InputReq {
 #[derive(Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 enum UnlockReply {
-    Unlocked,
+    Unlocked {
+        /// false = nur der Scheintresor (Zähler bleibt stehen)
+        real: bool,
+    },
     Failed {
         attempts: AttemptState,
         /// Neuer Inhalt von vault/header.json, falls der Rätsel-Slot gelöscht wurde.
@@ -1366,6 +1395,13 @@ pub fn stick_unlock(
         .collect();
     let c = counter(&attempts);
     with(|st| {
+        if public_of(&header_of(st, 0)?)
+            .map_err(jerr)?
+            .hidden
+            .is_some()
+        {
+            return to_js(&unlock_hidden_web(st, &inputs, c.used, progress)?);
+        }
         let mut base = header_of(st, 0)?;
         let header = header_of(st, level)?;
         if !base.has_slot(SlotKind::Riddle) {
@@ -1415,7 +1451,7 @@ pub fn stick_unlock(
                     st.vaults[j] = Some(VaultCore::open(h, m, &idx).map_err(jerr)?);
                 }
                 st.known = secrets;
-                to_js(&UnlockReply::Unlocked)
+                to_js(&UnlockReply::Unlocked { real: true })
             }
             LevelResult::Failed { .. } => {
                 let (state, changed) = attempts::after_failure_of(&c, &mut base);
@@ -1441,22 +1477,173 @@ pub fn stick_unlock(
     })
 }
 
+/// Alle Stationen auf einmal. `used`: Versuche einschließlich dieses.
+fn unlock_hidden_web(
+    st: &mut State,
+    inputs: &[Input],
+    used: u32,
+    progress: &js_sys::Function,
+) -> R<UnlockReply> {
+    let mut headers = Vec::new();
+    for k in 0..st.levels.len() {
+        headers.push(header_of(st, k)?);
+    }
+    let public = public_of(&headers[0]).map_err(jerr)?;
+    let exhausted = public.attempts.is_some_and(|p| used > p.max);
+    let gate = if public.gate.is_some() {
+        Some(gate_key_of(st)?)
+    } else {
+        None
+    };
+    let res = unlock_hidden(
+        &headers,
+        inputs,
+        thesaurus(st)?,
+        gate.as_ref(),
+        exhausted,
+        &mut |done, total| {
+            let _ = progress.call2(
+                &JsValue::NULL,
+                &JsValue::from(done as u32),
+                &JsValue::from(total as u32),
+            );
+        },
+        &mut || true,
+    )
+    .map_err(jerr)?;
+    let locked = public.attempts.is_some_and(|p| used >= p.max);
+    Ok(match res {
+        HiddenResult::Opened { areas, real } => {
+            st.vaults = (0..st.levels.len()).map(|_| None).collect();
+            for o in areas {
+                let core =
+                    VaultCore::open(headers[o.slot].clone(), o.master, &st.levels[o.slot].index)
+                        .map_err(jerr)?;
+                st.vaults[o.slot] = Some(core);
+            }
+            UnlockReply::Unlocked { real }
+        }
+        HiddenResult::Failed if exhausted => UnlockReply::NoAttemptsLeft {
+            attempts: AttemptState::Locked,
+        },
+        HiddenResult::Failed => UnlockReply::Failed {
+            attempts: if locked {
+                AttemptState::Locked
+            } else {
+                AttemptState::Unlimited
+            },
+            new_header: Vec::new(),
+        },
+        HiddenResult::TooManyCombinations { combinations } => UnlockReply::TooMany { combinations },
+        HiddenResult::Refused => UnlockReply::NoAttemptsLeft {
+            attempts: AttemptState::Locked,
+        },
+    })
+}
+
+#[derive(Serialize)]
+struct Areas {
+    areas: Vec<usize>,
+    decoy: Option<usize>,
+    hidden: bool,
+}
+
+/// Geöffnete Tresore, höchste Ebene zuerst; `decoy` nur, wenn zusätzlich zu echten offen.
+#[wasm_bindgen]
+pub fn stick_areas() -> R<JsValue> {
+    with(|st| {
+        let mut open: Vec<(u8, usize)> = st
+            .vaults
+            .iter()
+            .enumerate()
+            .filter_map(|(k, v)| v.as_ref().map(|v| (v.rank().unwrap_or(0), k)))
+            .collect();
+        open.sort_by(|a, b| b.cmp(a));
+        let real = open.iter().any(|(r, _)| *r > 0);
+        to_js(&Areas {
+            hidden: public_of(&header_of(st, 0)?)
+                .map_err(jerr)?
+                .hidden
+                .is_some(),
+            areas: open
+                .iter()
+                .filter(|(r, _)| !real || *r > 0)
+                .map(|(_, k)| *k)
+                .collect(),
+            decoy: open.iter().find(|(r, _)| real && *r == 0).map(|(_, k)| *k),
+        })
+    })
+}
+
+/// Zum Befüllen beim Erstellen: öffnet den Scheintresor und liefert seinen Platz.
+#[wasm_bindgen]
+pub fn open_decoy() -> R<Option<usize>> {
+    with(|st| {
+        let mut headers = Vec::new();
+        for k in 0..st.levels.len() {
+            headers.push(header_of(st, k)?);
+        }
+        let gate = gate_key_of(st).ok();
+        let Some(o) = rv_riddle::hidden::open_decoy(&headers, gate.as_ref()).map_err(jerr)? else {
+            return Ok(None);
+        };
+        let core = VaultCore::open(headers[o.slot].clone(), o.master, &st.levels[o.slot].index)
+            .map_err(jerr)?;
+        st.vaults[o.slot] = Some(core);
+        Ok(Some(o.slot))
+    })
+}
+
+#[derive(Serialize)]
+struct DecoyZip {
+    name: String,
+    #[serde(with = "serde_bytes")]
+    data: Vec<u8>,
+}
+
+/// ZIP für den Scheintresor; `null`, wenn nichts hineinkommt. `files`: [Name, Bytes].
+#[wasm_bindgen]
+pub fn decoy_zip(
+    zip_name: &str,
+    doc_name: &str,
+    doc_text: &str,
+    files: JsValue,
+    password: &str,
+) -> R<JsValue> {
+    let files: Vec<(String, serde_bytes::ByteBuf)> = from_js(files)?;
+    let extra = files.into_iter().map(|(n, d)| (n, d.into_vec())).collect();
+    let zip = rv_riddle::decoy::pack(doc_name, doc_text, extra, password).map_err(jerr)?;
+    to_js(&zip.map(|data| DecoyZip {
+        name: rv_riddle::decoy::zip_file_name(zip_name),
+        data,
+    }))
+}
+
 /// Notfall-Code: öffnet alle Ebenen. `false` = falscher Code.
 #[wasm_bindgen]
 pub fn stick_unlock_recovery(code: &str) -> R<bool> {
     let code = RecoveryCode::parse(code)
         .map_err(|_| jerr("Der Notfall-Code ist ungültig (Tippfehler?)."))?;
     with(|st| {
+        let hidden = public_of(&header_of(st, 0)?)
+            .map_err(jerr)?
+            .hidden
+            .is_some();
         let mut opened = Vec::new();
         for (k, l) in st.levels.iter().enumerate() {
             let h = header_of(st, k)?;
             match h.unlock(SlotKind::Recovery, code.secret()) {
-                Ok(m) => opened.push(VaultCore::open(h, m, &l.index).map_err(jerr)?),
+                Ok(m) => opened.push(Some(VaultCore::open(h, m, &l.index).map_err(jerr)?)),
+                // Verborgene Ebenen: Füllplätze lassen sich mit keinem Code öffnen.
+                Err(rv_core::Error::WrongKey) if hidden => opened.push(None),
                 Err(rv_core::Error::WrongKey) => return Ok(false),
                 Err(e) => return Err(jerr(e)),
             }
         }
-        st.vaults = opened.into_iter().map(Some).collect();
+        if opened.iter().all(|v| v.is_none()) {
+            return Ok(false);
+        }
+        st.vaults = opened;
         st.known.clear();
         Ok(true)
     })

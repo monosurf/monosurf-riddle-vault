@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 pub const INDEX_FILE: &str = "index.bin";
 pub const DATA_DIR: &str = "data";
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+/// `index.bin` wird auf Vielfache davon aufgefüllt, damit die Größe nicht verrät,
+/// wie viel in einem Tresor liegt.
+const INDEX_BUCKET: usize = 32 * 1024;
 const BLOB_MAGIC: &[u8; 4] = b"RVB1";
 const PREFIX_LEN: usize = 19;
 const BLOB_HEADER_LEN: usize = 4 + PREFIX_LEN + 4;
@@ -48,10 +51,15 @@ pub struct Entry {
 struct Index {
     /// Normalisierte Pfade (`/a/b.txt`) → Eintrag. Die Wurzel `/` ist implizit.
     entries: BTreeMap<String, Entry>,
+    /// Verborgene Ebenen: 0 = Scheintresor, 1.. = Ebene (verschlüsselt mit dem Index).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rank: Option<u8>,
 }
 
 pub struct Vault {
     dir: PathBuf,
+    /// Ordner der Blobs; bei verborgenen Ebenen teilen sich alle Tresore einen.
+    data: PathBuf,
     core: VaultCore,
 }
 
@@ -146,6 +154,14 @@ impl VaultCore {
         self.header = h;
     }
 
+    pub fn rank(&self) -> Option<u8> {
+        self.index.rank
+    }
+
+    pub fn set_rank(&mut self, rank: Option<u8>) {
+        self.index.rank = rank;
+    }
+
     pub fn master(&self) -> &SecretKey {
         &self.master
     }
@@ -156,7 +172,9 @@ impl VaultCore {
 
     /// Verschlüsselter Index, so wie er in `index.bin` steht.
     pub fn index_bin(&self) -> Result<Vec<u8>> {
-        let pt = serde_json::to_vec(&self.index)?;
+        let mut pt = serde_json::to_vec(&self.index)?;
+        // Leerzeichen am Ende ignoriert der JSON-Leser.
+        pt.resize(pt.len().div_ceil(INDEX_BUCKET) * INDEX_BUCKET, b' ');
         Ok(seal(&self.index_key(), &pt, &self.header.vault_id))
     }
 
@@ -504,10 +522,33 @@ impl Vault {
         if dir.join(crate::header::HEADER_FILE).exists() {
             return Err(Error::AlreadyExists(dir.display().to_string()));
         }
-        fs::create_dir_all(dir.join(DATA_DIR))?;
+        let data = dir.join(DATA_DIR);
+        Vault::create_at(dir, data, core)
+    }
+
+    /// Wie [`Vault::create`], Blobs in einem gemeinsamen Ordner (verborgene Ebenen).
+    pub fn create_shared(
+        dir: &Path,
+        data: &Path,
+        header: Header,
+        master: SecretKey,
+        rank: Option<u8>,
+    ) -> Result<Vault> {
+        let mut core = VaultCore::new(header, master)?;
+        core.set_rank(rank);
+        if dir.join(crate::header::HEADER_FILE).exists() {
+            return Err(Error::AlreadyExists(dir.display().to_string()));
+        }
+        Vault::create_at(dir, data.to_path_buf(), core)
+    }
+
+    fn create_at(dir: &Path, data: PathBuf, core: VaultCore) -> Result<Vault> {
+        fs::create_dir_all(dir)?;
+        fs::create_dir_all(&data)?;
         core.header().save(dir)?;
         let v = Vault {
             dir: dir.to_path_buf(),
+            data,
             core,
         };
         v.save_index()?;
@@ -525,11 +566,26 @@ impl Vault {
 
     /// Öffnet einen Tresor mit bereits entschlüsseltem Master-Key.
     pub fn open(dir: &Path, header: Header, master: SecretKey) -> Result<Vault> {
-        let data = fs::read(dir.join(INDEX_FILE))?;
+        Vault::open_shared(dir, &dir.join(DATA_DIR), header, master)
+    }
+
+    /// Wie [`Vault::open`] mit gemeinsamem Blob-Ordner.
+    pub fn open_shared(
+        dir: &Path,
+        data: &Path,
+        header: Header,
+        master: SecretKey,
+    ) -> Result<Vault> {
+        let index = fs::read(dir.join(INDEX_FILE))?;
         Ok(Vault {
             dir: dir.to_path_buf(),
-            core: VaultCore::open(header, master, &data)?,
+            data: data.to_path_buf(),
+            core: VaultCore::open(header, master, &index)?,
         })
+    }
+
+    pub fn rank(&self) -> Option<u8> {
+        self.core.rank()
     }
 
     pub fn open_with_recovery(dir: &Path, code: &RecoveryCode) -> Result<Vault> {
@@ -589,7 +645,7 @@ impl Vault {
     }
 
     fn blob_path(&self, id: &str) -> PathBuf {
-        self.dir.join(DATA_DIR).join(id)
+        self.data.join(id)
     }
 
     /// Schreibt Daten aus `reader` als Datei `path`. Eine vorhandene Datei wird ersetzt.
@@ -807,9 +863,13 @@ impl Vault {
 
     /// Entfernt Blobs, die im Index nicht (mehr) vorkommen, z. B. nach Abbruch.
     pub fn collect_garbage(&self) -> Result<usize> {
+        // Gemeinsamer Ordner: unbekannte Blobs gehören anderen Tresoren, nie anfassen.
+        if self.data != self.dir.join(DATA_DIR) {
+            return Ok(0);
+        }
         let live: std::collections::HashSet<String> = self.core.live_blobs().into_iter().collect();
         let mut removed = 0;
-        for entry in fs::read_dir(self.dir.join(DATA_DIR))? {
+        for entry in fs::read_dir(&self.data)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             if !live.contains(&name) {
