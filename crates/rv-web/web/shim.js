@@ -314,7 +314,7 @@
       await call("gate_new", [req.password || ""]);
       const riddleDir = await getDir(target, RIDDLE, true);
       const introDir = await getDir(target, INTRO, true);
-      const total = Math.max(1, req.stations.reduce((n, s) => n + (s.type === "image_sequence" ? s.images.length : (s.type === "image_point" || s.type === "image_radius" || (s.type === "places" && s.image)) ? 1 : 0), 0));
+      const total = Math.max(1, req.stations.reduce((n, s) => n + (s.type === "image_sequence" ? s.images.length : (s.type === "image_point" || s.type === "image_radius" || (s.type === "places" && s.image)) ? 1 : s.type === "match" ? matchImages(s).length : 0), 0));
       let done = 0;
       const store = async (t) => {
         const name = await call("random_image_name");
@@ -328,6 +328,11 @@
         if (s.type === "image_sequence") { const images = []; for (const i of s.images) images.push(await store(i)); stations.push({ ...s, images }); }
         else if (s.type === "image_point" || s.type === "image_radius") stations.push({ ...s, image: await store(s.image) });
         else if (s.type === "places" && s.image) stations.push({ ...s, image: await store(s.image) });
+        else if (s.type === "match") {
+          const st = stripStation(s);
+          const items = async (v) => { const o = []; for (const m of v) o.push(m.image ? { image: await store(m.image), word: "" } : m); return o; };
+          stations.push({ ...st, left: await items(st.left), right: await items(st.right), map: st.map ? await store(st.map) : null });
+        }
         else stations.push(s);
       }
       // Öffentlich bleibt nur der Titel; Text, Video, Fragen und Hinweise sind verschlüsselt.
@@ -424,6 +429,10 @@
       for (const s of v.stations) {
         if (s.type === "image_sequence") s.images = await Promise.all(s.images.map(url));
         if (s.type === "image_point" || s.type === "image_radius" || (s.type === "places" && s.image)) s.image = await url(s.image);
+        if (s.type === "match") {
+          for (const m of [...s.left, ...s.right]) if (m.image) m.image = await url(m.image);
+          if (s.map) s.map = await url(s.map);
+        }
       }
       return v;
     },
@@ -529,7 +538,25 @@
   };
 
   // Felder, die nur die Oberfläche braucht, vor dem Rechnen entfernen.
+  function matchImages(s) {
+    const st = stripStation(s);
+    return [...st.left, ...st.right].filter((m) => m.image).map((m) => m.image).concat(st.map ? [st.map] : []);
+  }
+
   function stripStation(s) {
+    if (s.type === "match") {
+      const onMap = s.mode === "map";
+      const item = (m) => ({ image: m.image || null, word: m.image ? "" : (m.word || "") });
+      return {
+        type: s.type, text: s.text || "", left: (s.left || []).map(item), right: onMap ? [] : (s.right || []).map(item),
+        map: onMap ? (s.map || null) : null, aspect: s.aspect || 1, need: s.need || 1,
+        solution: onMap ? [] : (s.solution || []).map((j) => (j == null || j < 0 ? 999 : j)),
+        points: onMap ? (s.points || []).map((p) => (p ? { a: p.a, b: p.b, radius: p.radius || 0.03, label: "" } : { a: -1, b: -1, radius: 0.03, label: "" })) : [],
+        hint: s.hint || "",
+      };
+    }
+    if (s.type === "melody") return { type: s.type, text: s.text || "", intervals: s.intervals || [], hint: s.hint || "" };
+    if (s.type === "rhythm") return { type: s.type, text: s.text || "", iois: s.iois || [], hint: s.hint || "" };
     if (s.type === "image_sequence") return { type: s.type, images: s.images, pick: s.pick, ordered: s.ordered, solution: s.solution || [], hint: s.hint || "" };
     if (s.type === "places") return { type: s.type, text: s.text || "", image: s.image || null, aspect: s.aspect || 1, need: s.need || 1, places: (s.places || []).map((p) => ({ a: p.a, b: p.b, radius: p.radius, label: p.label || "" })), view: s.view || null, hint: s.hint || "" };
     if (s.type === "image_radius") return { type: s.type, image: s.image || "", x: s.x || 0, y: s.y || 0, radius: s.radius || 0.03, aspect: s.aspect || 1, text: s.text || "", hint: s.hint || "" };

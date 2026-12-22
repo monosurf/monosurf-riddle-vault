@@ -159,3 +159,28 @@ ul.coach li { margin: 4px 0; }
 .jumpbar button.incomplete { border-color: var(--warn); }
 .jumpbar button.incomplete::after { content: " ●"; color: var(--warn); }
 .station-anchor { scroll-margin-top: 12px; }
+/* Zuordnen */
+.match-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 12px; }
+.match-cols.solve { align-items: start; }
+.match-row { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; padding: 4px 6px; border-radius: 8px; border: 1px solid transparent; flex-wrap: wrap; }
+.match-row.active { border-color: var(--accent); background: var(--panel2); }
+.match-right, .match-left { display: flex; flex-wrap: wrap; gap: 8px; align-content: flex-start; }
+.match-left { flex-direction: column; }
+.match-item { position: relative; display: flex; align-items: center; gap: 6px; min-width: 90px; min-height: 44px; padding: 4px 8px; border-radius: 10px;
+  border: 2px solid var(--line); background: var(--panel2); cursor: pointer; }
+.match-item img { width: 84px; height: 84px; object-fit: cover; border-radius: 6px; display: block; }
+.match-item input[type=text] { width: 150px; }
+.match-item .match-word { font-size: 16px; padding: 4px 6px; }
+.match-item.distractor { border-style: dashed; opacity: .8; }
+.match-item.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.match-item.done { border-color: var(--ok); }
+.match-item .x { position: absolute; top: -8px; right: -8px; }
+.match-badge { position: absolute; top: -8px; left: -8px; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px; color: #fff; font-size: 12px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center; }
+@media (max-width: 700px) { .match-cols { grid-template-columns: 1fr; } }
+/* Summen / Klopfen */
+.recorder { display: flex; flex-direction: column; gap: 8px; }
+.melody-canvas { width: 100%; max-width: 640px; background: var(--panel2); border-radius: 10px; border: 1px solid var(--line); }
+.hold-btn { font-size: 17px; padding: 14px 24px; user-select: none; touch-action: none; }
+.hold-btn.on { background: var(--ok); color: #fff; transform: scale(.97); }
+.panel.inner { background: var(--panel2); margin-top: 12px; }

@@ -1065,3 +1065,155 @@ fn places_k_of_n() {
     let s = |need| estimate_strength(&[kind(need)], &[1], 14.0).total_bits;
     assert!(s(1) < s(2) && s(2) < s(3), "{} {} {}", s(1), s(2), s(3));
 }
+
+fn one(spec: StationSpec) -> Header {
+    let master = SecretKey::random();
+    let mut h = Header::new();
+    build(&mut h, &master, &[spec], BuildOptions::for_tests()).unwrap();
+    h
+}
+
+fn match_kind(left: usize, right: usize, need: usize, map: Option<MatchMap>) -> StationKind {
+    StationKind::Match {
+        left: vec![String::new(); left],
+        right: vec![String::new(); right],
+        map,
+        need,
+        shares: vec![],
+        slot_bits: 0,
+        kdf: KdfParams::TEST,
+    }
+}
+
+#[test]
+fn match_pairs_with_distractors() {
+    let t = Thesaurus::from_text(THES);
+    // 4 links, 7 rechts (3 Ablenker), 3 von 4 müssen stimmen
+    let pairs = vec![5, 0, 3, 6];
+    let h = one(StationSpec {
+        kind: match_kind(4, 7, 3, None),
+        hint: String::new(),
+        solution: Solution::Match {
+            pairs: pairs.clone(),
+            points: vec![],
+        },
+    });
+    let json = serde_json::to_string(&public_of(&h).unwrap()).unwrap();
+    assert!(!json.contains("mt:"));
+    let ok = |p: Vec<Option<usize>>| {
+        try_unlock(
+            &h,
+            &t,
+            &[Input::Match {
+                pairs: p,
+                points: vec![],
+            }],
+        )
+        .is_some()
+    };
+    assert!(ok(vec![Some(5), Some(0), Some(3), Some(6)]));
+    assert!(ok(vec![Some(5), Some(1), Some(3), Some(6)]));
+    assert!(ok(vec![None, Some(0), Some(3), Some(6)]));
+    assert!(!ok(vec![Some(5), Some(1), Some(2), Some(6)]));
+    assert!(!ok(vec![Some(0), Some(5), Some(6), Some(3)]));
+    // validieren: rechts zu wenig
+    assert!(check_station(&StationSpec {
+        kind: match_kind(4, 1, 4, None),
+        hint: String::new(),
+        solution: Solution::Match {
+            pairs: vec![0, 0, 0, 0],
+            points: vec![]
+        },
+    })
+    .is_err());
+}
+
+#[test]
+fn match_to_map_places() {
+    let t = Thesaurus::from_text(THES);
+    let map = MatchMap {
+        image: "m.bin".into(),
+        aspect: 0.7,
+        cells: vec![0.03, 0.03, 0.05],
+    };
+    let pts = vec![(0.1, 0.2), (0.8, 0.5), (0.4, 0.9)];
+    let h = one(StationSpec {
+        kind: match_kind(3, 0, 3, Some(map)),
+        hint: String::new(),
+        solution: Solution::Match {
+            pairs: vec![],
+            points: pts.clone(),
+        },
+    });
+    let ok = |p: Vec<(f64, f64)>| {
+        try_unlock(
+            &h,
+            &t,
+            &[Input::Match {
+                pairs: vec![],
+                points: p.into_iter().map(Some).collect(),
+            }],
+        )
+        .is_some()
+    };
+    assert!(ok(vec![(0.11, 0.2), (0.8, 0.51), (0.41, 0.88)]));
+    // vertauscht: zählt nicht (Zuordnung ist Teil der Lösung)
+    assert!(!ok(vec![(0.8, 0.5), (0.1, 0.2), (0.4, 0.9)]));
+}
+
+#[test]
+fn melody_contour_with_tolerance() {
+    let t = Thesaurus::from_text(THES);
+    // Alle meine Entchen (Anfang): c d e f g g a a a a g
+    let semis = [0.0f32, 2.0, 4.0, 5.0, 7.0, 7.0, 9.0, 9.0, 9.0, 9.0, 7.0];
+    let iv: Vec<f32> = semis.windows(2).map(|w| w[1] - w[0]).collect();
+    let classes = melody_classes(&iv);
+    assert_eq!(classes, vec![1, 1, 1, 1, 0, 1, 0, 0, 0, -1]);
+    let h = one(StationSpec {
+        kind: StationKind::Melody { notes: semis.len() },
+        hint: String::new(),
+        solution: Solution::Melody(classes),
+    });
+    let ok = |iv: Vec<f32>| try_unlock(&h, &t, &[Input::Melody(iv)]).is_some();
+    assert!(ok(iv.clone()));
+    // schief gesungen: Abweichungen bis ~0,6 Halbton
+    let mut sloppy = iv.clone();
+    sloppy[0] = 2.6; // nahe Grenze 2,5 -> Toleranz
+    sloppy[3] = 1.4;
+    sloppy[4] = 0.5;
+    assert!(ok(sloppy));
+    // falsche Melodie
+    let mut wrong = iv.clone();
+    wrong[2] = -3.0;
+    wrong[6] = 4.0;
+    assert!(!ok(wrong));
+    // falsche Länge
+    assert!(!ok(iv[..9].to_vec()));
+}
+
+#[test]
+fn rhythm_tempo_invariant() {
+    let t = Thesaurus::from_text(THES);
+    // kurz kurz lang kurz kurz lang lang kurz kurz (ms)
+    let iois = [
+        250.0f32, 250.0, 500.0, 250.0, 250.0, 500.0, 750.0, 250.0, 250.0,
+    ];
+    let classes = rhythm_classes(&iois);
+    assert_eq!(classes, vec![1, 1, 2, 1, 1, 2, 3, 1, 1]);
+    let h = one(StationSpec {
+        kind: StationKind::Rhythm {
+            taps: iois.len() + 1,
+        },
+        hint: String::new(),
+        solution: Solution::Rhythm(classes),
+    });
+    let ok = |iv: Vec<f32>| try_unlock(&h, &t, &[Input::Rhythm(iv)]).is_some();
+    // doppelt so schnell und etwas unsauber
+    assert!(ok(vec![
+        130.0, 120.0, 270.0, 125.0, 118.0, 240.0, 390.0, 122.0, 131.0
+    ]));
+    // anderer Rhythmus
+    assert!(!ok(vec![
+        250.0, 500.0, 250.0, 250.0, 500.0, 250.0, 750.0, 250.0, 250.0
+    ]));
+}

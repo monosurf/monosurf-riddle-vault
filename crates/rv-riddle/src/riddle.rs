@@ -71,6 +71,27 @@ pub enum StationKind {
         places: Vec<crate::places::PlacePub>,
         kdf: KdfParams,
     },
+    /// Zuordnen: jedem linken Element das richtige rechte zuordnen (rechts mit Ablenkern),
+    /// oder jedes linke Element auf einem Kartenbild platzieren (`map`). `need` von `left`
+    /// Paaren müssen stimmen. Einträge: Bild-Dateiname oder "" (Wort im Manifest).
+    Match {
+        left: Vec<String>,
+        #[serde(default)]
+        right: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        map: Option<MatchMap>,
+        need: usize,
+        #[serde(default)]
+        shares: Vec<crate::places::SealedShare>,
+        #[serde(default)]
+        slot_bits: u8,
+        #[serde(default = "default_kdf")]
+        kdf: KdfParams,
+    },
+    /// Melodie summen: `notes` Töne; gespeichert wird nur der grobe Tonverlauf.
+    Melody { notes: usize },
+    /// Rhythmus klopfen: `taps` Schläge; gespeichert werden grobe Abstands-Stufen.
+    Rhythm { taps: usize },
     /// Auswahlfrage: aus `count` vorgegebenen Antworten genau `pick` richtige anklicken.
     /// Frage und Antworttexte stehen bei Sticks mit Start-Passwort im Manifest.
     Choice {
@@ -176,6 +197,15 @@ pub enum Solution {
     Choice(Vec<usize>),
     /// Orte eines Ortsrätsels: (lat, lon) bzw. relative Bildpunkte (x, y)
     Places(Vec<(f64, f64)>),
+    /// Zuordnen: je linkem Element der Index rechts bzw. der Punkt im Kartenbild
+    Match {
+        pairs: Vec<usize>,
+        points: Vec<(f64, f64)>,
+    },
+    /// Stufen des Tonverlaufs (siehe [`melody_class`]), eine weniger als Töne
+    Melody(Vec<i8>),
+    /// Stufen der Abstände (siehe [`rhythm_class`]), eine weniger als Schläge
+    Rhythm(Vec<i8>),
     /// Schlüssel der richtigen Antworten, siehe [`question_keys`]. Mehr als eine Antwort
     /// macht die Station einzeln angreifbar (siehe Konzept).
     Question(Vec<String>),
@@ -198,6 +228,15 @@ pub enum Input {
     Choice(Vec<usize>),
     /// Markierungen eines Ortsrätsels (ohne Zuordnung zu den Orten)
     Places(Vec<(f64, f64)>),
+    /// Zuordnungen (None = offen gelassen)
+    Match {
+        pairs: Vec<Option<usize>>,
+        points: Vec<Option<(f64, f64)>>,
+    },
+    /// Gesummte Halbtonschritte zwischen den Tönen
+    Melody(Vec<f32>),
+    /// Geklopfte Abstände in ms
+    Rhythm(Vec<f32>),
     /// Freier Text.
     Question(String),
 }
@@ -344,6 +383,125 @@ fn one_f32() -> f32 {
     1.0
 }
 
+fn default_kdf() -> KdfParams {
+    KdfParams::TEST
+}
+
+/// Kartenbild beim Zuordnen „zu Ort“: Feldgröße (Anteil der Bildbreite) je linkem Element.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchMap {
+    pub image: String,
+    pub aspect: f32,
+    pub cells: Vec<f64>,
+}
+
+/// Höchstzahl Paare beim Zuordnen / rechte Elemente
+pub const MAX_MATCH_LEFT: usize = 8;
+pub const MAX_MATCH_RIGHT: usize = 16;
+/// Melodie/Rhythmus: erlaubte Länge
+pub const MIN_NOTES: usize = 8;
+pub const MAX_NOTES: usize = 24;
+/// Höchstens so viele unsichere Stellen werden beim Summen/Klopfen doppelt probiert (2^n Kandidaten)
+const MAX_AMBIGUOUS: usize = 4;
+
+/// Tonverlauf: Halbtonschritt → Stufe -2..2 (großer/kleiner Schritt ab, gleich, auf).
+pub fn melody_class(d: f32) -> i8 {
+    if d <= -2.5 {
+        -2
+    } else if d <= -0.75 {
+        -1
+    } else if d < 0.75 {
+        0
+    } else if d < 2.5 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Rhythmus: Abstand im Verhältnis zum kürzesten → Stufe 1 (kurz), 2 (doppelt), 3 (lang).
+pub fn rhythm_class(r: f32) -> i8 {
+    if r < 1.5 {
+        1
+    } else if r < 2.5 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Abstände (ms) → Verhältnisse zum kürzesten Abstand
+pub fn rhythm_ratios(iois: &[f32]) -> Vec<f32> {
+    let base = iois
+        .iter()
+        .copied()
+        .filter(|x| *x > 30.0)
+        .fold(f32::INFINITY, f32::min);
+    if !base.is_finite() {
+        return vec![];
+    }
+    iois.iter().map(|x| x / base).collect()
+}
+
+/// Kandidaten mit Toleranz: Werte nahe einer Stufengrenze werden auch als Nachbarstufe probiert
+/// (die unsichersten zuerst, höchstens [`MAX_AMBIGUOUS`]).
+fn tolerant(values: &[f32], class: fn(f32) -> i8, bounds: &[f32], margin: f32) -> Vec<Vec<i8>> {
+    let base: Vec<i8> = values.iter().map(|&v| class(v)).collect();
+    let mut amb: Vec<(f32, usize, i8)> = Vec::new();
+    for (i, &v) in values.iter().enumerate() {
+        for &b in bounds {
+            let d = (v - b).abs();
+            if d < margin {
+                let other = class(if v < b { b + 0.01 } else { b - 0.01 });
+                if other != base[i] {
+                    amb.push((d, i, other));
+                }
+            }
+        }
+    }
+    amb.sort_by(|a, b| a.0.total_cmp(&b.0));
+    amb.truncate(MAX_AMBIGUOUS);
+    let mut out = vec![base];
+    for &(_, i, other) in &amb {
+        let more: Vec<Vec<i8>> = out
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                c[i] = other;
+                c
+            })
+            .collect();
+        out.extend(more);
+    }
+    out
+}
+
+fn classes_material(prefix: &str, c: &[i8]) -> String {
+    let v: Vec<String> = c.iter().map(|x| x.to_string()).collect();
+    format!("{prefix}:{}", v.join(","))
+}
+
+/// Grobe Stufen einer gesummten Melodie (Halbtonschritte zwischen den Tönen).
+pub fn melody_classes(intervals: &[f32]) -> Vec<i8> {
+    intervals.iter().map(|&d| melody_class(d)).collect()
+}
+
+/// Grobe Stufen eines geklopften Rhythmus (Abstände in ms).
+pub fn rhythm_classes(iois: &[f32]) -> Vec<i8> {
+    rhythm_ratios(iois)
+        .iter()
+        .map(|&r| rhythm_class(r))
+        .collect()
+}
+
+fn match_material(i: usize, j: usize) -> String {
+    format!("mt:{i}:{j}")
+}
+
+fn binom(n: usize, k: usize) -> f64 {
+    (0..k).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
+}
+
 fn choice_material(sorted: &[usize]) -> String {
     let joined: Vec<String> = sorted.iter().map(|i| i.to_string()).collect();
     format!("mc:{}", joined.join(","))
@@ -422,6 +580,28 @@ pub fn candidates(kind: &StationKind, input: &Input, thesaurus: &Thesaurus) -> V
                 return vec![];
             }
             vec![choice_material(&s)]
+        }
+        (StationKind::Melody { notes }, Input::Melody(iv)) => {
+            if iv.len() + 1 != *notes || iv.iter().any(|x| !x.is_finite()) {
+                return vec![];
+            }
+            tolerant(iv, melody_class, &[-2.5, -0.75, 0.75, 2.5], 0.45)
+                .iter()
+                .map(|c| classes_material("mel", c))
+                .collect()
+        }
+        (StationKind::Rhythm { taps }, Input::Rhythm(iois)) => {
+            if iois.len() + 1 != *taps {
+                return vec![];
+            }
+            let r = rhythm_ratios(iois);
+            if r.len() != iois.len() {
+                return vec![];
+            }
+            tolerant(&r, rhythm_class, &[1.5, 2.5], 0.22)
+                .iter()
+                .map(|c| classes_material("rhy", c))
+                .collect()
         }
         (StationKind::GeoPoint { cell }, Input::GeoPoint { lat, lon }) => {
             if !(lat.is_finite() && lon.is_finite() && *cell >= 1.0) {
@@ -813,6 +993,63 @@ fn validate(spec: &StationSpec) -> Result<(), RiddleError> {
                 }
             }
         }
+        (StationKind::Melody { notes }, Solution::Melody(c)) => {
+            if !(MIN_NOTES..=MAX_NOTES).contains(notes) || c.len() + 1 != *notes {
+                return bad("Eine Melodie braucht 8 bis 24 Töne");
+            }
+            if c.iter().any(|x| !(-2..=2).contains(x)) {
+                return bad("Tonverlauf ungültig");
+            }
+        }
+        (StationKind::Rhythm { taps }, Solution::Rhythm(c)) => {
+            if !(MIN_NOTES..=MAX_NOTES).contains(taps) || c.len() + 1 != *taps {
+                return bad("Ein Rhythmus braucht 8 bis 24 Schläge");
+            }
+            if c.iter().any(|x| !(1..=3).contains(x)) || !c.contains(&1) {
+                return bad("Rhythmus ungültig");
+            }
+        }
+        (
+            StationKind::Match {
+                left,
+                right,
+                map,
+                need,
+                ..
+            },
+            Solution::Match { pairs, points },
+        ) => {
+            let n = left.len();
+            if !(2..=MAX_MATCH_LEFT).contains(&n) {
+                return bad("Zuordnen braucht 2 bis 8 Paare");
+            }
+            if *need == 0 || *need > n {
+                return bad("Anzahl der richtigen Paare passt nicht");
+            }
+            match map {
+                Some(m) => {
+                    if points.len() != n || m.cells.len() != n {
+                        return bad("Nicht jedes Element hat einen Ort");
+                    }
+                    if !(0.05..=20.0).contains(&m.aspect)
+                        || m.cells.iter().any(|c| !(0.001..=0.5).contains(c))
+                        || points
+                            .iter()
+                            .any(|(x, y)| !(0.0..=1.0).contains(x) || !(0.0..=1.0).contains(y))
+                    {
+                        return bad("Ort im Kartenbild ungültig");
+                    }
+                }
+                None => {
+                    if right.len() < 2 || right.len() > MAX_MATCH_RIGHT {
+                        return bad("Rechts braucht es 2 bis 16 Elemente");
+                    }
+                    if pairs.len() != n || pairs.iter().any(|&j| j >= right.len()) {
+                        return bad("Nicht jedes Element ist zugeordnet");
+                    }
+                }
+            }
+        }
         (StationKind::GeoPoint { cell }, Solution::GeoPoint { lat, lon }) => {
             if !(1.0..=1e7).contains(cell)
                 || !(-85.0..=85.0).contains(lat)
@@ -937,6 +1174,70 @@ pub fn build_levels_gated(
             secrets.push(secret);
             continue;
         }
+        if let (
+            StationKind::Match {
+                left,
+                right,
+                map,
+                need,
+                ..
+            },
+            Solution::Match { pairs, points },
+        ) = (&spec.kind, &spec.solution)
+        {
+            let kdf = if opts.station_kdf == KdfParams::TEST {
+                KdfParams::TEST
+            } else {
+                crate::places::PLACE_KDF
+            };
+            let salt: [u8; 16] = random_array();
+            let secret = SecretKey::random();
+            let (home, slot_bits, tag_bits): (Vec<String>, u8, u8) = match map {
+                Some(m) => (
+                    points
+                        .iter()
+                        .zip(&m.cells)
+                        .map(|(&(x, y), &c)| {
+                            crate::places::home_material(
+                                crate::places::plane(true, m.aspect, x, y),
+                                c,
+                            )
+                        })
+                        .collect(),
+                    crate::places::PLACE_TAG_BITS,
+                    crate::places::STATION_TAG_BITS,
+                ),
+                None => (
+                    pairs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &j)| match_material(i, j))
+                        .collect(),
+                    0,
+                    // Nur so viele Prüfbits, dass beim Lösen etwa eine Kombination übrig bleibt
+                    binom(left.len(), *need).log2().ceil().clamp(0.0, 8.0) as u8,
+                ),
+            };
+            let shares = crate::places::seal_slots(&secret, &home, *need, &salt, kdf, slot_bits)?;
+            stations.push(Station {
+                kind: StationKind::Match {
+                    left: left.clone(),
+                    right: right.clone(),
+                    map: map.clone(),
+                    need: *need,
+                    shares,
+                    slot_bits,
+                    kdf,
+                },
+                hint: spec.hint.clone(),
+                salt: hex::encode(salt),
+                tag_bits,
+                tag: crate::places::station_tag_bits(&secret, tag_bits),
+                slots: vec![],
+            });
+            secrets.push(secret);
+            continue;
+        }
         let materials: Vec<String> = match &spec.solution {
             Solution::ImageSequence(sel) => {
                 let StationKind::ImageSequence { ordered, .. } = &spec.kind else {
@@ -969,7 +1270,9 @@ pub fn build_levels_gated(
                 s.sort_unstable();
                 vec![choice_material(&s)]
             }
-            Solution::Places(_) => unreachable!(),
+            Solution::Places(_) | Solution::Match { .. } => unreachable!(),
+            Solution::Melody(c) => vec![classes_material("mel", c)],
+            Solution::Rhythm(c) => vec![classes_material("rhy", c)],
             Solution::GeoPoint { lat, lon } => {
                 let StationKind::GeoPoint { cell } = &spec.kind else {
                     unreachable!()
@@ -992,7 +1295,10 @@ pub fn build_levels_gated(
             match spec.kind {
                 StationKind::ImageSequence { .. }
                 | StationKind::Choice { .. }
-                | StationKind::Places { .. } => 0,
+                | StationKind::Places { .. }
+                | StationKind::Match { .. } => 0,
+                // Summen/Klopfen: kurzer Prüfwert, weil mehrere Kandidaten entstehen
+                StationKind::Melody { .. } | StationKind::Rhythm { .. } => 3,
                 StationKind::ImagePoint { .. }
                 | StationKind::GeoPoint { .. }
                 | StationKind::ImageRadius { .. } => opts.tag_bits_point,
@@ -1130,6 +1436,52 @@ pub fn filtered_candidates_from(
                 .collect();
             per_station.push(crate::places::open(
                 places, *need, st.tag, &plane, &salt, *kdf,
+            )?);
+            continue;
+        }
+        if let (
+            StationKind::Match {
+                map,
+                need,
+                shares,
+                slot_bits,
+                kdf,
+                ..
+            },
+            Input::Match { pairs, points },
+        ) = (&st.kind, inp)
+        {
+            let cand: Vec<Vec<String>> = (0..shares.len())
+                .map(|i| match map {
+                    Some(m) => points
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .filter(|(x, y)| x.is_finite() && y.is_finite())
+                        .map(|(x, y)| {
+                            crate::places::near_materials(
+                                crate::places::plane(true, m.aspect, x, y),
+                                m.cells[i],
+                            )
+                        })
+                        .unwrap_or_default(),
+                    None => pairs
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .map(|j| vec![match_material(i, j)])
+                        .unwrap_or_default(),
+                })
+                .collect();
+            per_station.push(crate::places::open_slots(
+                shares,
+                *need,
+                *slot_bits,
+                st.tag_bits,
+                st.tag,
+                &cand,
+                &salt,
+                *kdf,
             )?);
             continue;
         }
@@ -1391,6 +1743,40 @@ pub fn estimate_strength(kinds: &[StationKind], answers: &[usize], question_bits
                     .map(|p| (area / (8.1 * p.cell * p.cell)).log2().max(0.0))
                     .collect();
                 crate::places::strength(&bits, *need)
+            }
+            // Zuordnen: je Paar log2(rechts) bzw. Ortsstärke; k von n wie beim Ortsrätsel,
+            // aber ohne Prüfwert je Paar (bei Wörtern/Bildern).
+            StationKind::Match {
+                left,
+                right,
+                map,
+                need,
+                ..
+            } => match map {
+                Some(m) => {
+                    let bits: Vec<f64> = m
+                        .cells
+                        .iter()
+                        .map(|c| (m.aspect as f64 / (8.1 * c * c)).log2().max(0.0))
+                        .collect();
+                    crate::places::strength(&bits, *need)
+                }
+                None => {
+                    let k = (*need).min(left.len());
+                    let per = (right.len().max(1) as f64).log2();
+                    let tag = binom(left.len(), k).log2().ceil().clamp(0.0, 8.0);
+                    (k as f64 * per - tag).max(per)
+                }
+            },
+            // Summen/Klopfen: grobe Stufen sind vorhersehbar (Melodien bewegen sich meist in
+            // kleinen Schritten); Toleranz kostet bis zu 4 Bit, der Prüfwert 3 Bit erst nach Argon2.
+            StationKind::Melody { notes } => {
+                let per = 1.4 * question_bits / 14.0;
+                ((*notes as f64 - 1.0) * per - MAX_AMBIGUOUS as f64).max(0.0)
+            }
+            StationKind::Rhythm { taps } => {
+                let per = 1.0 * question_bits / 14.0;
+                ((*taps as f64 - 1.0) * per - MAX_AMBIGUOUS as f64).max(0.0)
             }
             // Ort im Bild: Trefferfläche ≈ 8 Felder von der Bildfläche (Breite 1 × aspect).
             StationKind::ImageRadius { cell, aspect, .. } => {

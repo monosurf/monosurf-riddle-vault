@@ -174,6 +174,16 @@ pub struct Manifest {
     /// Namen der Orte je Station (nur bei Ortsrätseln; leer = ohne Namen)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub place_labels: Vec<Vec<String>>,
+    /// Wörter beim Zuordnen je Station (leer = Bild an dieser Stelle)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_words: Vec<MatchWords>,
+}
+
+/// Wörter einer Zuordnen-Station (links/rechts, "" = Bild)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MatchWords {
+    pub left: Vec<String>,
+    pub right: Vec<String>,
 }
 
 /// Kartenausschnitt beim Start einer Orts-Station.

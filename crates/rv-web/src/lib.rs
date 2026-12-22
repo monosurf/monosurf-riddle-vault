@@ -264,6 +264,47 @@ pub enum StationReq {
         #[serde(default)]
         view: Option<MapView>,
     },
+    /// Zuordnen (siehe Desktop-App); Bilder sind Dateinamen in `riddle/`
+    Match {
+        #[serde(default)]
+        text: String,
+        left: Vec<MatchItem>,
+        #[serde(default)]
+        right: Vec<MatchItem>,
+        #[serde(default)]
+        map: Option<String>,
+        #[serde(default = "one_f32")]
+        aspect: f32,
+        need: usize,
+        #[serde(default)]
+        solution: Vec<usize>,
+        #[serde(default)]
+        points: Vec<PlaceReq>,
+        #[serde(default)]
+        hint: String,
+    },
+    Melody {
+        #[serde(default)]
+        text: String,
+        intervals: Vec<f32>,
+        #[serde(default)]
+        hint: String,
+    },
+    Rhythm {
+        #[serde(default)]
+        text: String,
+        iois: Vec<f32>,
+        #[serde(default)]
+        hint: String,
+    },
+}
+
+#[derive(Deserialize, Clone, Default)]
+pub struct MatchItem {
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub word: String,
 }
 
 #[derive(Deserialize, Clone)]
@@ -369,6 +410,40 @@ impl StationReq {
             StationReq::GeoPoint { lat, radius, .. } => StationKind::GeoPoint {
                 cell: rv_riddle::geo_cell_for(*radius, *lat),
             },
+            StationReq::Match {
+                left,
+                right,
+                map,
+                aspect,
+                need,
+                points,
+                ..
+            } => {
+                let names = |v: &[MatchItem]| -> Vec<String> {
+                    v.iter()
+                        .map(|m| m.image.clone().unwrap_or_default())
+                        .collect()
+                };
+                StationKind::Match {
+                    left: names(left),
+                    right: if map.is_some() { vec![] } else { names(right) },
+                    map: map.as_ref().map(|image| rv_riddle::MatchMap {
+                        image: image.clone(),
+                        aspect: *aspect,
+                        cells: points.iter().map(|p| p.radius).collect(),
+                    }),
+                    need: *need,
+                    shares: vec![],
+                    slot_bits: 0,
+                    kdf: KdfParams::TEST,
+                }
+            }
+            StationReq::Melody { intervals, .. } => StationKind::Melody {
+                notes: intervals.len() + 1,
+            },
+            StationReq::Rhythm { iois, .. } => StationKind::Rhythm {
+                taps: iois.len() + 1,
+            },
         }
     }
 
@@ -396,6 +471,24 @@ impl StationReq {
                     lon: *lon,
                 },
             ),
+            StationReq::Match {
+                solution,
+                points,
+                hint,
+                ..
+            } => (
+                hint,
+                Solution::Match {
+                    pairs: solution.clone(),
+                    points: points.iter().map(|p| (p.a, p.b)).collect(),
+                },
+            ),
+            StationReq::Melody {
+                intervals, hint, ..
+            } => (hint, Solution::Melody(rv_riddle::melody_classes(intervals))),
+            StationReq::Rhythm { iois, hint, .. } => {
+                (hint, Solution::Rhythm(rv_riddle::rhythm_classes(iois)))
+            }
         };
         StationSpec {
             kind: self.kind(),
@@ -629,7 +722,27 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
             }
             StationReq::GeoPoint { text, hint, .. }
             | StationReq::ImageRadius { text, hint, .. }
-            | StationReq::Places { text, hint, .. } => (text.clone(), hint.clone()),
+            | StationReq::Places { text, hint, .. }
+            | StationReq::Melody { text, hint, .. }
+            | StationReq::Rhythm { text, hint, .. } => (text.clone(), hint.clone()),
+            StationReq::Match {
+                text,
+                left,
+                right,
+                hint,
+                map,
+                ..
+            } => {
+                let right: &[MatchItem] = if map.is_some() { &[] } else { right };
+                if left
+                    .iter()
+                    .chain(right)
+                    .any(|m| m.image.is_none() && m.word.trim().is_empty())
+                {
+                    return Err(jerr("Beim Zuordnen ist ein Feld leer."));
+                }
+                (text.clone(), hint.clone())
+            }
             StationReq::Choice {
                 text,
                 options,
@@ -660,6 +773,28 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         manifest.choices.push(match s {
             StationReq::Choice { options, .. } => options.clone(),
             _ => vec![],
+        });
+        manifest.match_words.push(match s {
+            StationReq::Match {
+                left, right, map, ..
+            } => {
+                let w = |v: &[MatchItem]| -> Vec<String> {
+                    v.iter()
+                        .map(|m| {
+                            if m.image.is_some() {
+                                String::new()
+                            } else {
+                                m.word.trim().to_string()
+                            }
+                        })
+                        .collect()
+                };
+                rv_riddle::gate::MatchWords {
+                    left: w(left),
+                    right: if map.is_some() { vec![] } else { w(right) },
+                }
+            }
+            _ => Default::default(),
         });
     }
     if let Some(a) = &req.attempts {
@@ -930,6 +1065,31 @@ enum StationView {
         pick: usize,
         hint: String,
     },
+    /// Zuordnen: Bilder als Dateinamen in `riddle/`
+    Match {
+        text: String,
+        left: Vec<ItemView>,
+        right: Vec<ItemView>,
+        map: Option<String>,
+        need: usize,
+        hint: String,
+    },
+    Melody {
+        text: String,
+        notes: usize,
+        hint: String,
+    },
+    Rhythm {
+        text: String,
+        taps: usize,
+        hint: String,
+    },
+}
+
+#[derive(Serialize)]
+struct ItemView {
+    image: Option<String>,
+    word: String,
 }
 
 #[derive(Serialize)]
@@ -1029,6 +1189,53 @@ pub fn stick_riddle() -> R<JsValue> {
                     pick: *pick,
                     hint: hint_of(i, &s.hint),
                 },
+                StationKind::Match {
+                    left,
+                    right,
+                    map,
+                    need,
+                    ..
+                } => {
+                    let words = m.and_then(|m| m.match_words.get(i));
+                    let items = |v: &[String], w: Option<&Vec<String>>| -> Vec<ItemView> {
+                        v.iter()
+                            .enumerate()
+                            .map(|(k, name)| {
+                                if name.is_empty() {
+                                    ItemView {
+                                        image: None,
+                                        word: w
+                                            .and_then(|w| w.get(k).cloned())
+                                            .unwrap_or_else(|| format!("{}", k + 1)),
+                                    }
+                                } else {
+                                    ItemView {
+                                        image: Some(file(name)),
+                                        word: String::new(),
+                                    }
+                                }
+                            })
+                            .collect()
+                    };
+                    StationView::Match {
+                        text: text_of(i, ""),
+                        left: items(left, words.map(|w| &w.left)),
+                        right: items(right, words.map(|w| &w.right)),
+                        map: map.as_ref().map(|mm| file(&mm.image)),
+                        need: *need,
+                        hint: hint_of(i, &s.hint),
+                    }
+                }
+                StationKind::Melody { notes } => StationView::Melody {
+                    text: text_of(i, ""),
+                    notes: *notes,
+                    hint: hint_of(i, &s.hint),
+                },
+                StationKind::Rhythm { taps } => StationView::Rhythm {
+                    text: text_of(i, ""),
+                    taps: *taps,
+                    hint: hint_of(i, &s.hint),
+                },
                 StationKind::GeoPoint { .. } => StationView::GeoPoint {
                     text: text_of(i, ""),
                     hint: hint_of(i, &s.hint),
@@ -1080,12 +1287,38 @@ pub fn attempts_begin(attempts: JsValue) -> R<JsValue> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum InputReq {
-    ImageSequence { selection: Vec<usize> },
-    ImagePoint { x: f32, y: f32 },
-    GeoPoint { lat: f64, lon: f64 },
-    Choice { selection: Vec<usize> },
-    Places { marks: Vec<(f64, f64)> },
-    Question { text: String },
+    ImageSequence {
+        selection: Vec<usize>,
+    },
+    ImagePoint {
+        x: f32,
+        y: f32,
+    },
+    GeoPoint {
+        lat: f64,
+        lon: f64,
+    },
+    Choice {
+        selection: Vec<usize>,
+    },
+    Places {
+        marks: Vec<(f64, f64)>,
+    },
+    Match {
+        #[serde(default)]
+        pairs: Vec<Option<usize>>,
+        #[serde(default)]
+        points: Vec<Option<(f64, f64)>>,
+    },
+    Melody {
+        intervals: Vec<f32>,
+    },
+    Rhythm {
+        iois: Vec<f32>,
+    },
+    Question {
+        text: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -1125,6 +1358,9 @@ pub fn stick_unlock(
             InputReq::GeoPoint { lat, lon } => Input::GeoPoint { lat, lon },
             InputReq::Choice { selection } => Input::Choice(selection),
             InputReq::Places { marks } => Input::Places(marks),
+            InputReq::Match { pairs, points } => Input::Match { pairs, points },
+            InputReq::Melody { intervals } => Input::Melody(intervals),
+            InputReq::Rhythm { iois } => Input::Rhythm(iois),
             InputReq::Question { text } => Input::Question(text),
         })
         .collect();

@@ -162,6 +162,106 @@ pub enum StationReq {
         #[serde(default)]
         view: Option<MapView>,
     },
+    /// Zuordnen: `left` je Element Bild oder Wort; rechts entweder Elemente (`right`, mit
+    /// Ablenkern, `solution` = Index rechts je linkem Element) oder ein Kartenbild (`map`,
+    /// `points` = Ort je linkem Element). `need` Paare müssen stimmen.
+    Match {
+        #[serde(default)]
+        text: String,
+        left: Vec<MatchItem>,
+        #[serde(default)]
+        right: Vec<MatchItem>,
+        #[serde(default)]
+        map: Option<String>,
+        #[serde(default = "one_f32")]
+        aspect: f32,
+        need: usize,
+        #[serde(default)]
+        solution: Vec<usize>,
+        #[serde(default)]
+        points: Vec<PlaceReq>,
+        #[serde(default)]
+        hint: String,
+    },
+    /// Melodie summen: Halbtonschritte zwischen den Tönen (aus der Aufnahme)
+    Melody {
+        #[serde(default)]
+        text: String,
+        intervals: Vec<f32>,
+        #[serde(default)]
+        hint: String,
+    },
+    /// Rhythmus klopfen: Abstände zwischen den Schlägen in ms
+    Rhythm {
+        #[serde(default)]
+        text: String,
+        iois: Vec<f32>,
+        #[serde(default)]
+        hint: String,
+    },
+}
+
+/// Ein Element beim Zuordnen: Bildpfad oder Wort
+#[derive(Deserialize, Clone, Default)]
+pub struct MatchItem {
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub word: String,
+}
+
+fn match_kind(
+    left: Vec<String>,
+    right: Vec<String>,
+    map: Option<String>,
+    aspect: f32,
+    need: usize,
+    points: &[PlaceReq],
+) -> StationKind {
+    StationKind::Match {
+        map: map.map(|image| rv_riddle::MatchMap {
+            image,
+            aspect,
+            cells: points.iter().map(|p| p.radius).collect(),
+        }),
+        left,
+        right: right.clone(),
+        need,
+        shares: vec![],
+        slot_bits: 0,
+        kdf: KdfParams::TEST,
+    }
+}
+
+impl StationReq {
+    /// Lösung der Station (ohne Bilder)
+    fn solution(&self) -> Solution {
+        match self {
+            StationReq::ImageSequence { solution, .. } => Solution::ImageSequence(solution.clone()),
+            StationReq::ImagePoint { x, y, .. } | StationReq::ImageRadius { x, y, .. } => {
+                Solution::ImagePoint { x: *x, y: *y }
+            }
+            StationReq::Question { keys, .. } => Solution::Question(keys.clone()),
+            StationReq::Choice { solution, .. } => Solution::Choice(solution.clone()),
+            StationReq::Places { places, .. } => {
+                Solution::Places(places.iter().map(|p| (p.a, p.b)).collect())
+            }
+            StationReq::GeoPoint { lat, lon, .. } => Solution::GeoPoint {
+                lat: *lat,
+                lon: *lon,
+            },
+            StationReq::Match {
+                solution, points, ..
+            } => Solution::Match {
+                pairs: solution.clone(),
+                points: points.iter().map(|p| (p.a, p.b)).collect(),
+            },
+            StationReq::Melody { intervals, .. } => {
+                Solution::Melody(rv_riddle::melody_classes(intervals))
+            }
+            StationReq::Rhythm { iois, .. } => Solution::Rhythm(rv_riddle::rhythm_classes(iois)),
+        }
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -261,6 +361,32 @@ impl StationReq {
                 sizes: vec![],
                 case: *case,
             },
+            StationReq::Match {
+                left,
+                right,
+                map,
+                aspect,
+                need,
+                points,
+                ..
+            } => match_kind(
+                vec![String::new(); left.len()],
+                if map.is_some() {
+                    vec![]
+                } else {
+                    vec![String::new(); right.len()]
+                },
+                map.as_ref().map(|_| String::new()),
+                *aspect,
+                *need,
+                points,
+            ),
+            StationReq::Melody { intervals, .. } => StationKind::Melody {
+                notes: intervals.len() + 1,
+            },
+            StationReq::Rhythm { iois, .. } => StationKind::Rhythm {
+                taps: iois.len() + 1,
+            },
         }
     }
 }
@@ -291,23 +417,7 @@ pub fn check_stations(stations: Vec<StationReq>) -> Vec<Option<String>> {
     stations
         .iter()
         .map(|s| {
-            let solution = match s {
-                StationReq::ImageSequence { solution, .. } => {
-                    Solution::ImageSequence(solution.clone())
-                }
-                StationReq::ImagePoint { x, y, .. } | StationReq::ImageRadius { x, y, .. } => {
-                    Solution::ImagePoint { x: *x, y: *y }
-                }
-                StationReq::Question { keys, .. } => Solution::Question(keys.clone()),
-                StationReq::Choice { solution, .. } => Solution::Choice(solution.clone()),
-                StationReq::Places { places, .. } => {
-                    Solution::Places(places.iter().map(|p| (p.a, p.b)).collect())
-                }
-                StationReq::GeoPoint { lat, lon, .. } => Solution::GeoPoint {
-                    lat: *lat,
-                    lon: *lon,
-                },
-            };
+            let solution = s.solution();
             rv_riddle::check_station(&StationSpec {
                 kind: s.kind_for_estimate(),
                 hint: String::new(),
@@ -683,6 +793,15 @@ fn build_specs<R: Runtime>(
             StationReq::ImageSequence { images, .. } => images.len(),
             StationReq::ImagePoint { .. } | StationReq::ImageRadius { .. } => 1,
             StationReq::Places { image, .. } => image.is_some() as usize,
+            StationReq::Match {
+                left, right, map, ..
+            } => {
+                left.iter()
+                    .chain(right)
+                    .filter(|m| m.image.is_some())
+                    .count()
+                    + map.is_some() as usize
+            }
             _ => 0,
         })
         .sum::<usize>()
@@ -708,7 +827,10 @@ fn build_specs<R: Runtime>(
             | StationReq::GeoPoint { text, hint, .. }
             | StationReq::ImageRadius { text, hint, .. }
             | StationReq::Places { text, hint, .. }
-            | StationReq::Choice { text, hint, .. } => (text.clone(), hint.clone()),
+            | StationReq::Choice { text, hint, .. }
+            | StationReq::Match { text, hint, .. }
+            | StationReq::Melody { text, hint, .. }
+            | StationReq::Rhythm { text, hint, .. } => (text.clone(), hint.clone()),
             StationReq::ImageSequence { hint, .. } | StationReq::ImagePoint { hint, .. } => {
                 (String::new(), hint.clone())
             }
@@ -723,6 +845,30 @@ fn build_specs<R: Runtime>(
         manifest.place_labels.push(match s {
             StationReq::Places { places, .. } => places.iter().map(|p| p.label.clone()).collect(),
             _ => vec![],
+        });
+        manifest.match_words.push(match s {
+            StationReq::Match { left, right, .. } => {
+                let words = |v: &[MatchItem]| -> CmdResult<Vec<String>> {
+                    v.iter()
+                        .map(|m| {
+                            if m.image.is_none() && m.word.trim().is_empty() {
+                                Err("Beim Zuordnen ist ein Feld leer.".to_string())
+                            } else {
+                                Ok(if m.image.is_some() {
+                                    String::new()
+                                } else {
+                                    m.word.trim().to_string()
+                                })
+                            }
+                        })
+                        .collect()
+                };
+                rv_riddle::gate::MatchWords {
+                    left: words(left)?,
+                    right: words(right)?,
+                }
+            }
+            _ => Default::default(),
         });
         manifest.maps.push(match s {
             StationReq::GeoPoint { view, .. } | StationReq::Places { view, .. } => {
@@ -814,6 +960,40 @@ fn build_specs<R: Runtime>(
                 kind: s.kind_for_estimate(),
                 hint: String::new(),
                 solution: Solution::Choice(solution.clone()),
+            },
+            StationReq::Match {
+                left,
+                right,
+                map,
+                aspect,
+                need,
+                points,
+                ..
+            } => {
+                let mut names = |v: &[MatchItem]| -> CmdResult<Vec<String>> {
+                    v.iter()
+                        .map(|m| match &m.image {
+                            Some(p) => store(p),
+                            None => Ok(String::new()),
+                        })
+                        .collect()
+                };
+                let l = names(left)?;
+                let r = if map.is_some() { vec![] } else { names(right)? };
+                let map = match map {
+                    Some(p) => Some(store(p)?),
+                    None => None,
+                };
+                StationSpec {
+                    kind: match_kind(l, r, map, *aspect, *need, points),
+                    hint: String::new(),
+                    solution: s.solution(),
+                }
+            }
+            StationReq::Melody { .. } | StationReq::Rhythm { .. } => StationSpec {
+                kind: s.kind_for_estimate(),
+                hint: String::new(),
+                solution: s.solution(),
             },
             StationReq::GeoPoint {
                 lat, lon, radius, ..
@@ -1000,6 +1180,129 @@ mod tests {
             image::Rgb([shade, (x * 4) as u8, (y * 5) as u8])
         });
         img.save(path).unwrap();
+    }
+
+    /// Zuordnen (Bild/Wort mit Ablenkern, Wort zu Ort), Melodie und Rhythmus
+    #[test]
+    fn match_melody_rhythm_stick() {
+        let app = tauri::test::mock_app();
+        let tmp = tempfile::tempdir().unwrap();
+        let stick = tmp.path().join("stick");
+        std::fs::create_dir_all(&stick).unwrap();
+        let mut imgs = Vec::new();
+        for i in 0..4 {
+            let p = tmp.path().join(format!("b{i}.png"));
+            make_image(&p, i * 50);
+            imgs.push(p.display().to_string());
+        }
+        let img = |i: usize| MatchItem {
+            image: Some(imgs[i].clone()),
+            word: String::new(),
+        };
+        let word = |w: &str| MatchItem {
+            image: None,
+            word: w.into(),
+        };
+        let req = CreateReq {
+            target: stick.display().to_string(),
+            title: String::new(),
+            intro_text: String::new(),
+            video: None,
+            videos: vec![],
+            shuffle_images: false,
+            password: "pw".into(),
+            stations: vec![
+                StationReq::Match {
+                    text: "Wer gehört wohin?".into(),
+                    left: vec![img(0), img(1), word("Oma")],
+                    right: vec![word("Garten"), img(2), word("Küche"), word("Keller")],
+                    map: None,
+                    aspect: 1.0,
+                    need: 2,
+                    solution: vec![2, 0, 1],
+                    points: vec![],
+                    hint: String::new(),
+                },
+                StationReq::Match {
+                    text: String::new(),
+                    left: vec![word("Schule"), word("Kirche")],
+                    right: vec![],
+                    map: Some(imgs[3].clone()),
+                    aspect: 0.75,
+                    need: 2,
+                    solution: vec![],
+                    points: vec![
+                        PlaceReq {
+                            a: 0.3,
+                            b: 0.3,
+                            radius: 0.03,
+                            label: String::new(),
+                        },
+                        PlaceReq {
+                            a: 0.7,
+                            b: 0.6,
+                            radius: 0.03,
+                            label: String::new(),
+                        },
+                    ],
+                    hint: String::new(),
+                },
+                StationReq::Melody {
+                    text: String::new(),
+                    intervals: vec![2.0, 2.0, 1.0, 2.0, 0.0, 2.0, 0.0, 0.0, -2.0],
+                    hint: String::new(),
+                },
+                StationReq::Rhythm {
+                    text: String::new(),
+                    iois: vec![200.0, 200.0, 400.0, 200.0, 200.0, 400.0, 600.0],
+                    hint: String::new(),
+                },
+            ],
+            attempts: None,
+            levels: vec![],
+        };
+        assert!(check_stations(req.stations.clone())
+            .iter()
+            .all(|e| e.is_none()));
+        create_stick_blocking(app.handle(), req).unwrap();
+        // 3 Bilder links/rechts + Kartenbild
+        assert_eq!(std::fs::read_dir(stick.join("assets")).unwrap().count(), 4);
+        let h = Header::load(&level_dir(&stick, 0)).unwrap();
+        let gp = public_of(&h).unwrap().gate.unwrap();
+        let gk = gate::gate_key(&gp, "pw").unwrap();
+        let m = gate::open_manifest(&gk, &std::fs::read(stick.join("intro/intro.bin")).unwrap())
+            .unwrap();
+        assert_eq!(m.match_words[0].left, vec!["", "", "Oma"]);
+        assert_eq!(
+            m.match_words[0].right,
+            vec!["Garten", "", "Küche", "Keller"]
+        );
+        let header_txt = std::fs::read_to_string(level_dir(&stick, 0).join("header.json")).unwrap();
+        assert!(!header_txt.contains("Oma") && !header_txt.contains("Küche"));
+        let inputs = vec![
+            Input::Match {
+                pairs: vec![Some(2), Some(3), Some(1)],
+                points: vec![],
+            },
+            Input::Match {
+                pairs: vec![],
+                points: vec![Some((0.31, 0.3)), Some((0.7, 0.61))],
+            },
+            Input::Melody(vec![1.6, 2.3, 1.2, 1.8, 0.3, 1.9, -0.2, 0.4, -1.7]),
+            Input::Rhythm(vec![310.0, 290.0, 600.0, 300.0, 305.0, 590.0, 880.0]),
+        ];
+        let r = unlock_level_gated(
+            &h,
+            0,
+            &[],
+            &inputs,
+            thesaurus(),
+            Some(&gk),
+            &mut |_, _| {},
+            &mut || true,
+        )
+        .unwrap();
+        assert!(matches!(r, LevelResult::Unlocked { .. }));
     }
 
     /// Ganzer Ablauf wie in der App: Stick schreiben, dann mit Rätsel und Notfall-Code öffnen.

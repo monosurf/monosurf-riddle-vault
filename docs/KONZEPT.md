@@ -48,6 +48,9 @@ Unter Windows startet nichts automatisch, `Start.exe` muss einmal doppelt angekl
 | Frage | In normalen Worten antworten | ~10–25 Bit gegen Fremde, weniger gegen Bekannte |
 | Auswahlfrage | 2–12 Antworten vorgegeben, die richtigen anklicken (Anzahl optional verborgen) | 8 aus 12, 3 richtig: ~8 Bit; verborgen: ~12 Bit; 1 aus 4: nur 2 Bit |
 | Ortsrätsel | 1–8 Orte auf Kartenbild (offline) oder Online-Karte, je eigener Radius, k von n müssen stimmen | je Ort wie unten; k von n ≈ Summe der k schwächsten Orte minus Prüfwerte |
+| Zuordnen | 2–8 Bilder/Wörter den Zielen zuordnen (mit Ablenkern) oder auf ein Kartenbild setzen; k von n Paaren | 4 Paare, 8 Ziele: ~12 Bit |
+| Melodie summen | 8–24 Töne Ton für Ton; gespeichert wird nur der grobe Verlauf (5 Stufen), Tonart/Tempo egal | schwach, ~7 Bit bei 9 Tönen |
+| Rhythmus klopfen | 8–24 Schläge; nur Abstände (kurz/doppelt/lang), Tempo egal | sehr schwach |
 
 Ortsrätsel: Das Stationsgeheimnis wird per Shamir (GF(256)) in n Anteile geteilt, k reichen. Jeder Anteil ist mit dem
 Rasterfeld seines Orts verschlüsselt (Argon2 8 MiB je Feld, 3-Bit-Prüfwert je Ort, 8-Bit-Prüfwert der Station).
@@ -61,6 +64,9 @@ Offline-Variante: eigenes Kartenbild (Screenshot), Ort anklicken, Radius in Proz
 verschlüsselt auf dem Stick, gleiche Rasterlogik wie online. what3words wurde verworfen: geschlossener Dienst, braucht einen Online-Schlüssel.
 
 Empfehlung: mindestens 6 bis 8 Stationen, davon 2 mit Bildern. Beim Erstellen zeigt eine Stärkeanzeige, wie stark das Rätsel ist, und warnt bei zu schwachen Kombinationen.
+
+Zuordnen nutzt dasselbe Anteils-Verfahren wie das Ortsrätsel (ein Anteil je Paar). Summen und Klopfen speichern
+nur grobe Stufen; Werte nahe einer Stufengrenze werden beim Lösen auch als Nachbarstufe probiert (höchstens 4 Stellen).
 
 ## „Sprachverständnis“ bei Fragen
 1. Beim Erstellen legt der Besitzer pro Frage einen oder mehrere **Kernbegriffe** fest. Die App schlägt aus einem Offline-Thesaurus (OpenThesaurus) Synonyme vor, der Besitzer bestätigt.

@@ -89,15 +89,26 @@ fn place_key(i: usize, cell_key: &SecretKey) -> [u8; 32] {
     sha256(&[b"rv/place-key", &[i as u8], cell_key.as_bytes()])
 }
 
-fn place_tag(i: usize, share: &[u8; 32]) -> u32 {
+fn slot_tag(i: usize, share: &[u8; 32], bits: u8) -> u32 {
+    if bits == 0 {
+        return 0;
+    }
     let h = sha256(&[b"rv/place-tag", &[i as u8], share]);
-    u32::from_le_bytes([h[0], h[1], h[2], h[3]]) & ((1u32 << PLACE_TAG_BITS) - 1)
+    u32::from_le_bytes([h[0], h[1], h[2], h[3]]) & ((1u32 << bits) - 1)
 }
 
-/// 8-Bit-Prüfwert des Stationsgeheimnisses
-pub fn station_tag(secret: &SecretKey) -> u32 {
+/// Prüfwert des Stationsgeheimnisses mit `bits` Bit (0–16)
+pub fn station_tag_bits(secret: &SecretKey, bits: u8) -> u32 {
+    if bits == 0 {
+        return 0;
+    }
     let h = sha256(&[b"rv/places-tag", secret.as_bytes()]);
-    (h[0] as u32) & ((1u32 << STATION_TAG_BITS) - 1)
+    u32::from_le_bytes([h[0], h[1], h[2], h[3]]) & ((1u32 << bits) - 1)
+}
+
+/// 8-Bit-Prüfwert des Stationsgeheimnisses (Ortsrätsel)
+pub fn station_tag(secret: &SecretKey) -> u32 {
+    station_tag_bits(secret, STATION_TAG_BITS)
 }
 
 // ---------- GF(256), Polynom 0x11b ----------
@@ -179,6 +190,124 @@ fn xor(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     o
 }
 
+/// Ein verschlüsselter Anteil: (hex, Prüfwert)
+pub type SealedShare = (String, u32);
+
+/// Teilt `secret` auf `home.len()` Plätze auf (`need` reichen). Platz i wird mit
+/// Argon2(home[i]) verschlüsselt; `slot_bits`: Prüfwert je Platz.
+pub fn seal_slots(
+    secret: &SecretKey,
+    home: &[String],
+    need: usize,
+    salt: &[u8],
+    kdf: KdfParams,
+    slot_bits: u8,
+) -> Result<Vec<SealedShare>, Error> {
+    let shares = split(secret.as_bytes(), home.len(), need);
+    let mut out = Vec::new();
+    for (i, mat) in home.iter().enumerate() {
+        let ck = argon2id(mat.as_bytes(), salt, kdf.m_kib, kdf.t, kdf.p)?;
+        out.push((
+            hex::encode(xor(&shares[i], &place_key(i, &ck))),
+            slot_tag(i, &shares[i], slot_bits),
+        ));
+    }
+    Ok(out)
+}
+
+/// Kandidaten des Stationsgeheimnisses. `cand[i]`: mögliche Materialien für Platz i
+/// (gleiche Materialien werden nur einmal abgeleitet).
+#[allow(clippy::too_many_arguments)]
+pub fn open_slots(
+    sealed: &[SealedShare],
+    need: usize,
+    slot_bits: u8,
+    tag_bits: u8,
+    tag: u32,
+    cand: &[Vec<String>],
+    salt: &[u8],
+    kdf: KdfParams,
+) -> Result<Vec<SecretKey>, Error> {
+    let mut keys: HashMap<String, SecretKey> = HashMap::new();
+    for mats in cand {
+        for mat in mats {
+            if !keys.contains_key(mat) {
+                let k = argon2id(mat.as_bytes(), salt, kdf.m_kib, kdf.t, kdf.p)?;
+                keys.insert(mat.clone(), k);
+            }
+        }
+    }
+    let mut shares: Vec<Vec<[u8; 32]>> = Vec::new();
+    for (i, (share, t)) in sealed.iter().enumerate() {
+        let enc: [u8; 32] = hex::decode(share)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| Error::Format("Anteil".into()))?;
+        let mut list: Vec<[u8; 32]> = Vec::new();
+        for mat in cand.get(i).into_iter().flatten() {
+            let s = xor(&enc, &place_key(i, &keys[mat]));
+            if slot_tag(i, &s, slot_bits) == *t && !list.contains(&s) {
+                list.push(s);
+            }
+        }
+        shares.push(list);
+    }
+    let usable: Vec<usize> = (0..sealed.len())
+        .filter(|&i| !shares[i].is_empty())
+        .collect();
+    let mut found: Vec<SecretKey> = Vec::new();
+    if need == 0 || usable.len() < need {
+        return Ok(found);
+    }
+    let mut combos = 0usize;
+    let mut subset: Vec<usize> = (0..need).collect();
+    loop {
+        let idx: Vec<usize> = subset.iter().map(|&s| usable[s]).collect();
+        let mut choice = vec![0usize; need];
+        loop {
+            let picked: Vec<(u8, [u8; 32])> = idx
+                .iter()
+                .zip(&choice)
+                .map(|(&i, &c)| ((i + 1) as u8, shares[i][c]))
+                .collect();
+            let s = SecretKey(combine(&picked));
+            if station_tag_bits(&s, tag_bits) == tag
+                && !found.iter().any(|f| f.as_bytes() == s.as_bytes())
+            {
+                found.push(s);
+            }
+            combos += 1;
+            if combos >= MAX_COMBOS {
+                return Ok(found);
+            }
+            let mut j = 0;
+            while j < need {
+                choice[j] += 1;
+                if choice[j] < shares[idx[j]].len() {
+                    break;
+                }
+                choice[j] = 0;
+                j += 1;
+            }
+            if j == need {
+                break;
+            }
+        }
+        let mut i = need;
+        while i > 0 && subset[i - 1] == usable.len() - need + i - 1 {
+            i -= 1;
+        }
+        if i == 0 {
+            break;
+        }
+        subset[i - 1] += 1;
+        for j in i..need {
+            subset[j] = subset[j - 1] + 1;
+        }
+    }
+    Ok(found)
+}
+
 /// Erstellt die öffentlichen Ortsdaten. `points` in Ebenen-Koordinaten (siehe [`plane`]).
 pub fn seal(
     secret: &SecretKey,
@@ -188,28 +317,19 @@ pub fn seal(
     salt: &[u8],
     kdf: KdfParams,
 ) -> Result<Vec<PlacePub>, Error> {
-    let n = cells.len();
-    let shares = split(secret.as_bytes(), n, need);
-    let mut out = Vec::new();
-    for i in 0..n {
-        let ck = argon2id(
-            home_material(points[i], cells[i]).as_bytes(),
-            salt,
-            kdf.m_kib,
-            kdf.t,
-            kdf.p,
-        )?;
-        out.push(PlacePub {
-            cell: cells[i],
-            share: hex::encode(xor(&shares[i], &place_key(i, &ck))),
-            tag: place_tag(i, &shares[i]),
-        });
-    }
-    Ok(out)
+    let home: Vec<String> = cells
+        .iter()
+        .zip(points)
+        .map(|(&c, &p)| home_material(p, c))
+        .collect();
+    Ok(seal_slots(secret, &home, need, salt, kdf, PLACE_TAG_BITS)?
+        .into_iter()
+        .zip(cells)
+        .map(|((share, tag), &cell)| PlacePub { cell, share, tag })
+        .collect())
 }
 
-/// Kandidaten für das Stationsgeheimnis aus Markierungen (Ebenen-Koordinaten).
-/// `progress(fertig, gesamt)` nach jeder Argon2-Berechnung.
+/// Kandidaten für das Stationsgeheimnis aus Markierungen (Ebenen-Koordinaten), ohne Zuordnung.
 pub fn open(
     places: &[PlacePub],
     need: usize,
@@ -224,104 +344,31 @@ pub fn open(
         .filter(|(a, b)| a.is_finite() && b.is_finite())
         .take(MAX_PLACES)
         .collect();
-    // Alle nötigen Felder einmal ableiten
-    let mut cell_sizes: Vec<f64> = places.iter().map(|p| p.cell).collect();
-    cell_sizes.sort_by(f64::total_cmp);
-    cell_sizes.dedup();
-    let mut keys: HashMap<String, SecretKey> = HashMap::new();
-    let mut by_cell: HashMap<String, Vec<String>> = HashMap::new();
-    for &c in &cell_sizes {
-        let mut mats = Vec::new();
-        for &m in &marks {
-            for mat in near_materials(m, c) {
-                if !mats.contains(&mat) {
-                    mats.push(mat);
+    let cand: Vec<Vec<String>> = places
+        .iter()
+        .map(|p| {
+            let mut v: Vec<String> = Vec::new();
+            for &m in &marks {
+                for mat in near_materials(m, p.cell) {
+                    if !v.contains(&mat) {
+                        v.push(mat);
+                    }
                 }
             }
-        }
-        for mat in &mats {
-            if !keys.contains_key(mat) {
-                let k = argon2id(mat.as_bytes(), salt, kdf.m_kib, kdf.t, kdf.p)?;
-                keys.insert(mat.clone(), k);
-            }
-        }
-        by_cell.insert(cell_name(c), mats);
-    }
-    // Je Ort passende Anteile
-    let mut cand: Vec<Vec<[u8; 32]>> = Vec::new();
-    for (i, p) in places.iter().enumerate() {
-        let enc: [u8; 32] = match hex::decode(&p.share).ok().and_then(|v| v.try_into().ok()) {
-            Some(e) => e,
-            None => return Err(Error::Format("Ortsdaten".into())),
-        };
-        let mut list: Vec<[u8; 32]> = Vec::new();
-        for mat in by_cell.get(&cell_name(p.cell)).into_iter().flatten() {
-            let s = xor(&enc, &place_key(i, &keys[mat]));
-            if place_tag(i, &s) == p.tag && !list.contains(&s) {
-                list.push(s);
-            }
-        }
-        cand.push(list);
-    }
-    // Teilmengen der Orte mit Kandidaten, Größe need
-    let usable: Vec<usize> = (0..places.len()).filter(|&i| !cand[i].is_empty()).collect();
-    let mut found: Vec<SecretKey> = Vec::new();
-    if need == 0 || usable.len() < need {
-        return Ok(found);
-    }
-    let mut combos = 0usize;
-    let mut subset: Vec<usize> = (0..need).collect();
-    loop {
-        let idx: Vec<usize> = subset.iter().map(|&s| usable[s]).collect();
-        // Alle Wahlmöglichkeiten der Anteile in dieser Teilmenge
-        let mut choice = vec![0usize; need];
-        loop {
-            let shares: Vec<(u8, [u8; 32])> = idx
-                .iter()
-                .zip(&choice)
-                .map(|(&i, &c)| ((i + 1) as u8, cand[i][c]))
-                .collect();
-            let s = SecretKey(combine(&shares));
-            if station_tag(&s) == station_tag_value
-                && !found.iter().any(|f| f.as_bytes() == s.as_bytes())
-            {
-                found.push(s);
-            }
-            combos += 1;
-            if combos >= MAX_COMBOS {
-                return Ok(found);
-            }
-            // nächste Wahl
-            let mut j = 0;
-            loop {
-                if j == need {
-                    break;
-                }
-                choice[j] += 1;
-                if choice[j] < cand[idx[j]].len() {
-                    break;
-                }
-                choice[j] = 0;
-                j += 1;
-            }
-            if j == need {
-                break;
-            }
-        }
-        // nächste Teilmenge (lexikografisch)
-        let mut i = need;
-        while i > 0 && subset[i - 1] == usable.len() - need + i - 1 {
-            i -= 1;
-        }
-        if i == 0 {
-            break;
-        }
-        subset[i - 1] += 1;
-        for j in i..need {
-            subset[j] = subset[j - 1] + 1;
-        }
-    }
-    Ok(found)
+            v
+        })
+        .collect();
+    let sealed: Vec<SealedShare> = places.iter().map(|p| (p.share.clone(), p.tag)).collect();
+    open_slots(
+        &sealed,
+        need,
+        PLACE_TAG_BITS,
+        STATION_TAG_BITS,
+        station_tag_value,
+        &cand,
+        salt,
+        kdf,
+    )
 }
 
 /// Geschätzte Stärke in Bit aus den Einzelstärken der Orte.

@@ -301,6 +301,31 @@ pub enum StationView {
         pick: usize,
         hint: String,
     },
+    /// Zuordnen: Elemente als Bild (Data-URL) oder Wort; `map` = Kartenbild statt rechter Seite
+    Match {
+        text: String,
+        left: Vec<ItemView>,
+        right: Vec<ItemView>,
+        map: Option<String>,
+        need: usize,
+        hint: String,
+    },
+    Melody {
+        text: String,
+        notes: usize,
+        hint: String,
+    },
+    Rhythm {
+        text: String,
+        taps: usize,
+        hint: String,
+    },
+}
+
+#[derive(Serialize)]
+pub struct ItemView {
+    image: Option<String>,
+    word: String,
 }
 
 /// Öffentliche Rätseldaten für die Oberfläche; Bilder als Data-URLs.
@@ -451,6 +476,57 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
                         pick: *pick,
                         hint: hint_of(i, &s.hint),
                     },
+                    StationKind::Match {
+                        left,
+                        right,
+                        map,
+                        need,
+                        ..
+                    } => {
+                        let words = m.as_ref().and_then(|m| m.match_words.get(i).cloned());
+                        let items =
+                            |v: &[String], w: Option<&Vec<String>>| -> CmdResult<Vec<ItemView>> {
+                                v.iter()
+                                    .enumerate()
+                                    .map(|(k, name)| {
+                                        Ok(if name.is_empty() {
+                                            ItemView {
+                                                image: None,
+                                                word: w
+                                                    .and_then(|w| w.get(k).cloned())
+                                                    .unwrap_or_else(|| format!("{}", k + 1)),
+                                            }
+                                        } else {
+                                            ItemView {
+                                                image: Some(img(name)?),
+                                                word: String::new(),
+                                            }
+                                        })
+                                    })
+                                    .collect()
+                            };
+                        StationView::Match {
+                            text: text_of(i, ""),
+                            left: items(left, words.as_ref().map(|w| &w.left))?,
+                            right: items(right, words.as_ref().map(|w| &w.right))?,
+                            map: match map {
+                                Some(mm) => Some(img(&mm.image)?),
+                                None => None,
+                            },
+                            need: *need,
+                            hint: hint_of(i, &s.hint),
+                        }
+                    }
+                    StationKind::Melody { notes } => StationView::Melody {
+                        text: text_of(i, ""),
+                        notes: *notes,
+                        hint: hint_of(i, &s.hint),
+                    },
+                    StationKind::Rhythm { taps } => StationView::Rhythm {
+                        text: text_of(i, ""),
+                        taps: *taps,
+                        hint: hint_of(i, &s.hint),
+                    },
                     StationKind::GeoPoint { .. } => StationView::GeoPoint {
                         text: text_of(i, ""),
                         hint: hint_of(i, &s.hint),
@@ -475,12 +551,38 @@ pub async fn stick_riddle(state: State<'_, AppState>) -> CmdResult<RiddleView> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputReq {
-    ImageSequence { selection: Vec<usize> },
-    ImagePoint { x: f32, y: f32 },
-    GeoPoint { lat: f64, lon: f64 },
-    Choice { selection: Vec<usize> },
-    Places { marks: Vec<(f64, f64)> },
-    Question { text: String },
+    ImageSequence {
+        selection: Vec<usize>,
+    },
+    ImagePoint {
+        x: f32,
+        y: f32,
+    },
+    GeoPoint {
+        lat: f64,
+        lon: f64,
+    },
+    Choice {
+        selection: Vec<usize>,
+    },
+    Places {
+        marks: Vec<(f64, f64)>,
+    },
+    Match {
+        #[serde(default)]
+        pairs: Vec<Option<usize>>,
+        #[serde(default)]
+        points: Vec<Option<(f64, f64)>>,
+    },
+    Melody {
+        intervals: Vec<f32>,
+    },
+    Rhythm {
+        iois: Vec<f32>,
+    },
+    Question {
+        text: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -559,6 +661,9 @@ pub async fn stick_unlock<R: tauri::Runtime>(
                 InputReq::GeoPoint { lat, lon } => Input::GeoPoint { lat, lon },
                 InputReq::Choice { selection } => Input::Choice(selection),
                 InputReq::Places { marks } => Input::Places(marks),
+                InputReq::Match { pairs, points } => Input::Match { pairs, points },
+                InputReq::Melody { intervals } => Input::Melody(intervals),
+                InputReq::Rhythm { iois } => Input::Rhythm(iois),
                 InputReq::Question { text } => Input::Question(text),
             })
             .collect();

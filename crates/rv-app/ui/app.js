@@ -304,7 +304,8 @@ function jumpToStation(i) {
 function stationTitle(st) {
   return st.type === "question" ? (st.text.trim() ? `Frage: ${st.text.trim().slice(0, 30)}` : "Frage")
     : st.type === "image_point" ? "Stelle im Bild" : st.type === "places" ? `Ortsrätsel${st.text.trim() ? " „" + st.text.trim() + "“" : ""}`
-    : st.type === "choice" ? (st.text.trim() ? `Auswahl: ${st.text.trim().slice(0, 30)}` : "Auswahlfrage") : "Bilder";
+    : st.type === "choice" ? (st.text.trim() ? `Auswahl: ${st.text.trim().slice(0, 30)}` : "Auswahlfrage")
+    : st.type === "match" ? "Zuordnen" : st.type === "melody" ? "Melodie" : st.type === "rhythm" ? "Rhythmus" : "Bilder";
 }
 function stationJumpBar() {
   if (C.stations.length < 2) return null;
@@ -464,6 +465,9 @@ async function stationEditor(st, idx) {
     h("div", { class: "row" }, h("button", { onclick: () => move(-1), title: "nach oben" }, "↑"), h("button", { onclick: () => move(1), title: "nach unten" }, "↓"), remove));
   const hint = [h("label", {}, "Hinweis (optional, wird angezeigt)"),
     h("input", { type: "text", value: st.hint, oninput: (e) => st.hint = e.target.value })];
+  if (st.type === "match") return matchEditor(st, idx, head, hint, rerender);
+  if (st.type === "melody" || st.type === "rhythm") return soundEditor(st, idx, head, hint, rerender);
+
 
   if (st.type === "image_sequence") {
     const srcs = await Promise.all(st.images.map(preview));
@@ -769,6 +773,14 @@ function stationValid(st) {
   if (st.type === "image_sequence") return st.images.length >= MIN_IMAGES && st.images.length <= MAX_IMAGES && st.solution.length >= 1;
   if (st.type === "image_point") return !!(st.image && st.point);
   if (st.type === "places") return st.places.length >= 1 && st.places.every((p) => p.set) && (st.mode === "online" || !!(st.image && st.aspect));
+  if (st.type === "match") {
+    const filled = (m) => !!m.image || !!(m.word || "").trim();
+    if (st.left.length < 2 || !st.left.every(filled)) return false;
+    if (st.mode === "map") return !!(st.map && st.aspect) && st.points.length === st.left.length && st.points.every((p) => p && p.set);
+    return st.right.length >= 2 && st.right.every(filled) && st.solution.length === st.left.length && st.solution.every((x) => x >= 0 && x < st.right.length);
+  }
+  if (st.type === "melody") { const n = ((st.rec || {}).notes || []).length; return n >= MIN_NOTES && n <= MAX_NOTES; }
+  if (st.type === "rhythm") { const t = (st.rec || {}).taps || []; return t.length >= MIN_NOTES && t.length <= MAX_NOTES && rhythmRatios(ioisOf(t)).length === t.length - 1; }
   if (st.type === "choice") return st.text.trim() && st.options.length >= MIN_CHOICES && st.options.every((o) => o.trim())
     && st.solution.length >= 1 && st.solution.length < st.options.length;
   return st.text.trim() && st.answers.length > 0 && st.answers.every((a) => a.key && a.words >= 1 && Math.max(a.words, a.altWords || 0) <= MAX_WORDS);
@@ -797,7 +809,10 @@ async function viewStations() {
         h("button", { onclick: () => add({ type: "image_sequence", images: [], solution: [], ordered: true }) }, "+ Bilder anklicken"),
         h("button", { onclick: () => add({ type: "image_point", image: null, point: null, grid: "mittel" }) }, "+ Stelle im Bild"),
         h("button", { onclick: () => add({ type: "choice", text: "", options: ["", "", "", "", "", "", "", ""], solution: [], hidden: true }) }, "+ Auswahlfrage"),
-        h("button", { onclick: () => add({ type: "places", mode: "image", image: null, text: "", need: 1, places: [{ a: 0, b: 0, radius: 0.02, label: "", set: false }], sel: 0, start: "europe" }) }, "+ Ortsrätsel")),
+        h("button", { onclick: () => add({ type: "places", mode: "image", image: null, text: "", need: 1, places: [{ a: 0, b: 0, radius: 0.02, label: "", set: false }], sel: 0, start: "europe" }) }, "+ Ortsrätsel"),
+        h("button", { onclick: () => add({ type: "match", mode: "items", text: "", left: [{ image: null, word: "" }, { image: null, word: "" }], right: [], solution: [], points: [], map: null, need: null }) }, "+ Zuordnen"),
+        h("button", { onclick: () => add({ type: "melody", text: "", rec: {} }) }, "+ Melodie summen"),
+        h("button", { onclick: () => add({ type: "rhythm", text: "", rec: {} }) }, "+ Rhythmus klopfen")),
       h("label", { class: "check", style: "margin-top:12px" },
         h("input", { type: "checkbox", checked: C.shuffle, onchange: (e) => { C.shuffle = e.target.checked; } }),
         "Bilder auf dem Stick bei jedem Start in neuer Reihenfolge zeigen (schützt vor Mitgucken: Wer zuschaut, kann sich keine Positionen merken)"),
@@ -831,10 +846,384 @@ function toReq(st) {
     return { type: "places", text: st.text || "", image: online ? null : st.image, aspect: st.aspect || 1, need: st.need || 1,
       places: st.places.map((p) => ({ a: p.a, b: p.b, radius: p.radius, label: (p.label || "").trim() })), view, hint: st.hint };
   }
+  if (st.type === "match") {
+    const onMap = st.mode === "map";
+    const item = (m) => ({ image: m.image || null, word: m.image ? "" : (m.word || "").trim() });
+    return { type: "match", mode: onMap ? "map" : "items", text: st.text || "", left: st.left.map(item), right: onMap ? [] : st.right.map(item),
+      map: onMap ? st.map : null, aspect: st.aspect || 1, need: matchNeed(st), solution: onMap ? [] : st.solution.map((x) => Math.max(0, x)),
+      points: onMap ? st.points.map((p) => ({ a: p.a, b: p.b, radius: p.radius, label: "" })) : [], hint: st.hint };
+  }
+  if (st.type === "melody") return { type: "melody", text: st.text || "", intervals: intervalsOf((st.rec || {}).notes || []), hint: st.hint };
+  if (st.type === "rhythm") return { type: "rhythm", text: st.text || "", iois: ioisOf((st.rec || {}).taps || []), hint: st.hint };
   return { type: "question", text: st.text, mode: st.caseSensitive ? "exact" : st.mode, words: st.words, case: !!st.caseSensitive,
     keys: [...new Set(st.answers.flatMap((a) => [a.key, ...(a.extraKeys || [])]))], hint: st.hint };
 }
 
+
+// ---------- Summen und Klopfen ----------
+// Gespeichert wird nur der grobe Verlauf (wie in rv-riddle): Tonschritte in 5 Stufen, Rhythmus-Abstände in 3 Stufen.
+// Werte nahe einer Stufengrenze probiert der Stick beim Lösen auch als Nachbarstufe (höchstens 4 Stellen).
+const MIN_NOTES = 8, MAX_NOTES = 24, MAX_AMBIG = 4;
+const MEL_BOUNDS = [-2.5, -0.75, 0.75, 2.5], RHY_BOUNDS = [1.5, 2.5];
+function melodyClass(d) { return d <= -2.5 ? -2 : d <= -0.75 ? -1 : d < 0.75 ? 0 : d < 2.5 ? 1 : 2; }
+function rhythmClass(r) { return r < 1.5 ? 1 : r < 2.5 ? 2 : 3; }
+function rhythmRatios(iois) {
+  const base = Math.min(...iois.filter((x) => x > 30));
+  return Number.isFinite(base) ? iois.map((x) => x / base) : [];
+}
+// Passt ein Versuch zur Vorlage (gleiche Toleranz wie beim Entsperren)?
+function tolerantMatch(values, target, cls, bounds, margin) {
+  if (values.length !== target.length) return { ok: false, wrong: [] };
+  const amb = [];
+  values.forEach((v, i) => bounds.forEach((b) => {
+    const d = Math.abs(v - b);
+    if (d < margin) { const o = cls(v < b ? b + 0.01 : b - 0.01); if (o !== cls(v)) amb.push([d, i, o]); }
+  }));
+  amb.sort((a, b) => a[0] - b[0]);
+  const top = amb.slice(0, MAX_AMBIG);
+  const wrong = [];
+  values.forEach((v, i) => { if (cls(v) !== target[i] && !top.some(([, j, o]) => j === i && o === target[i])) wrong.push(i); });
+  return { ok: wrong.length === 0, wrong };
+}
+const melodyMatch = (iv, target) => tolerantMatch(iv, target, melodyClass, MEL_BOUNDS, 0.45);
+const rhythmMatch = (iois, target) => tolerantMatch(rhythmRatios(iois), target, rhythmClass, RHY_BOUNDS, 0.22);
+const MEL_SIGNS = { "-2": "⇊", "-1": "↓", "0": "→", "1": "↑", "2": "⇈" };
+const RHY_SIGNS = { 1: "▮", 2: "▮▮", 3: "▮▮▮" };
+
+// Mikrofon einmal öffnen und behalten (sonst fragt der Browser bei jedem Neuzeichnen).
+const MIC = { ctx: null, an: null, buf: null, err: null };
+async function micOpen() {
+  if (MIC.an) { if (MIC.ctx.state === "suspended") await MIC.ctx.resume(); return MIC; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    MIC.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = MIC.ctx.createMediaStreamSource(stream);
+    MIC.an = MIC.ctx.createAnalyser(); MIC.an.fftSize = 2048;
+    src.connect(MIC.an);
+    MIC.buf = new Float32Array(MIC.an.fftSize);
+    MIC.err = null;
+  } catch (e) {
+    MIC.err = "Kein Mikrofon verfügbar oder nicht erlaubt. Bitte im Browser das Mikrofon für diese Seite erlauben.";
+    throw MIC.err;
+  }
+  return MIC;
+}
+// Tonhöhe per Autokorrelation (70–1000 Hz), null bei Stille oder Rauschen.
+function detectPitch(buf, sr) {
+  let e = 0; for (let i = 0; i < buf.length; i++) e += buf[i] * buf[i];
+  if (Math.sqrt(e / buf.length) < 0.01) return null;
+  const minLag = Math.floor(sr / 1000), maxLag = Math.min(Math.floor(sr / 70), buf.length >> 1), n = buf.length - maxLag;
+  const c = new Float32Array(maxLag + 2);
+  let max = 0;
+  for (let lag = minLag; lag <= maxLag + 1; lag++) {
+    let s = 0, e1 = 0, e2 = 0;
+    for (let i = 0; i < n; i++) { const a = buf[i], b = buf[i + lag]; s += a * b; e1 += a * a; e2 += b * b; }
+    c[lag] = s / Math.sqrt(e1 * e2 + 1e-12);
+    if (lag <= maxLag && c[lag] > max) max = c[lag];
+  }
+  if (max < 0.6) return null;
+  for (let lag = minLag + 1; lag <= maxLag; lag++) {
+    if (c[lag] >= 0.9 * max && c[lag] >= c[lag - 1] && c[lag] >= c[lag + 1]) {
+      const a = c[lag - 1], b = c[lag], d = c[lag + 1], den = a - 2 * b + d;
+      const shift = den ? 0.5 * (a - d) / den : 0;
+      return sr / (lag + shift);
+    }
+  }
+  return null;
+}
+const semitone = (f) => 12 * Math.log2(f / 440) + 69;
+const median = (v) => { const s = [...v].sort((a, b) => a - b); return s.length % 2 ? s[s.length >> 1] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2; };
+
+/** Melodie summen: Für jeden Ton die Taste gedrückt halten (oder Leertaste).
+ *  rec.notes = Tonhöhen in Halbtönen. onChange(notes) nach jedem Ton. `max` = Anzahl Töne (beim Lösen). */
+function melodyRecorder({ rec, max, onChange }) {
+  rec.notes = rec.notes || [];
+  const W = 640, H = 170;
+  const cv = h("canvas", { width: W, height: H, class: "melody-canvas" });
+  const status = h("span", { class: "muted small" });
+  const btn = h("button", { class: "primary hold-btn" }, "Gedrückt halten und summen");
+  let live = [], holding = false, timer = null, t0 = 0;
+  const draw = () => {
+    const g = cv.getContext("2d"); g.clearRect(0, 0, W, H);
+    const all = [...rec.notes, ...(live.length ? [median(live)] : [])];
+    const mid = all.length ? median(all) : 60, span = 14;
+    const y = (s) => H / 2 - (s - mid) / span * (H - 20);
+    g.strokeStyle = "rgba(127,127,127,.25)";
+    for (let k = -12; k <= 12; k += 2) { g.beginPath(); g.moveTo(0, y(mid + k)); g.lineTo(W, y(mid + k)); g.stroke(); }
+    const n = Math.max(max || MIN_NOTES, all.length + 1), step = W / n;
+    rec.notes.forEach((s, i) => {
+      g.fillStyle = "#3e8ef7"; g.fillRect(i * step + 4, y(s) - 5, step - 8, 10);
+      g.fillStyle = "#888"; g.font = "11px sans-serif"; g.fillText(String(i + 1), i * step + 6, H - 4);
+    });
+    if (holding) {
+      g.fillStyle = "#f5a524";
+      live.forEach((s, j) => g.fillRect(rec.notes.length * step + 4 + j / Math.max(1, live.length) * (step - 8), y(s) - 2, 3, 4));
+    }
+  };
+  const full = () => max && rec.notes.length >= max;
+  const upd = () => {
+    status.textContent = max ? `${rec.notes.length} von ${max} Tönen` : `${rec.notes.length} Töne (mindestens ${MIN_NOTES}, höchstens ${MAX_NOTES})`;
+    btn.disabled = full() || rec.notes.length >= MAX_NOTES;
+    draw();
+  };
+  const start = async () => {
+    if (holding || btn.disabled) return;
+    try { await micOpen(); } catch (e) { status.textContent = errText(e); status.className = "small warn-text"; return; }
+    holding = true; live = []; t0 = performance.now(); btn.classList.add("on");
+    const tick = () => {
+      if (!holding) return;
+      MIC.an.getFloatTimeDomainData(MIC.buf);
+      const f = detectPitch(MIC.buf, MIC.ctx.sampleRate);
+      if (f && performance.now() - t0 > 60) live.push(semitone(f));
+      draw();
+      timer = setTimeout(tick, 25);
+    };
+    tick();
+  };
+  const stop = () => {
+    if (!holding) return;
+    holding = false; clearTimeout(timer); btn.classList.remove("on");
+    if (live.length < 4) { status.textContent = "Ton nicht erkannt – etwas lauter und länger summen."; draw(); return; }
+    rec.notes.push(median(live)); live = [];
+    upd(); onChange && onChange(rec.notes);
+  };
+  btn.addEventListener("pointerdown", (e) => { e.preventDefault(); start(); });
+  btn.addEventListener("pointerup", stop); btn.addEventListener("pointerleave", stop);
+  const key = (e) => {
+    if (!document.body.contains(cv)) { document.removeEventListener("keydown", key); document.removeEventListener("keyup", keyUp); return; }
+    if (e.code === "Space" && !e.repeat && !/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) { e.preventDefault(); start(); }
+  };
+  const keyUp = (e) => { if (e.code === "Space") { e.preventDefault(); stop(); } };
+  document.addEventListener("keydown", key); document.addEventListener("keyup", keyUp);
+  const undo = h("button", { onclick: () => { rec.notes.pop(); upd(); onChange && onChange(rec.notes); } }, "Letzten Ton löschen");
+  const reset = h("button", { onclick: () => { rec.notes.length = 0; upd(); onChange && onChange(rec.notes); } }, "Neu anfangen");
+  upd();
+  return h("div", { class: "recorder" }, cv,
+    h("div", { class: "row" }, btn, undo, reset, status),
+    h("p", { class: "muted small" }, "Für jeden Ton die Taste gedrückt halten (oder die Leertaste) und den Ton summen, dann loslassen. Gleicher Ton zweimal: zweimal drücken. Die Tonart ist egal."));
+}
+const intervalsOf = (notes) => notes.slice(1).map((s, i) => s - notes[i]);
+
+/** Rhythmus klopfen: Taste antippen oder Leertaste. rec.taps = Zeitpunkte (ms). */
+function rhythmRecorder({ rec, max, onChange }) {
+  rec.taps = rec.taps || [];
+  const W = 640, H = 70;
+  const cv = h("canvas", { width: W, height: H, class: "melody-canvas" });
+  const status = h("span", { class: "muted small" });
+  const btn = h("button", { class: "primary hold-btn tap-btn" }, "Hier klopfen");
+  const draw = () => {
+    const g = cv.getContext("2d"); g.clearRect(0, 0, W, H);
+    const t = rec.taps; if (!t.length) return;
+    const span = Math.max(1, t[t.length - 1] - t[0]);
+    g.fillStyle = "#3e8ef7";
+    t.forEach((x) => { const px = 10 + (x - t[0]) / span * (W - 20); g.fillRect(px - 3, 12, 6, H - 24); });
+  };
+  const upd = () => {
+    const n = rec.taps.length;
+    status.textContent = max ? `${n} von ${max} Schlägen` : `${n} Schläge (mindestens ${MIN_NOTES}, höchstens ${MAX_NOTES})`;
+    btn.disabled = (max && n >= max) || n >= MAX_NOTES;
+    draw();
+  };
+  const tap = () => {
+    if (btn.disabled) return;
+    const now = performance.now();
+    if (rec.taps.length && now - rec.taps[rec.taps.length - 1] > 4000) rec.taps.length = 0; // lange Pause = neu anfangen
+    rec.taps.push(now); btn.classList.add("on"); setTimeout(() => btn.classList.remove("on"), 90);
+    upd(); onChange && onChange(rec.taps);
+  };
+  btn.addEventListener("pointerdown", (e) => { e.preventDefault(); tap(); });
+  const key = (e) => {
+    if (!document.body.contains(cv)) { document.removeEventListener("keydown", key); return; }
+    if (e.code === "Space" && !e.repeat && !/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) { e.preventDefault(); tap(); }
+  };
+  document.addEventListener("keydown", key);
+  const reset = h("button", { onclick: () => { rec.taps.length = 0; upd(); onChange && onChange(rec.taps); } }, "Neu anfangen");
+  upd();
+  return h("div", { class: "recorder" }, cv, h("div", { class: "row" }, btn, reset, status),
+    h("p", { class: "muted small" }, "Klopfe den Rhythmus auf die Taste (oder die Leertaste). Das Tempo ist egal, es zählen nur die Abstände: kurz, doppelt so lang, dreimal so lang oder länger. Mehr als 4 Sekunden Pause = neu anfangen."));
+}
+const ioisOf = (taps) => taps.slice(1).map((t, i) => t - taps[i]);
+
+// ---------- Zuordnen ----------
+const MAX_MATCH_LEFT = 8, MAX_MATCH_RIGHT = 16;
+const matchNeed = (st) => Math.min(Math.max(1, st.need || st.left.length), Math.max(1, st.left.length));
+async function matchItemView(m, i, side, { onWord, onRemove, extra, cls, onclick, badge }) {
+  const src = m.image ? await preview(m.image) : null;
+  return h("div", { class: "match-item " + (cls || ""), onclick },
+    src ? h("img", { src, draggable: "false" }) : onWord
+      ? h("input", { type: "text", value: m.word, placeholder: side === "l" ? "Wort, z. B. Oma" : "Wort, z. B. Garten", oninput: (e) => onWord(e.target.value), onclick: (e) => e.stopPropagation() })
+      : h("span", { class: "match-word" }, m.word),
+    badge ? h("span", { class: "match-badge", style: `background:${badge[1]}` }, badge[0]) : null,
+    extra || null,
+    onRemove ? h("button", { class: "x", title: "entfernen", onclick: (e) => { e.stopPropagation(); onRemove(); } }, "×") : null);
+}
+
+async function matchEditor(st, idx, head, hint, rerender) {
+  const onMap = st.mode === "map";
+  const n = st.left.length, m = st.right.length;
+  if (st.need >= n) st.need = null; // null = alle Paare (auch wenn später welche dazukommen)
+  const need = matchNeed(st);
+  st.solution.length = n; for (let i = 0; i < n; i++) if (st.solution[i] == null || st.solution[i] >= m) st.solution[i] = -1;
+  st.points.length = n; for (let i = 0; i < n; i++) st.points[i] = st.points[i] || { a: 0, b: 0, radius: 0.03, set: false };
+  if (st.sel == null || st.sel >= n) st.sel = 0;
+  const addItems = (side) => h("span", { class: "row" },
+    h("button", { disabled: (side === "l" ? n >= MAX_MATCH_LEFT : m >= MAX_MATCH_RIGHT), onclick: () => { (side === "l" ? st.left : st.right).push({ image: null, word: "" }); rerender(); } }, "+ Wort"),
+    h("button", { disabled: (side === "l" ? n >= MAX_MATCH_LEFT : m >= MAX_MATCH_RIGHT), onclick: async () => {
+      const ps = await invoke("pick_files", { kind: "image", multiple: true });
+      const list = side === "l" ? st.left : st.right, lim = side === "l" ? MAX_MATCH_LEFT : MAX_MATCH_RIGHT;
+      for (const p of ps) if (list.length < lim) list.push({ image: p, word: "" });
+      rerender();
+    } }, "+ Bilder"));
+  const removeLeft = (i) => { st.left.splice(i, 1); st.solution.splice(i, 1); st.points.splice(i, 1); st.sel = 0; rerender(); };
+  const removeRight = (j) => { st.right.splice(j, 1); st.solution = st.solution.map((x) => x === j ? -1 : x > j ? x - 1 : x); rerender(); };
+  const used = new Set(st.solution.filter((x) => x >= 0));
+  const radii = IMG_RADII.map((v) => [v / 100, `${v} %`]);
+  const leftRows = await Promise.all(st.left.map(async (it, i) => h("div", { class: "match-row" + (onMap && i === st.sel ? " active" : "") },
+    h("span", { class: "place-num", style: `background:${placeColor(i)}` }, String(i + 1)),
+    await matchItemView(it, i, "l", { onWord: (v) => { it.word = v; }, onRemove: n > 2 ? () => removeLeft(i) : null }),
+    h("span", {}, "→"),
+    onMap ? h("span", { class: "row" },
+      h("select", { style: "width:auto", title: "Radius", onchange: (e) => { st.points[i].radius = +e.target.value; rerender(); } },
+        radii.map(([v, t]) => h("option", { value: v, selected: v === st.points[i].radius }, t))),
+      h("span", { class: "place-state " + (st.points[i].set ? "ok-text" : "warn-text") }, st.points[i].set ? "✓ Ort gesetzt" : "Ort fehlt"),
+      h("button", { disabled: i === st.sel, onclick: () => { st.sel = i; rerender(); } }, st.points[i].set ? "Neu setzen" : "Jetzt setzen"))
+      : h("select", { style: "width:auto;max-width:260px", onchange: (e) => { st.solution[i] = +e.target.value; rerender(); } },
+          h("option", { value: -1, selected: st.solution[i] < 0 }, "gehört zu …"),
+          st.right.map((r, j) => h("option", { value: j, selected: st.solution[i] === j }, `${String.fromCharCode(65 + j)}: ${r.image ? "Bild" : (r.word || "").trim() || "(leer)"}`))))));
+  const rightItems = onMap ? [] : await Promise.all(st.right.map((it, j) => matchItemView(it, j, "r", {
+    onWord: (v) => { it.word = v; }, onRemove: () => removeRight(j),
+    cls: used.has(j) ? "" : "distractor",
+    badge: [String.fromCharCode(65 + j), used.has(j) ? "var(--ok)" : "#888"],
+    extra: h("span", { class: "muted small" }, used.has(j) ? "" : "Ablenker"),
+  })));
+  let mapEl = null;
+  if (onMap && st.map) {
+    const src = await preview(st.map);
+    mapEl = imageMarks({ src, marks: st.points.map((p, i) => p.set ? { x: p.a, y: p.b, r: p.radius, n: i + 1, active: i === st.sel } : null).filter(Boolean),
+      onPick: (pos) => { Object.assign(st.points[st.sel], { a: pos.x, b: pos.y, set: true }); const nx = st.points.findIndex((p) => !p.set); if (nx >= 0) st.sel = nx; rerender(); } });
+    const img = mapEl.querySelector("img");
+    const setAspect = () => { if (img.naturalWidth) st.aspect = img.naturalHeight / img.naturalWidth; };
+    img.addEventListener("load", setAspect); setAspect();
+  }
+  const distractors = m - used.size;
+  const assigned = onMap ? st.points.filter((p) => p.set).length : st.solution.filter((x) => x >= 0).length;
+  return h("div", { class: "panel station" }, head("Zuordnen"),
+    h("div", { class: "row", style: "margin-bottom:10px" },
+      h("label", { class: "check" }, h("input", { type: "radio", name: `mm${idx}`, checked: !onMap, onchange: () => { st.mode = "items"; rerender(); } }), "Bild/Wort ↔ Bild/Wort"),
+      h("label", { class: "check" }, h("input", { type: "radio", name: `mm${idx}`, checked: onMap, onchange: () => { st.mode = "map"; rerender(); } }), "Bild/Wort → Ort auf einem Kartenbild")),
+    h("p", { class: "muted small" }, onMap
+      ? "Links Bilder oder Wörter, rechts ein Kartenbild (z. B. Screenshot aus Google Maps). Für jedes Element legst du einen Ort fest. Beim Lösen setzt man jedes Element auf die Karte."
+      : "Links die Dinge, die zugeordnet werden, rechts die Ziele. Rechts darf es mehr geben als links: Was keinem Element gehört, ist ein Ablenker und zählt nicht. Mehrere Elemente dürfen zum selben Ziel gehören."),
+    h("label", {}, "Aufgabe (wird beim Lösen gezeigt)"),
+    h("input", { type: "text", value: st.text, placeholder: onMap ? "z. B. Wo war das?" : "z. B. Wer hat wo gewohnt?", oninput: (e) => st.text = e.target.value }),
+    h("div", { class: onMap ? "" : "match-cols" },
+      h("div", {}, h("h3", {}, `Links (${n} von max. ${MAX_MATCH_LEFT})`), leftRows, addItems("l")),
+      onMap ? h("div", { style: "margin-top:10px" },
+        h("button", { onclick: async () => { const [p] = await invoke("pick_files", { kind: "image", multiple: false }); if (p) { st.map = p; st.aspect = null; st.points.forEach((q) => q.set = false); st.sel = 0; rerender(); } } }, st.map ? "Anderes Kartenbild" : "Kartenbild wählen"),
+        mapEl ? h("div", { style: "margin-top:10px" }, h("p", { class: "muted small" }, `Klicke den Ort für Element ${st.sel + 1} an.`), mapEl) : msg("warn", "Noch kein Kartenbild gewählt."))
+        : h("div", {}, h("h3", {}, `Rechts (${m} von max. ${MAX_MATCH_RIGHT}, davon ${distractors} Ablenker)`), h("div", { class: "match-right" }, rightItems), addItems("r"))),
+    h("div", { class: "row", style: "margin-top:10px" },
+      h("label", {}, "Richtig sein müssen:"),
+      h("select", { style: "width:auto", onchange: (e) => { st.need = +e.target.value; rerender(); } },
+        Array.from({ length: n }, (_, i) => i + 1).map((k) => h("option", { value: k, selected: k === need }, `${k} von ${n} Paaren`))),
+      h("span", { class: "muted small" }, `${assigned} von ${n} ${onMap ? "Orten gesetzt" : "zugeordnet"}`)),
+    assigned < n ? msg("warn", onMap ? "Noch nicht jedes Element hat einen Ort." : "Noch nicht jedes Element links ist zugeordnet.") : null,
+    bubbles([
+      !onMap && m < 6 ? ["-", `Nur ${m} Ziele rechts: Jedes Paar ist leicht zu raten. Mehr Ablenker nehmen (8 bis 16).`] : !onMap ? ["+", `${m} Ziele rechts: Jedes Paar hat ${m} Möglichkeiten.`] : null,
+      !onMap && distractors === 0 ? ["-", "Keine Ablenker: Wer die meisten Paare weiß, errät den Rest. Ablenker machen es deutlich schwerer."] : !onMap ? ["+", `${distractors} Ablenker zählen nicht und erschweren das Raten.`] : null,
+      need < n ? ["-", `${need} von ${n}: fehlertoleranter, aber schwächer.`] : ["+", "Alle Paare müssen stimmen: am sichersten."],
+      n < 4 ? ["+", "Mehr Paare (4 bis 8) machen die Station stärker."] : null,
+      onMap ? ["+", "Funktioniert ohne Internet; das Kartenbild liegt verschlüsselt auf dem Stick."] : null,
+    ]),
+    await stationMeter(st),
+    hint);
+}
+
+// ---------- Melodie summen / Rhythmus klopfen (Ersteller) ----------
+async function soundEditor(st, idx, head, hint, rerender) {
+  const mel = st.type === "melody";
+  st.rec = st.rec || {}; st.check = st.check || {};
+  const vals = () => mel ? intervalsOf(st.rec.notes || []) : ioisOf(st.rec.taps || []);
+  const count = () => mel ? (st.rec.notes || []).length : (st.rec.taps || []).length;
+  const pattern = h("div", { class: "chips" });
+  const checkOut = h("div", {});
+  const showPattern = () => {
+    const v = vals();
+    const cls = mel ? v.map(melodyClass) : rhythmRatios(v).map(rhythmClass);
+    pattern.replaceChildren(...(cls.length ? [h("span", { class: "muted small" }, "Gespeichert wird nur:")] : []),
+      ...cls.map((c) => h("span", { class: "chip" }, mel ? MEL_SIGNS[c] : RHY_SIGNS[c])));
+  };
+  const recEl = (mel ? melodyRecorder : rhythmRecorder)({ rec: st.rec, onChange: () => {
+    showPattern(); st.check = {}; checkOut.replaceChildren();
+    // Ab genug Tönen neu zeichnen: Kontrolle passt sich der neuen Länge an, Stärke wird aktualisiert.
+    const ok = stationValid(st);
+    if (ok || ok !== st.wasValid) { st.wasValid = ok; rerender(); }
+  } });
+  showPattern();
+  const target = () => { const v = vals(); return mel ? v.map(melodyClass) : rhythmRatios(v).map(rhythmClass); };
+  const checkEl = count() >= MIN_NOTES ? h("div", { class: "panel inner" },
+    h("h3", {}, "Zur Kontrolle noch einmal " + (mel ? "summen" : "klopfen")),
+    h("p", { class: "muted small" }, "So wie später beim Lösen. Klappt es zwei-, dreimal, kannst du dich darauf verlassen."),
+    (mel ? melodyRecorder : rhythmRecorder)({ rec: st.check, max: count(), onChange: () => {
+      const n = mel ? (st.check.notes || []).length : (st.check.taps || []).length;
+      if (n < count()) { checkOut.replaceChildren(); return; }
+      const v = mel ? intervalsOf(st.check.notes) : ioisOf(st.check.taps);
+      const r = mel ? melodyMatch(v, target()) : rhythmMatch(v, target());
+      checkOut.replaceChildren(r.ok ? msg("ok", "✓ Passt – würde akzeptiert.") :
+        msg("err", `✗ Passt nicht: ${mel ? "Tonschritt" : "Abstand"} ${r.wrong.map((i) => i + 1).join(", ")} weicht ab. Nochmal versuchen („Neu anfangen“) oder die Vorlage neu aufnehmen.`));
+    } }), checkOut) : null;
+  st.wasValid = stationValid(st);
+  return h("div", { class: "panel station" }, head(mel ? "Melodie summen" : "Rhythmus klopfen"),
+    h("p", { class: "muted small" }, mel
+      ? `Summe eine Melodie mit ${MIN_NOTES} bis ${MAX_NOTES} Tönen ein. Gespeichert wird nur der grobe Verlauf: gleich, etwas höher/tiefer, viel höher/tiefer. Man muss nicht schön singen; Tonart und Tempo sind egal.`
+      : `Klopfe einen Rhythmus mit ${MIN_NOTES} bis ${MAX_NOTES} Schlägen. Gespeichert werden nur die Abstände (kurz, doppelt, dreifach). Das Tempo ist egal.`),
+    h("label", {}, "Aufgabe (wird beim Lösen gezeigt)"),
+    h("input", { type: "text", value: st.text, placeholder: mel ? "z. B. Summe unser Lied" : "z. B. Klopfe unser Klingelzeichen", oninput: (e) => st.text = e.target.value }),
+    h("div", { style: "margin-top:10px" }, recEl), pattern,
+    count() > 0 && count() < MIN_NOTES ? msg("warn", `Mindestens ${MIN_NOTES} ${mel ? "Töne" : "Schläge"} nötig.`) : null,
+    checkEl,
+    bubbles(mel ? [
+      ["-", "Melodien bewegen sich meist in kleinen Schritten: Der grobe Verlauf ist eher leicht zu raten. Gut als Ergänzung, nicht als Hauptschloss."],
+      ["-", "Bekannte Lieder (Kinderlieder, Hits) kann man durchprobieren. Besser eine eigene, unbekannte Tonfolge."],
+      ["+", "Mehr Töne und größere Sprünge machen es schwerer zu raten."],
+      ["-", "Braucht ein Mikrofon. Leise Umgebung hilft."],
+    ] : [
+      ["-", "Ein Rhythmus hat nur wenige Stufen und ist leicht zu raten. Nur als Ergänzung verwenden."],
+      ["+", "Mehr Schläge und wechselnde Abstände machen es schwerer."],
+      ["+", "Braucht kein Mikrofon und keinen Gesang."],
+    ]),
+    await stationMeter(st),
+    hint);
+}
+
+// ---------- Lösen: Zuordnen, Summen, Klopfen ----------
+function matchSolver(st, inp) {
+  const n = st.left.length;
+  const order = inp.order;
+  const item = (m, label, opts) => h("div", { class: "match-item " + (opts.cls || ""), onclick: opts.onclick },
+    m.image ? h("img", { src: m.image, draggable: "false" }) : h("span", { class: "match-word" }, m.word),
+    opts.badge ? h("span", { class: "match-badge", style: `background:${opts.badge[1]}` }, opts.badge[0]) : null);
+  const left = st.left.map((m, i) => {
+    const has = st.map ? !!inp.points[i] : inp.pairs[i] != null;
+    return item(m, i, { cls: (i === inp.sel ? "selected " : "") + (has ? "done" : ""), badge: [String(i + 1), placeColor(i)],
+      onclick: () => { inp.sel = i; renderStick(); } });
+  });
+  let right;
+  if (st.map) {
+    right = imageMarks({ src: st.map, marks: inp.points.map((p, i) => p ? { x: p[0], y: p[1], r: 0, n: i + 1, active: i === inp.sel } : null).filter(Boolean),
+      onPick: (p) => { inp.points[inp.sel] = [p.x, p.y]; const nx = inp.points.findIndex((q) => !q); if (nx >= 0) inp.sel = nx; renderStick(); } });
+  } else {
+    right = h("div", { class: "match-right" }, order.map((j) => {
+      const who = inp.pairs.map((x, i) => x === j ? i + 1 : null).filter(Boolean);
+      return item(st.right[j], j, { cls: who.length ? "done" : "", badge: who.length ? [who.join(","), placeColor(who[0] - 1)] : null,
+        onclick: () => { inp.pairs[inp.sel] = inp.pairs[inp.sel] === j ? null : j; const nx = inp.pairs.findIndex((q) => q == null); if (nx >= 0) inp.sel = nx; renderStick(); } });
+    }));
+  }
+  return h("div", {}, h("h2", {}, st.text || "Ordne zu"),
+    h("p", {}, (st.map ? "Wähle links ein Element und klicke dann seinen Ort auf der Karte an." : "Wähle links ein Element und klicke dann rechts an, wozu es gehört. Rechts gibt es mehr Auswahl als nötig.")
+      + (st.need < n ? ` Mindestens ${st.need} von ${n} müssen stimmen.` : "")),
+    h("div", { class: "match-cols solve" }, h("div", { class: "match-left" }, left), right));
+}
 
 // ---------- Erklär-Animation „So wird dein Rätsel sicher“ ----------
 // Kleine animierte Folien (nur HTML/CSS). Die Zahlen sind die Schätzwerte der Stärkeanzeige (gegen Fremde).
@@ -926,6 +1315,11 @@ function coachTips() {
       if (c < 100) tips.push(`${label(i)}: Auswahlfrage mit nur ${c} Möglichkeiten. Mehr Antworten (8–12) und mehrere richtige nehmen.`);
       if (!st.hidden) tips.push(`${label(i)}: „Nicht verraten, wie viele richtig sind“ einschalten.`);
     }
+    if (st.type === "match") {
+      if (st.mode !== "map" && st.right.length - new Set(st.solution).size < 3) tips.push(`${label(i)}: Rechts mehr Ablenker hinzufügen (zählen nicht, erschweren das Raten).`);
+      if (matchNeed(st) < st.left.length) tips.push(`${label(i)}: Nur ${matchNeed(st)} von ${st.left.length} Paaren müssen stimmen. „Alle“ ist sicherer.`);
+    }
+    if (st.type === "melody" || st.type === "rhythm") tips.push(`${label(i)}: ${st.type === "melody" ? "Summen" : "Klopfen"} ist leicht zu raten. Gut als Ergänzung, aber nicht als einzige starke Station.`);
     if (st.type === "places") {
       if (st.need < st.places.length) tips.push(`${label(i)}: Nur ${st.need} von ${st.places.length} Orten müssen stimmen. „Alle“ ist sicherer.`);
       if (st.places.some((p) => st.mode === "online" ? p.radius >= 1000 : p.radius >= 0.08)) tips.push(`${label(i)}: Mindestens ein Ort hat einen großen Kreis. Kleinere Radien sind schwerer zu raten.`);
@@ -957,7 +1351,7 @@ async function viewStrength() {
   const ends = levelEnds();
   const s = await invoke("strength", { stations: C.stations.map(toReq), levels: ends.length ? ends : null, password: C.password });
   const problems = await stationProblems();
-  const labels = C.stations.map((st, i) => `Station ${i + 1}: ${st.type === "question" ? "Frage" : st.type === "image_point" ? "Stelle im Bild" : st.type === "places" ? `Ortsrätsel${st.text.trim() ? " „" + st.text.trim() + "“" : ""}` : st.type === "choice" ? "Auswahlfrage" : "Bilder"}`);
+  const labels = C.stations.map((st, i) => `Station ${i + 1}: ${st.type === "question" ? "Frage" : stationTitle(st)}`);
   return h("div", { class: "panel" },
     h("h2", {}, "Wie sicher ist das Rätsel?"),
     problemsBox(problems),
@@ -1099,6 +1493,7 @@ async function loadStickContent() {
   S.stations = view.stations; S.levels = view.levels;
   // Bei jedem Start neue Reihenfolge der Bilder (falls beim Erstellen gewählt).
   S.order = S.stations.map((st) => {
+    if (st.type === "match") { const o = st.right.map((_, i) => i); for (let i = o.length - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; } return o; }
     if (st.type !== "image_sequence" && st.type !== "choice") return null;
     const o = (st.images || st.options).map((_, i) => i);
     if (view.shuffle || st.type === "choice") for (let i = o.length - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; }
@@ -1112,7 +1507,10 @@ async function loadStickContent() {
     st.type === "image_point" || st.type === "image_radius" ? { type: "image_point", point: null } :
     st.type === "choice" ? { type: st.type, selection: [] } :
     st.type === "geo_point" ? { type: st.type, point: null, view: { ...MAP_DEFAULT, ...(st.view || {}) } } :
-    st.type === "places" ? { type: "places", marks: [], view: { ...MAP_DEFAULT, ...(st.view || {}) } } : { type: "question", text: "" });
+    st.type === "places" ? { type: "places", marks: [], view: { ...MAP_DEFAULT, ...(st.view || {}) } } :
+    st.type === "match" ? { type: "match", sel: 0, pairs: st.left.map(() => null), points: st.left.map(() => null) } :
+    st.type === "melody" ? { type: "melody", rec: {} } : st.type === "rhythm" ? { type: "rhythm", rec: {} } : { type: "question", text: "" });
+  S.stations.forEach((st, i) => { if (st.type === "match") S.inputs[i].order = S.order[i]; });
 }
 
 function renderStick() {
@@ -1199,6 +1597,9 @@ function answered(st, inp) {
   if (st.type === "image_sequence") return inp.selection.length === st.pick;
   if (st.type === "image_point" || st.type === "geo_point" || st.type === "image_radius") return !!inp.point;
   if (st.type === "places") return inp.marks.length >= st.need;
+  if (st.type === "match") return (st.map ? inp.points : inp.pairs).filter((x) => x != null).length >= st.need;
+  if (st.type === "melody") return ((inp.rec || {}).notes || []).length === st.notes;
+  if (st.type === "rhythm") return ((inp.rec || {}).taps || []).length === st.taps;
   if (st.type === "choice") return st.pick ? inp.selection.length === st.pick : inp.selection.length > 0;
   return inp.text.trim().length > 0;
 }
@@ -1251,6 +1652,13 @@ async function viewRiddle() {
         inp.marks.map((_, i) => h("button", { class: "small", onclick: () => { inp.marks.splice(i, 1); renderStick(); } }, h("span", { class: "place-num", style: `background:${placeColor(i)};width:18px;height:18px;font-size:11px` }, String(i + 1)), " entfernen")),
         inp.marks.length ? h("button", { class: "link small", onclick: () => { inp.marks.length = 0; renderStick(); } }, "alle löschen") : null),
       !st.image ? h("p", { class: "muted small" }, "Die Karte braucht Internet.") : null);
+  } else if (st.type === "match") {
+    body = matchSolver(st, inp);
+  } else if (st.type === "melody" || st.type === "rhythm") {
+    const mel = st.type === "melody";
+    body = h("div", {}, h("h2", {}, st.text || (mel ? "Summe die Melodie" : "Klopfe den Rhythmus")),
+      h("p", {}, mel ? `Summe die Melodie Ton für Ton (${st.notes} Töne). Tonart und Tempo sind egal.` : `Klopfe den Rhythmus (${st.taps} Schläge). Das Tempo ist egal.`),
+      (mel ? melodyRecorder : rhythmRecorder)({ rec: inp.rec, max: mel ? st.notes : st.taps, onChange: () => { nextBtn.disabled = !answered(st, inp) || S.busy; } }));
   } else if (st.type === "geo_point") {
     body = h("div", {}, h("h2", {}, st.text || "Wo ist es?"),
       h("p", { class: "muted small" }, "Suche oder verschiebe die Karte, zoome hinein und klicke den richtigen Ort an. Braucht Internet."),
@@ -1289,7 +1697,10 @@ async function doUnlock() {
     const inputs = S.inputs.slice(from, to).map((i) =>
       i.type === "image_point" ? { type: i.type, x: i.point.x, y: i.point.y } :
       i.type === "geo_point" ? { type: i.type, lat: i.point.lat, lon: i.point.lon } :
-      i.type === "places" ? { type: "places", marks: i.marks } : i);
+      i.type === "places" ? { type: "places", marks: i.marks } :
+      i.type === "match" ? { type: "match", pairs: i.pairs, points: i.points } :
+      i.type === "melody" ? { type: "melody", intervals: intervalsOf(i.rec.notes || []) } :
+      i.type === "rhythm" ? { type: "rhythm", iois: ioisOf(i.rec.taps || []) } : i);
     const r = await invoke("stick_unlock", { level: S.level, inputs });
     S.busy = false;
     if (r.result === "unlocked") { await refreshLevels(); S.fsLevel = S.level; S.phase = "files"; S.cwd = "/"; S.sel.clear(); }
