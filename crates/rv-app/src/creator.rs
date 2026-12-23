@@ -877,7 +877,9 @@ fn copy_launchers<R: Runtime>(target: &Path, app: &AppHandle<R>) -> CmdResult<Ve
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_lowercase();
+                // Das Installationsprogramm (…-setup.exe) ist kein Startprogramm.
                 if name.starts_with("riddle-vault")
+                    && !name.contains("setup")
                     && (name.ends_with(".exe")
                         || name.ends_with(".appimage")
                         || name.ends_with(".html"))
@@ -1400,7 +1402,11 @@ pub fn create_stick_blocking<R: Runtime>(
     if let Some((path, secret)) = second {
         std::fs::write(path, secret).map_err(|e| format!("Zweiter Stick: {e}"))?;
     }
-    std::fs::write(target.join("LIESMICH.txt"), readme_text(&intro.title)).map_err(err)?;
+    std::fs::write(
+        target.join("LIESMICH.txt"),
+        readme_text(&intro.title, &launchers),
+    )
+    .map_err(err)?;
     emit(app, "Fertig", 1.0);
     Ok(CreateResult {
         recovery_code: code.to_display(),
@@ -1408,12 +1414,26 @@ pub fn create_stick_blocking<R: Runtime>(
     })
 }
 
-fn readme_text(title: &str) -> String {
+/// Nennt nur die Startprogramme, die wirklich auf dem Stick liegen.
+fn readme_text(title: &str, launchers: &[String]) -> String {
+    let start: String = launchers
+        .iter()
+        .filter_map(|l| match l.as_str() {
+            "Start.exe" => Some("Windows: Start.exe doppelt anklicken.\r\n"),
+            "Start.html" => {
+                Some("Ohne Installation: Start.html im Browser (Edge/Chrome) öffnen.\r\n")
+            }
+            "Start-Linux.AppImage" => {
+                Some("Linux:   Start-Linux.AppImage ausführen (ggf. vorher ausführbar machen).\r\n")
+            }
+            "Start-Linux" => {
+                Some("Linux:   Start-Linux ausführen (ggf. vorher ausführbar machen).\r\n")
+            }
+            _ => None,
+        })
+        .collect();
     format!(
-        "{title}\r\n\r\nDieser Stick ist mit riddle-vault verschlüsselt.\r\n\r\n\
-         Windows: Start.exe doppelt anklicken.\r\n\
-         Ohne Installation: Start.html im Browser (Edge/Chrome) öffnen.\r\n\
-         Linux:   Start-Linux.AppImage ausführen (ggf. vorher ausführbar machen).\r\n\r\n\
+        "{title}\r\n\r\nDieser Stick ist mit riddle-vault verschlüsselt.\r\n\r\n{start}\r\n\
          Ordner cache/ und assets/ (evtl. versteckt) bitte nicht verändern.\r\n"
     )
 }
