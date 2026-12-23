@@ -46,8 +46,62 @@ Unter Windows startet nichts automatisch, `Start.exe` muss einmal doppelt angekl
 | Bildauswahl | z. B. 6 aus 24 eigenen Bildern in Reihenfolge anklicken | ~27 Bit |
 | Bildpunkt | Eine Stelle in einem Foto antippen (Raster mit Toleranz) | ~10 Bit |
 | Frage | In normalen Worten antworten | ~10–25 Bit gegen Fremde, weniger gegen Bekannte |
+| Auswahlfrage | 2–12 Antworten vorgegeben, die richtigen anklicken (Anzahl optional verborgen) | 8 aus 12, 3 richtig: ~8 Bit; verborgen: ~12 Bit; 1 aus 4: nur 2 Bit |
+| Ortsrätsel | 1–8 Orte auf Kartenbild (offline) oder Online-Karte, je eigener Radius, k von n müssen stimmen | je Ort wie unten; k von n ≈ Summe der k schwächsten Orte minus Prüfwerte |
+| Zuordnen | 2–8 Bilder/Wörter den Zielen zuordnen (mit Ablenkern) oder auf ein Kartenbild setzen; k von n Paaren | 4 Paare, 8 Ziele: ~12 Bit |
+| Melodie singen (seit 2026-12-22 nicht mehr neu anlegbar, alte Sticks lösbar) | 12–24 Töne am Stück gesungen oder als MIDI-Datei (alte Sticks ab 8); die App teilt die Aufnahme selbst in Töne und speichert nur den groben Verlauf (5 Stufen), nie die Stimme; Tonart/Tempo egal | schwach, ~11 Bit bei 12 Tönen |
+| Rhythmus klopfen | 8–24 Schläge; nur Abstände (kurz/doppelt/lang), Tempo egal | sehr schwach |
+
+Ortsrätsel: Das Stationsgeheimnis wird per Shamir (GF(256)) in n Anteile geteilt, k reichen. Jeder Anteil ist mit dem
+Rasterfeld seines Orts verschlüsselt (Argon2 8 MiB je Feld, 3-Bit-Prüfwert je Ort, 8-Bit-Prüfwert der Station).
+Beim Lösen werden Markierungen ohne Zuordnung gesetzt.
+
+Einzelner Ort (ältere Sticks): Gespeichert wird nur ein Rasterfeld (Web-Mercator, Feldgröße = Radius) als Schlüsselmaterial, nie die
+Koordinate. Beim Lösen werden die Felder im Umkreis eines Radius um den Klick probiert: Ein Klick bis zum Radius neben
+dem Ziel zählt immer, bis etwa zum doppelten Radius manchmal. Die Online-Karte braucht Internet (Kacheln von OSM Deutschland,
+OpenTopoMap, OSM France oder OpenStreetMap ohne Schlüssel, Suche über Photon/Nominatim); der Anbieter sieht den angezeigten Ausschnitt, nicht den Klick.
+Offline-Variante: eigenes Kartenbild (Screenshot), Ort anklicken, Radius in Prozent der Bildbreite; das Bild liegt
+verschlüsselt auf dem Stick, gleiche Rasterlogik wie online. what3words wurde verworfen: geschlossener Dienst, braucht einen Online-Schlüssel.
 
 Empfehlung: mindestens 6 bis 8 Stationen, davon 2 mit Bildern. Beim Erstellen zeigt eine Stärkeanzeige, wie stark das Rätsel ist, und warnt bei zu schwachen Kombinationen.
+
+Zuordnen nutzt dasselbe Anteils-Verfahren wie das Ortsrätsel (ein Anteil je Paar). Summen und Klopfen speichern
+nur grobe Stufen; Werte nahe einer Stufengrenze werden beim Lösen auch als Nachbarstufe probiert (höchstens 4 Stellen).
+
+## Verborgene Ebenen und Scheintresor
+
+- Jeder neue Stick hat 6 gleich aussehende Tresor-Ordner in zufälliger Zuordnung, mit einem gemeinsamen Datenordner.
+  Höchstens 5 Ebenen, ein Platz für den Scheintresor, der Rest ist Zufall. `index.bin` ist auf 32-KiB-Stufen aufgefüllt.
+- Alle Stationen werden am Stück abgefragt. Je Stationsanfang wird ein Schlüssel abgeleitet (Argon2id, 1 Durchlauf)
+  und an allen Plätzen probiert; die Dauer ist unabhängig davon, was aufgeht.
+- Der Scheintresor entspricht dem Stationsanfang der Länge 0. Sein Dokument liegt in einer AES-256-ZIP; das Passwort
+  steht nirgends auf dem Stick.
+- Versuchslimit: zählt unsichtbar; danach öffnet nur noch der Scheintresor. Der Notfall-Code öffnet alles.
+- Grenzen: Wer zweimal Unsinn eingibt, landet zweimal im selben Tresor, und das Programm ist öffentlich. Der belegte
+  Speicherplatz und Änderungszeiten der Dateien sind sichtbar. Ältere Sticks öffnen sich wie bisher.
+
+## Kann-Stationen (`rv-riddle/src/hidden.rs`)
+
+- Jede Station ist Pflicht oder Kann (höchstens 6 Kann-Stationen, höchstens 2 davon dürfen falsch sein).
+- Welche Stationen Kann sind, steht nicht in den Stick-Daten: Je erlaubter Stationsauswahl gibt es einen Eintrag (Ebenen-Schlüssel XOR Argon2 aus den Antworten), auf 128 Einträge mit Zufall aufgefüllt. Sichtbar ist nur, dass es Kann-Stationen gibt und wie viele falsch sein dürfen.
+- Beim Öffnen werden Auswahlen mit 0, 1 und 2 ausgelassenen Stationen probiert; deshalb hat Argon2 hier halben Speicher (etwa 1 Bit weniger je Versuch).
+- Beim Lösen sehen alle Stationen gleich aus und müssen beantwortet werden.
+- Stärkeanzeige: Pflicht-Stationen zählen voll, von den Kann-Stationen nur die schwächsten nötigen, abzüglich log2 der Auswahlmöglichkeiten.
+- Jede Ebene muss mindestens eine richtige Antwort mehr verlangen als die darunter.
+
+## Zu zweit öffnen (abschaltbar, `rv-riddle/src/gate.rs`)
+
+- Jede Station gehört Person 1 oder 2; jede braucht in der ersten Ebene eine Pflicht-Station. Die Zuordnung steht verschlüsselt im Manifest.
+- Ein Stick: beide lösen nacheinander. Zwei Sticks: zusätzlich liegt auf dem zweiten eine 32-Byte-Schlüsseldatei, die in den Rätsel-Schlüssel einfließt.
+- Der Notfall-Code öffnet allein.
+
+## Auffüllen, Rauschen, Auffrischen (abschaltbar, `rv-core/src/pool.rs`)
+- Der Datenordner besteht nur aus gleich großen Blöcken (4 MiB Nutzdaten), Anzahl = gewählte Gesamtgröße. Belegte Blöcke und Füllmaterial sehen gleich aus.
+- Jeder Block hat eine äußere Verschlüsselung mit einem Schlüssel aus dem Start-Passwort und eine innere mit dem Dateischlüssel. `index.bin` bekommt dieselbe äußere Schicht.
+- Jede Ebene und der Scheintresor bekommen beim Erstellen ein festes, zufällig verteiltes Kontingent (verschlüsselt im Index), damit keiner die Daten eines anderen überschreibt.
+- Rauschen (beim Sperren): einige zufällige Blöcke neu schreiben. Auffrischen (Knopf, abbrechbar): alle. Nur eigene freie Blöcke bekommen neuen Inhalt, alle anderen nur eine neue äußere Schicht.
+- `intro/notfall.bin`: Pool-Schlüssel, verschlüsselt mit dem Notfall-Code (Öffnen ohne Start-Passwort).
+- Grenzen: Wer das Start-Passwort kennt und zwei Kopien vergleicht, erkennt geänderte innere Blöcke. Die Browser-Version kann Änderungszeiten der Dateien nicht vereinheitlichen (die Desktop-App tut es). Wer nur sperrt, indem er den Stick abzieht, bekommt kein Rauschen.
 
 ## „Sprachverständnis“ bei Fragen
 1. Beim Erstellen legt der Besitzer pro Frage einen oder mehrere **Kernbegriffe** fest. Die App schlägt aus einem Offline-Thesaurus (OpenThesaurus) Synonyme vor, der Besitzer bestätigt.
@@ -66,3 +120,6 @@ Eine freie KI-Bewertung („klingt richtig“) gibt es bewusst nicht, weil die A
 - **Versuchslimit** (optional, für das ganze Rätsel, nie pro Frage): Zähler in `vault/attempts.json`. Ein Versuch zählt, bevor die harte Prüfung startet. Sind alle verbraucht, ist das Rätsel gesperrt, bis der Notfall-Code eingegeben wird; danach zählen die Versuche neu. Wirkt nur gegen Gelegenheits-Rater, eine vorher angelegte Kopie umgeht es.
 - **Ebenen** (optional, Stand 2026-12-10): Die Stationen werden der Reihe nach in Ebenen aufgeteilt. Jede Ebene ist ein eigener Tresor (`vault/`, `vault-2/`, …) mit eigenem Hauptschlüssel. Der Rätsel-Slot von Ebene k ist mit der Kombination der Stationsgeheimnisse **aller** Stationen bis zum Ende von Ebene k verschlossen. Wer Ebene 1 gelöst hat, kennt deren Stationsgeheimnisse und muss für Ebene 2 nur noch deren Stationen eingeben. Eine höhere Ebene öffnet alle darunter mit. Der Notfall-Code öffnet alle Ebenen (gleicher Code in jedem Header). Versuchslimit gilt für den ganzen Stick (Zähler in `vault/`).
   Folge für die Sicherheit: Wer Ebene 1 kennt, muss für Ebene k nur deren eigene Stationen knacken. Die Stärkeanzeige zeigt deshalb je Ebene nur deren eigene Stationen; Ebene 1 ist für sich allein so stark wie ihre Stationen.
+- **Start-Passwort und verschlüsselte Rätsel-Inhalte** (Stand 2026-12-21, auf Andres Wunsch; ersetzt „kein Passwort“): Beim Start fragt der Stick immer zuerst ein Passwort ab, es darf leer sein. Aus dem Passwort entsteht per Argon2id der Tor-Schlüssel (`gate` in den Rätseldaten: Salt + Parameter; leeres Passwort mit leichten Parametern). Damit verschlüsselt (XChaCha20-Poly1305, Blockformat wie im Tresor, Dateiname als AAD): Rätselbilder `assets/*.bin`, Intro-Video `intro/*.bin`, Manifest `intro/intro.bin` mit Intro-Text, Fragetexten und Hinweisen. Öffentlich bleibt nur der Titel (`intro/intro.json`, `sealed: true`). Der Tor-Schlüssel fließt zusätzlich in den Rätsel-Slot ein (`rv/riddle-combine/v2`): Wer alle Antworten kennt, braucht trotzdem das Passwort. Der Notfall-Code öffnet ohne Passwort. Grenze: Bei leerem Passwort sieht jeder, der das Startprogramm öffnet, Bilder und Fragen; auf dem Stick sind sie trotzdem nicht als Dateien lesbar. Alte Sticks ohne `gate` funktionieren unverändert.
+- **Mehr Schlüsselwörter** (Stand 2026-12-21): Antworten mit bis zu 8 Schlüsselwörtern. Ab 4 Wörtern stehen die Wortanzahlen der Antworten (`sizes`) in der Station, damit beim Entsperren nur Wortgruppen dieser Größe probiert werden. Mehr als 160 Kandidaten je Station → „Antwort kürzer fassen“. Stärke: ab dem 4. Wort zählt jedes nur noch 40 %; die Oberfläche markiert ab 4 Wörtern „schwerer zu treffen“, ab 6 „riskant“.
+- **Bild-Stationen**: 2 bis 25 Bilder, frei wählbar; je Station zeigt eine kleine Anzeige die Stärke der Station allein.

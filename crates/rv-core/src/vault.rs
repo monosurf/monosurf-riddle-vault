@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 pub const INDEX_FILE: &str = "index.bin";
 pub const DATA_DIR: &str = "data";
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+/// `index.bin` wird auf Vielfache davon aufgefüllt, damit die Größe nicht verrät,
+/// wie viel in einem Tresor liegt.
+const INDEX_BUCKET: usize = 32 * 1024;
 const BLOB_MAGIC: &[u8; 4] = b"RVB1";
 const PREFIX_LEN: usize = 19;
 const BLOB_HEADER_LEN: usize = 4 + PREFIX_LEN + 4;
@@ -42,17 +45,63 @@ pub struct Entry {
     /// Blob-ID (nur Dateien)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<String>,
+    /// Belegte Blöcke (nur aufgefüllte Sticks)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<Vec<u32>>,
+}
+
+/// Kontingent eines Bereichs auf einem aufgefüllten Stick.
+#[derive(Debug, Serialize, Deserialize)]
+struct Quota {
+    /// Blöcke auf dem ganzen Stick
+    total: u32,
+    /// Bitfeld der eigenen Blöcke als Hex: immer gleich lang, egal wie groß das Kontingent ist.
+    own: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Index {
     /// Normalisierte Pfade (`/a/b.txt`) → Eintrag. Die Wurzel `/` ist implizit.
     entries: BTreeMap<String, Entry>,
+    /// Verborgene Ebenen: 0 = Scheintresor, 1.. = Ebene (verschlüsselt mit dem Index).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rank: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool: Option<Quota>,
+}
+
+/// Eine Datei auf einem aufgefüllten Stick: beim Schreiben die freien Blöcke, beim Lesen
+/// die belegten.
+pub struct PoolFile {
+    id: String,
+    key: SecretKey,
+    pub slots: Vec<u32>,
+}
+
+impl PoolFile {
+    /// Verschlüsselt Block `i` der Datei. Ergebnis: (Blocknummer, Dateiinhalt).
+    pub fn seal(&self, pool: &SecretKey, i: usize, pt: &[u8]) -> Result<(u32, Vec<u8>)> {
+        let n = *self.slots.get(i).ok_or(Error::NoSpace)?;
+        Ok((n, crate::pool::seal_block(pool, n, &self.key, i, pt)?))
+    }
+
+    /// Entschlüsselt Block `i`; `size` = Größe der ganzen Datei.
+    pub fn open(&self, pool: &SecretKey, i: usize, data: &[u8], size: u64) -> Result<Vec<u8>> {
+        let n = *self.slots.get(i).ok_or(Error::Decrypt)?;
+        let len = size
+            .saturating_sub((i * crate::pool::BLOCK) as u64)
+            .min(crate::pool::BLOCK as u64) as usize;
+        crate::pool::open_block(pool, n, &self.key, i, data, len)
+    }
 }
 
 pub struct Vault {
     dir: PathBuf,
+    /// Ordner der Blobs; bei verborgenen Ebenen teilen sich alle Tresore einen.
+    data: PathBuf,
     core: VaultCore,
+    /// Gesetzt bei aufgefüllten Sticks.
+    pool: Option<SecretKey>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -146,6 +195,120 @@ impl VaultCore {
         self.header = h;
     }
 
+    pub fn rank(&self) -> Option<u8> {
+        self.index.rank
+    }
+
+    pub fn set_rank(&mut self, rank: Option<u8>) {
+        self.index.rank = rank;
+    }
+
+    /// Legt das Kontingent fest. `own` leer = kein eigener Block (unbenutzter Platz).
+    pub fn set_quota(&mut self, total: u32, own: &[u32]) {
+        let mut bits = vec![0u8; (total as usize).div_ceil(8)];
+        for &n in own.iter().filter(|&&n| n < total) {
+            bits[n as usize / 8] |= 1 << (n % 8);
+        }
+        self.index.pool = Some(Quota {
+            total,
+            own: hex::encode(bits),
+        });
+    }
+
+    /// Anzahl aller Blöcke, falls der Stick aufgefüllt ist.
+    pub fn pool_total(&self) -> Option<u32> {
+        self.index.pool.as_ref().map(|q| q.total)
+    }
+
+    /// Eigene Blöcke, die keine Datei belegt.
+    pub fn free_slots(&self) -> Vec<u32> {
+        let Some(q) = &self.index.pool else {
+            return Vec::new();
+        };
+        let bits = hex::decode(&q.own).unwrap_or_default();
+        let used: std::collections::HashSet<u32> = self
+            .index
+            .entries
+            .values()
+            .filter_map(|e| e.slots.as_ref())
+            .flatten()
+            .copied()
+            .collect();
+        (0..q.total)
+            .filter(|&n| {
+                bits.get(n as usize / 8)
+                    .is_some_and(|b| b & (1 << (n % 8)) != 0)
+                    && !used.contains(&n)
+            })
+            .collect()
+    }
+
+    fn check_target(&self, p: &str) -> Result<()> {
+        if p == "/" {
+            return Err(Error::InvalidPath(p.into()));
+        }
+        self.ensure_parent_dir(p)?;
+        if self
+            .index
+            .entries
+            .get(p)
+            .is_some_and(|e| e.kind == EntryKind::Dir)
+        {
+            return Err(Error::AlreadyExists(p.into()));
+        }
+        Ok(())
+    }
+
+    /// Beginnt eine Datei auf einem aufgefüllten Stick. Danach mit [`PoolFile::seal`] Blöcke
+    /// schreiben und mit [`VaultCore::pool_commit`] eintragen.
+    pub fn pool_begin(&self, path: &str) -> Result<PoolFile> {
+        self.check_target(&normalize(path)?)?;
+        let id = hex::encode(random_array::<16>());
+        Ok(PoolFile {
+            key: self.blob_key(&id),
+            slots: self.free_slots(),
+            id,
+        })
+    }
+
+    pub fn pool_commit(&mut self, path: &str, file: PoolFile, size: u64) -> Result<()> {
+        let p = normalize(path)?;
+        self.check_target(&p)?;
+        let mut slots = file.slots;
+        let n = crate::pool::blocks_for(size) as usize;
+        if n > slots.len() {
+            return Err(Error::NoSpace);
+        }
+        slots.truncate(n);
+        self.index.entries.insert(
+            p,
+            Entry {
+                kind: EntryKind::File,
+                size,
+                modified: now(),
+                blob: Some(file.id),
+                slots: Some(slots),
+            },
+        );
+        Ok(())
+    }
+
+    /// Zum Lesen: Blöcke und Größe einer Datei.
+    pub fn pool_open(&self, path: &str) -> Result<(PoolFile, u64)> {
+        let e = self.stat(path)?;
+        match (e.kind, e.blob, e.slots) {
+            (EntryKind::File, Some(id), Some(slots)) => Ok((
+                PoolFile {
+                    key: self.blob_key(&id),
+                    slots,
+                    id,
+                },
+                e.size,
+            )),
+            _ => Err(Error::InvalidPath(path.into())),
+        }
+    }
+
     pub fn master(&self) -> &SecretKey {
         &self.master
     }
@@ -156,7 +319,9 @@ impl VaultCore {
 
     /// Verschlüsselter Index, so wie er in `index.bin` steht.
     pub fn index_bin(&self) -> Result<Vec<u8>> {
-        let pt = serde_json::to_vec(&self.index)?;
+        let mut pt = serde_json::to_vec(&self.index)?;
+        // Leerzeichen am Ende ignoriert der JSON-Leser.
+        pt.resize(pt.len().div_ceil(INDEX_BUCKET) * INDEX_BUCKET, b' ');
         Ok(seal(&self.index_key(), &pt, &self.header.vault_id))
     }
 
@@ -168,6 +333,7 @@ impl VaultCore {
                 size: 0,
                 modified: 0,
                 blob: None,
+                slots: None,
             });
         }
         self.index
@@ -246,6 +412,7 @@ impl VaultCore {
                             size: 0,
                             modified: now(),
                             blob: None,
+                            slots: None,
                         },
                     );
                     changed = true;
@@ -306,6 +473,7 @@ impl VaultCore {
                 size,
                 modified: now(),
                 blob: Some(blob.id.clone()),
+                slots: None,
             },
         );
         Ok(old)
@@ -346,8 +514,11 @@ impl VaultCore {
             .collect();
         let mut blobs = Vec::new();
         for k in doomed {
-            if let Some(b) = self.index.entries.remove(&k).and_then(|e| e.blob) {
-                blobs.push(b);
+            // Auf aufgefüllten Sticks werden nur die Blöcke frei, keine Datei gelöscht.
+            if let Some(e) = self.index.entries.remove(&k) {
+                if let (Some(b), None) = (e.blob, e.slots) {
+                    blobs.push(b);
+                }
             }
         }
         Ok(blobs)
@@ -395,6 +566,22 @@ pub struct BlobSealer {
 }
 
 impl BlobSealer {
+    /// Blob mit eigenem Schlüssel (außerhalb eines Tresors, z. B. für Rätselbilder).
+    /// `id` geht als AAD ein: Ein Blob lässt sich nicht unter anderem Namen unterschieben.
+    pub fn with_key(key: SecretKey, id: &str) -> BlobSealer {
+        BlobSealer {
+            key,
+            id: id.to_string(),
+            prefix: random_array(),
+            counter: 0,
+            done: false,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -442,6 +629,16 @@ pub struct BlobOpener {
 impl BlobOpener {
     pub const HEADER_LEN: usize = BLOB_HEADER_LEN;
 
+    /// Gegenstück zu [`BlobSealer::with_key`].
+    pub fn with_key(key: SecretKey, id: &str) -> BlobOpener {
+        BlobOpener {
+            key,
+            id: id.to_string(),
+            prefix: None,
+            chunk: 0,
+        }
+    }
+
     /// Liest den Blob-Kopf. Gibt die Länge eines vollen verschlüsselten Blocks zurück.
     pub fn read_header(&mut self, hdr: &[u8]) -> Result<usize> {
         if hdr.len() != BLOB_HEADER_LEN {
@@ -478,11 +675,35 @@ impl Vault {
         if dir.join(crate::header::HEADER_FILE).exists() {
             return Err(Error::AlreadyExists(dir.display().to_string()));
         }
-        fs::create_dir_all(dir.join(DATA_DIR))?;
+        let data = dir.join(DATA_DIR);
+        Vault::create_at(dir, data, core)
+    }
+
+    /// Wie [`Vault::create`], Blobs in einem gemeinsamen Ordner (verborgene Ebenen).
+    pub fn create_shared(
+        dir: &Path,
+        data: &Path,
+        header: Header,
+        master: SecretKey,
+        rank: Option<u8>,
+    ) -> Result<Vault> {
+        let mut core = VaultCore::new(header, master)?;
+        core.set_rank(rank);
+        if dir.join(crate::header::HEADER_FILE).exists() {
+            return Err(Error::AlreadyExists(dir.display().to_string()));
+        }
+        Vault::create_at(dir, data.to_path_buf(), core)
+    }
+
+    fn create_at(dir: &Path, data: PathBuf, core: VaultCore) -> Result<Vault> {
+        fs::create_dir_all(dir)?;
+        fs::create_dir_all(&data)?;
         core.header().save(dir)?;
         let v = Vault {
             dir: dir.to_path_buf(),
+            data,
             core,
+            pool: None,
         };
         v.save_index()?;
         Ok(v)
@@ -499,11 +720,60 @@ impl Vault {
 
     /// Öffnet einen Tresor mit bereits entschlüsseltem Master-Key.
     pub fn open(dir: &Path, header: Header, master: SecretKey) -> Result<Vault> {
-        let data = fs::read(dir.join(INDEX_FILE))?;
+        Vault::open_shared(dir, &dir.join(DATA_DIR), header, master)
+    }
+
+    /// Wie [`Vault::open`] mit gemeinsamem Blob-Ordner.
+    pub fn open_shared(
+        dir: &Path,
+        data: &Path,
+        header: Header,
+        master: SecretKey,
+    ) -> Result<Vault> {
+        Vault::open_pooled(dir, data, header, master, None)
+    }
+
+    /// Wie [`Vault::open_shared`]; `pool` = Pool-Schlüssel eines aufgefüllten Sticks.
+    pub fn open_pooled(
+        dir: &Path,
+        data: &Path,
+        header: Header,
+        master: SecretKey,
+        pool: Option<SecretKey>,
+    ) -> Result<Vault> {
+        let mut index = fs::read(dir.join(INDEX_FILE))?;
+        if let Some(k) = &pool {
+            index = crate::pool::unwrap_index(k, &index)?;
+        }
         Ok(Vault {
             dir: dir.to_path_buf(),
-            core: VaultCore::open(header, master, &data)?,
+            data: data.to_path_buf(),
+            core: VaultCore::open(header, master, &index)?,
+            pool,
         })
+    }
+
+    /// Macht aus einem neuen Tresor einen Bereich eines aufgefüllten Sticks.
+    pub fn make_pooled(&mut self, pool: SecretKey, total: u32, own: &[u32]) -> Result<()> {
+        self.core.set_quota(total, own);
+        self.pool = Some(pool);
+        self.save_index()
+    }
+
+    /// Eigene Blöcke ohne Inhalt (aufgefüllte Sticks).
+    pub fn free_slots(&self) -> Vec<u32> {
+        self.core.free_slots()
+    }
+
+    /// Freier Platz im Kontingent in Byte (`None` = Stick nicht aufgefüllt).
+    pub fn free_bytes(&self) -> Option<u64> {
+        self.core
+            .pool_total()
+            .map(|_| self.core.free_slots().len() as u64 * crate::pool::BLOCK as u64)
+    }
+
+    pub fn rank(&self) -> Option<u8> {
+        self.core.rank()
     }
 
     pub fn open_with_recovery(dir: &Path, code: &RecoveryCode) -> Result<Vault> {
@@ -529,7 +799,15 @@ impl Vault {
     }
 
     fn save_index(&self) -> Result<()> {
-        atomic_write(&self.dir.join(INDEX_FILE), &self.core.index_bin()?)
+        let path = self.dir.join(INDEX_FILE);
+        match &self.pool {
+            None => atomic_write(&path, &self.core.index_bin()?),
+            Some(k) => {
+                atomic_write(&path, &crate::pool::wrap_index(k, &self.core.index_bin()?))?;
+                fix_mtime(&path);
+                Ok(())
+            }
+        }
     }
 
     // ---------- Abfragen ----------
@@ -563,7 +841,7 @@ impl Vault {
     }
 
     fn blob_path(&self, id: &str) -> PathBuf {
-        self.dir.join(DATA_DIR).join(id)
+        self.data.join(id)
     }
 
     /// Schreibt Daten aus `reader` als Datei `path`. Eine vorhandene Datei wird ersetzt.
@@ -574,6 +852,9 @@ impl Vault {
         reader: &mut dyn Read,
         progress: &mut dyn FnMut(u64),
     ) -> Result<()> {
+        if let Some(pool) = self.pool.clone() {
+            return self.write_pooled(&pool, path, reader, progress);
+        }
         let mut sealer = self.core.begin_file(path)?;
         let final_path = self.blob_path(sealer.id());
         let tmp_path = final_path.with_extension("tmp");
@@ -619,6 +900,34 @@ impl Vault {
             let _ = fs::remove_file(self.blob_path(&old));
         }
         Ok(())
+    }
+
+    fn write_pooled(
+        &mut self,
+        pool: &SecretKey,
+        path: &str,
+        reader: &mut dyn Read,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        // Eine ersetzte Datei gibt ihre Blöcke erst nach dem Eintragen frei.
+        let file = self.core.pool_begin(path)?;
+        let mut buf = vec![0u8; crate::pool::BLOCK];
+        let mut total = 0u64;
+        for i in 0.. {
+            let len = read_full(reader, &mut buf)?;
+            if len == 0 {
+                break;
+            }
+            let (n, data) = file.seal(pool, i, &buf[..len])?;
+            write_slot(&self.data.join(crate::pool::slot_name(pool, n)), &data)?;
+            total += len as u64;
+            progress(total);
+            if len < buf.len() {
+                break;
+            }
+        }
+        self.core.pool_commit(path, file, total)?;
+        self.save_index()
     }
 
     pub fn write_bytes(&mut self, path: &str, data: &[u8]) -> Result<()> {
@@ -683,6 +992,21 @@ impl Vault {
         writer: &mut dyn Write,
         progress: &mut dyn FnMut(u64),
     ) -> Result<u64> {
+        if let Some(pool) = &self.pool {
+            let (file, size) = self.core.pool_open(path)?;
+            let mut total = 0u64;
+            for (i, &n) in file.slots.iter().enumerate() {
+                let data = fs::read(self.data.join(crate::pool::slot_name(pool, n)))?;
+                let pt = file.open(pool, i, &data, size)?;
+                writer.write_all(&pt)?;
+                total += pt.len() as u64;
+                progress(total);
+            }
+            if total != size {
+                return Err(Error::Decrypt);
+            }
+            return Ok(total);
+        }
         let (id, size, mut opener) = self.core.open_file(path)?;
         let mut f = std::io::BufReader::new(File::open(self.blob_path(&id))?);
         let mut hdr = [0u8; BLOB_HEADER_LEN];
@@ -781,9 +1105,13 @@ impl Vault {
 
     /// Entfernt Blobs, die im Index nicht (mehr) vorkommen, z. B. nach Abbruch.
     pub fn collect_garbage(&self) -> Result<usize> {
+        // Gemeinsamer Ordner: unbekannte Blobs gehören anderen Tresoren, nie anfassen.
+        if self.data != self.dir.join(DATA_DIR) {
+            return Ok(0);
+        }
         let live: std::collections::HashSet<String> = self.core.live_blobs().into_iter().collect();
         let mut removed = 0;
-        for entry in fs::read_dir(self.dir.join(DATA_DIR))? {
+        for entry in fs::read_dir(&self.data)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             if !live.contains(&name) {
@@ -793,6 +1121,22 @@ impl Vault {
         }
         Ok(removed)
     }
+}
+
+/// Setzt die Änderungszeit auf einen festen Wert, damit sie nichts über die Nutzung verrät.
+/// Nicht jedes Dateisystem erlaubt das; dann bleibt die echte Zeit stehen.
+pub fn fix_mtime(path: &Path) {
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(t);
+    }
+}
+
+/// Schreibt einen Block eines aufgefüllten Sticks.
+pub fn write_slot(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write(path, data)?;
+    fix_mtime(path);
+    Ok(())
 }
 
 fn id_aad(id: &str) -> Vec<u8> {

@@ -280,6 +280,7 @@ pub fn canonical(word: &str) -> String {
 
 /// Kanonische Form eines Begriffs aus mehreren Wörtern ("Max Mustermann"):
 /// Füllwörter weg, Stämme sortiert, mit Leerzeichen verbunden.
+/// Besteht der Begriff nur aus Füllwörtern ("ja", "ich"), zählen diese.
 pub fn canonical_phrase(phrase: &str) -> String {
     let mut parts: Vec<String> = content_words(phrase);
     parts.sort();
@@ -288,11 +289,22 @@ pub fn canonical_phrase(phrase: &str) -> String {
 }
 
 /// Inhaltswörter eines Satzes in kanonischer Form, Reihenfolge wie im Satz, ohne Duplikate.
+/// Enthält der Text nur Füllwörter (z. B. „ja“, „nein“, „ich“), werden diese genommen –
+/// sonst könnte eine solche Antwort nie passen.
 pub fn content_words(text: &str) -> Vec<String> {
+    let w = content_words_filtered(text, true);
+    if w.is_empty() {
+        content_words_filtered(text, false)
+    } else {
+        w
+    }
+}
+
+fn content_words_filtered(text: &str, skip_stopwords: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for t in tokenize(text) {
         let f = fold(&t);
-        if is_stopword(&f) {
+        if skip_stopwords && is_stopword(&f) {
             continue;
         }
         let c = canonical(&t);
@@ -305,11 +317,41 @@ pub fn content_words(text: &str) -> Vec<String> {
 }
 
 /// Inhaltswörter in ihrer ursprünglichen Schreibweise (für die Anzeige als Chips).
+/// Wie bei [`content_words`]: nur Füllwörter → die Füllwörter.
 pub fn content_tokens(text: &str) -> Vec<String> {
+    let w = content_tokens_filtered(text, true);
+    if w.is_empty() {
+        content_tokens_filtered(text, false)
+    } else {
+        w
+    }
+}
+
+/// Inhaltswörter genau wie geschrieben (Groß-/Kleinschreibung zählt), ohne Duplikate.
+/// Für Fragen mit „Groß-/Kleinschreibung beachten“.
+pub fn case_words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in content_tokens(text) {
+        let t: String = t.nfc().collect();
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Schlüssel-Form für Groß-/Kleinschreibung: Wörter wie geschrieben, sortiert.
+pub fn case_phrase(phrase: &str) -> String {
+    let mut parts = case_words(phrase);
+    parts.sort();
+    parts.join(" ")
+}
+
+fn content_tokens_filtered(text: &str, skip_stopwords: bool) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for t in tokenize(text) {
-        if is_stopword(&fold(&t)) {
+        if skip_stopwords && is_stopword(&fold(&t)) {
             continue;
         }
         let c = canonical(&t);

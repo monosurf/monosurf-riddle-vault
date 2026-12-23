@@ -19,7 +19,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: asset: http://asset.localhost; media-src 'self' asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'",
+      "csp": "default-src 'self'; img-src 'self' data: asset: http://asset.localhost https://tile.openstreetmap.de https://*.tile.opentopomap.org https://*.tile.openstreetmap.fr https://tile.openstreetmap.org; connect-src 'self' ipc: http://ipc.localhost https://photon.komoot.io https://nominatim.openstreetmap.org; media-src 'self' asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'",
       "assetProtocol": {
         "enable": true,
         "scope": []

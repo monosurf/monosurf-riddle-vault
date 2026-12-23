@@ -16,7 +16,11 @@ const LEGACY_VAULT_DIR: &str = "vault";
 
 /// Name des Basis-Tresors auf diesem Stick (alt oder neu).
 pub fn vault_name(root: &Path) -> &'static str {
-    if root.join(LEGACY_VAULT_DIR).join(rv_core::header::HEADER_FILE).is_file() {
+    if root
+        .join(LEGACY_VAULT_DIR)
+        .join(rv_core::header::HEADER_FILE)
+        .is_file()
+    {
         LEGACY_VAULT_DIR
     } else {
         VAULT_DIR
@@ -69,6 +73,9 @@ pub struct IntroConfig {
     /// Dateiname im Ordner `intro/`
     #[serde(default)]
     pub video: Option<String>,
+    /// Neue Sticks: Text, Video, Fragen und Bilder liegen verschlüsselt (Start-Passwort).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
 }
 
 /// Liest ein Bild, verkleinert es und gibt es als JPEG-Data-URL zurück.
@@ -90,9 +97,9 @@ pub fn image_data_url(path: &Path, max: u32) -> CmdResult<String> {
     ))
 }
 
-/// Speichert ein Bild neu als JPEG (max. 1600 px). Dabei gehen alle Metadaten
-/// (EXIF, GPS-Ort, Kamera) verloren – gewollt, denn die Rätselbilder liegen unverschlüsselt.
-pub fn reencode_image(src: &Path, dest: &Path) -> CmdResult<()> {
+/// Kodiert ein Bild neu als JPEG (max. 1600 px). Dabei gehen alle Metadaten
+/// (EXIF, GPS-Ort, Kamera) verloren – gewollt.
+pub fn reencode_image_bytes(src: &Path) -> CmdResult<Vec<u8>> {
     let img = image::open(src)
         .map_err(|e| format!("Bild {} kann nicht gelesen werden: {e}", src.display()))?;
     let img = if img.width() > 1600 || img.height() > 1600 {
@@ -100,11 +107,15 @@ pub fn reencode_image(src: &Path, dest: &Path) -> CmdResult<()> {
     } else {
         img
     };
-    let file = std::fs::File::create(dest).map_err(err)?;
-    let mut w = std::io::BufWriter::new(file);
-    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, 88);
+    let mut buf = Vec::new();
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 88);
     img.to_rgb8().write_with_encoder(enc).map_err(err)?;
-    Ok(())
+    Ok(buf)
+}
+
+/// JPEG-Bytes als Data-URL.
+pub fn jpeg_data_url(bytes: &[u8]) -> String {
+    format!("data:image/jpeg;base64,{}", B64.encode(bytes))
 }
 
 /// Ordner, in dem die laufende Programmdatei liegt (bei AppImage: Ordner der AppImage-Datei).
@@ -130,4 +141,11 @@ pub fn level_dir(root: &Path, level: usize) -> PathBuf {
 
 pub fn is_stick_root(dir: &Path) -> bool {
     vault_base(dir).join(rv_core::header::HEADER_FILE).is_file()
+}
+
+/// Abbruch-Wunsch für lange Aufgaben (Auffüllen, Auffrischen).
+pub static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn cancelled() -> bool {
+    CANCEL.load(std::sync::atomic::Ordering::SeqCst)
 }

@@ -2,7 +2,11 @@
 //! Stationen und Entsperren über den Rätsel-Slot von `rv-core`.
 
 pub mod attempts;
+pub mod decoy;
+pub mod gate;
+pub mod hidden;
 pub mod normalize;
+pub mod places;
 pub mod riddle;
 pub mod thesaurus;
 

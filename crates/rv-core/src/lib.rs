@@ -9,6 +9,7 @@
 pub mod crypto;
 pub mod error;
 pub mod header;
+pub mod pool;
 pub mod recovery;
 pub mod vault;
 
