@@ -1,6 +1,7 @@
 //! Köder-ZIP für den Scheintresor: AES-256 (WinZip-Format), öffnen z. B. mit 7-Zip.
 //! Das Passwort wird nur zum Verschlüsseln benutzt und nirgends gespeichert.
 
+use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
 use zip::{AesMode, CompressionMethod, ZipWriter};
@@ -90,4 +91,92 @@ pub fn zip_file_name(name: &str) -> String {
     } else {
         format!("{n}.zip")
     }
+}
+
+// ---------------------------------------------------------------- Schein-Rätsel
+//
+// Passt der ganze Lösungsversuch zu keiner Ebene, zeigt die Oberfläche vor dem Scheintresor noch
+// ein zweites Rätsel mit einer erfundenen Person. Es prüft nichts: Jede Antwort führt weiter.
+// Es liegt verschlüsselt im Index des Scheintresors und ist erst nach dem Versuch lesbar.
+
+/// Feste Länge der Nutzdaten; jeder Tresor eines neuen Sticks hat dieses Feld.
+const STAGE_LEN: usize = 6144;
+pub const STAGE_MAX_STATIONS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stage {
+    /// Name der erfundenen Person
+    pub name: String,
+    /// Überleitung nach dem ersten Rätsel
+    #[serde(default)]
+    pub text: String,
+    pub stations: Vec<StageStation>,
+}
+
+/// Gleiche Form wie die echten Stationen, damit die Oberfläche keinen Unterschied macht.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StageStation {
+    Question {
+        text: String,
+    },
+    /// `pick` 0 = Anzahl richtiger wird nicht verraten
+    Choice {
+        text: String,
+        options: Vec<String>,
+        #[serde(default)]
+        pick: usize,
+    },
+}
+
+impl Stage {
+    fn check(&self) -> Result<(), String> {
+        let e = |t: &str| Err(format!("Schein-Rätsel: {t}"));
+        if self.name.trim().is_empty() {
+            return e("Der Name der Person fehlt.");
+        }
+        if self.stations.is_empty() || self.stations.len() > STAGE_MAX_STATIONS {
+            return e(&format!("1 bis {STAGE_MAX_STATIONS} Fragen sind möglich."));
+        }
+        for s in &self.stations {
+            let (StageStation::Question { text } | StageStation::Choice { text, .. }) = s;
+            if text.trim().is_empty() {
+                return e("Eine Frage hat keinen Text.");
+            }
+            if let StageStation::Choice { options, pick, .. } = s {
+                if options.len() < 2
+                    || options.len() > 12
+                    || *pick >= options.len()
+                    || options.iter().any(|o| o.trim().is_empty())
+                {
+                    return e("Eine Auswahlfrage braucht 2 bis 12 Antworten.");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Feld für den Index: immer gleich lang, auch ohne Schein-Rätsel (`None`).
+pub fn stage_field(stage: Option<&Stage>) -> Result<String, String> {
+    let mut data = match stage {
+        Some(s) => {
+            s.check()?;
+            serde_json::to_vec(s).map_err(|e| e.to_string())?
+        }
+        None => Vec::new(),
+    };
+    if data.len() > STAGE_LEN {
+        return Err("Schein-Rätsel: Die Texte sind zusammen zu lang. Bitte kürzen.".into());
+    }
+    // Leerzeichen am Ende ignoriert der JSON-Leser.
+    data.resize(STAGE_LEN, b' ');
+    Ok(hex::encode(data))
+}
+
+/// `None`: kein Schein-Rätsel (auch bei älteren Sticks ohne dieses Feld).
+pub fn read_stage(field: Option<&str>) -> Option<Stage> {
+    let s: Stage = serde_json::from_slice(&hex::decode(field?).ok()?).ok()?;
+    s.check().ok()?;
+    Some(s)
 }

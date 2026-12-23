@@ -640,6 +640,9 @@ struct BuildReq {
     pool_total: u32,
     #[serde(default)]
     decoy_need: u32,
+    /// Schein-Rätsel vor dem Scheintresor
+    #[serde(default)]
+    stage: Option<rv_riddle::decoy::Stage>,
 }
 
 #[derive(Deserialize)]
@@ -893,6 +896,8 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         }
         manifest.two = Some(two);
     }
+    let stage_field = rv_riddle::decoy::stage_field(req.stage.as_ref()).map_err(jerr)?;
+    let no_stage = rv_riddle::decoy::stage_field(None).map_err(jerr)?;
     let code = RecoveryCode::generate();
     let opts = BuildOptions {
         attempts: req.attempts,
@@ -935,6 +940,12 @@ pub fn build_vaults(req: JsValue) -> R<JsValue> {
         let d = level_dir_name(k);
         let mut core = VaultCore::new(slot.header, slot.master).map_err(jerr)?;
         core.set_rank(slot.rank);
+        // Jeder Tresor bekommt das gleich lange Feld, nur beim Scheintresor steht etwas darin.
+        core.set_extra(if slot.rank == Some(0) {
+            stage_field.clone()
+        } else {
+            no_stage.clone()
+        });
         let mut index_quota = Vec::new();
         if pool_key.is_some() {
             if slot.rank.is_some() {
@@ -1885,6 +1896,8 @@ struct Areas {
     areas: Vec<usize>,
     decoy: Option<usize>,
     hidden: bool,
+    /// Schein-Rätsel, das vor dem Scheintresor kommt (nur wenn sonst nichts offen ist)
+    stage: Option<rv_riddle::decoy::Stage>,
 }
 
 /// Geöffnete Tresore, höchste Ebene zuerst; `decoy` nur, wenn zusätzlich zu echten offen.
@@ -1910,6 +1923,11 @@ pub fn stick_areas() -> R<JsValue> {
                 .map(|(_, k)| *k)
                 .collect(),
             decoy: open.iter().find(|(r, _)| real && *r == 0).map(|(_, k)| *k),
+            stage: open
+                .iter()
+                .find(|(r, _)| !real && *r == 0)
+                .and_then(|(_, k)| st.vaults[*k].as_ref())
+                .and_then(|v| rv_riddle::decoy::read_stage(v.extra())),
         })
     })
 }
@@ -1945,6 +1963,15 @@ struct DecoyZip {
     name: String,
     #[serde(with = "serde_bytes")]
     data: Vec<u8>,
+}
+
+/// Prüft das Schein-Rätsel, bevor etwas geschrieben wird.
+#[wasm_bindgen]
+pub fn check_stage(stage: JsValue) -> R<()> {
+    let s: rv_riddle::decoy::Stage = from_js(stage)?;
+    rv_riddle::decoy::stage_field(Some(&s))
+        .map(|_| ())
+        .map_err(jerr)
 }
 
 /// ZIP für den Scheintresor; `null`, wenn nichts hineinkommt. `files`: [Name, Bytes].

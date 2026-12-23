@@ -1412,3 +1412,35 @@ fn optional_stations_need_k_of_n() {
     )
     .is_err());
 }
+
+#[test]
+fn stage_field_has_fixed_length() {
+    use rv_riddle::decoy::{read_stage, stage_field, Stage, StageStation};
+    let mut s = Stage {
+        name: "Elsa".into(),
+        text: "Weiter mit \"Elsa\".".into(),
+        stations: vec![
+            StageStation::Question {
+                text: "Wie hieß ihr Hund?".into(),
+            },
+            StageStation::Choice {
+                text: "Was gab es sonntags?".into(),
+                options: vec!["Suppe".into(), "Braten".into()],
+                pick: 1,
+            },
+        ],
+    };
+    let full = stage_field(Some(&s)).unwrap();
+    let none = stage_field(None).unwrap();
+    // Gleich lang, sonst verriete die Größe von index.bin den Scheintresor.
+    assert_eq!(full.len(), none.len());
+    assert_eq!(read_stage(Some(&full)), Some(s.clone()));
+    assert_eq!(read_stage(Some(&none)), None);
+    // Ältere Sticks haben das Feld nicht.
+    assert_eq!(read_stage(None), None);
+    s.text = "x".repeat(7000);
+    assert!(stage_field(Some(&s)).is_err());
+    s.text.clear();
+    s.stations.clear();
+    assert!(stage_field(Some(&s)).is_err());
+}

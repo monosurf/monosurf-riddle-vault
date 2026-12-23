@@ -68,6 +68,10 @@ struct Index {
     rank: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pool: Option<Quota>,
+    /// Zusatzdaten fester Länge (Schein-Rätsel). Neue Sticks haben sie in jedem Tresor, auch leer,
+    /// damit die Größe von `index.bin` nichts verrät.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra: Option<String>,
 }
 
 /// Eine Datei auf einem aufgefüllten Stick: beim Schreiben die freien Blöcke, beim Lesen
@@ -201,6 +205,14 @@ impl VaultCore {
 
     pub fn set_rank(&mut self, rank: Option<u8>) {
         self.index.rank = rank;
+    }
+
+    pub fn extra(&self) -> Option<&str> {
+        self.index.extra.as_deref()
+    }
+
+    pub fn set_extra(&mut self, extra: String) {
+        self.index.extra = Some(extra);
     }
 
     /// Legt das Kontingent fest. `own` leer = kein eigener Block (unbenutzter Platz).
@@ -686,9 +698,13 @@ impl Vault {
         header: Header,
         master: SecretKey,
         rank: Option<u8>,
+        extra: Option<String>,
     ) -> Result<Vault> {
         let mut core = VaultCore::new(header, master)?;
         core.set_rank(rank);
+        if let Some(e) = extra {
+            core.set_extra(e);
+        }
         if dir.join(crate::header::HEADER_FILE).exists() {
             return Err(Error::AlreadyExists(dir.display().to_string()));
         }
@@ -774,6 +790,10 @@ impl Vault {
 
     pub fn rank(&self) -> Option<u8> {
         self.core.rank()
+    }
+
+    pub fn extra(&self) -> Option<&str> {
+        self.core.extra()
     }
 
     pub fn open_with_recovery(dir: &Path, code: &RecoveryCode) -> Result<Vault> {
