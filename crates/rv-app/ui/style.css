@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #151a21; --panel: #1d242e; --panel2: #262f3b; --line: rgba(255,255,255,.12);
   --text: #e6edf3; --muted: #93a0b0; --accent: #34d399; --accent-text: #04231a;
   --ok: #34d399; --warn: #f0a046; --bad: #e46464; --radius: 14px;
@@ -25,6 +26,9 @@ button.danger { border-color: var(--bad); color: var(--bad); }
 button.link { background: none; border: none; color: var(--accent); padding: 0; text-decoration: underline; }
 input[type=text], input[type=password], textarea, select { font: inherit; width: 100%; padding: 9px 11px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+/* Unter Linux zeichnet das System Auswahlfelder sonst weiß mit weißer Schrift. */
+select { -webkit-appearance: none; appearance: none; padding-right: 32px; background: var(--bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' fill='none' stroke='%2393a0b0' stroke-width='2'%3E%3Cpath d='m1 1 5 5 5-5'/%3E%3C/svg%3E") no-repeat right 12px center; }
+select option { background: var(--panel); color: var(--text); }
 textarea { min-height: 90px; resize: vertical; }
 label { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 13px; }
 .check { display: flex; gap: 8px; align-items: center; color: var(--text); font-size: 15px; }
@@ -208,6 +212,7 @@ ul.coach li { margin: 4px 0; }
 .nav .ico { width: 18px; height: 18px; }
 .shell-main { padding: 20px; min-width: 0; }
 .shell-main .wrap { max-width: none; padding: 0; }
+.hero .row.spread { margin-top: 14px; }
 .hero { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 20px; align-items: center; }
 .cube { width: 190px; max-width: 100%; filter: drop-shadow(0 0 22px rgba(52,211,153,.45)); animation: float 5s ease-in-out infinite; }
 .cube .ring { transform-origin: 100px 108px; animation: spin 14s linear infinite; }

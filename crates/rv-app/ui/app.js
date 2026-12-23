@@ -661,7 +661,7 @@ function passwordBubbles() {
         ["+", "Das Passwort ist zusätzlich zum Rätsel nötig: Wer alle Antworten kennt, kommt ohne Passwort trotzdem nicht hinein."],
         ["-", "Passwort vergessen = Rätsel unlösbar. Dann hilft nur noch der Notfall-Code."]])
     : bubbles([["-", "Ohne Passwort kann jeder, der den Stick findet, die Fragen, den Titel und den Aufbau (z. B. „zu zweit“) lesen – ganz ohne das Rätsel zu lösen. Genau das ließ sich im Sicherheitstest nachweisen."],
-        ["-", "Video und Bilder sind zwar verschlüsselt (im Explorer nicht zu öffnen), aber jeder, der Start.html öffnet und nur Enter drückt, sieht sie."],
+        ["-", "Video und Bilder sind zwar verschlüsselt (im Explorer nicht zu öffnen), aber jeder, der den Stick startet und nur Enter drückt, sieht sie."],
         ["+", "Die Passwortabfrage erscheint trotzdem – Fremde wissen nicht, dass es leer ist."]]);
 }
 
@@ -1810,7 +1810,7 @@ async function viewStrength() {
     h("h3", { style: "margin-top:16px" }, "Start-Passwort"),
     C.password.trim()
       ? h("p", { class: "small" }, `Gesetzt (grob ~${Math.round(s.password_bits)} Bit). Zusätzliche Hürde vor dem Rätsel; oben nicht eingerechnet.`)
-      : msg("warn", "Kein Start-Passwort: Wer Start.html öffnet, sieht Video, Bilder und Fragen. Auf dem Stick selbst sind sie trotzdem verschlüsselt."),
+      : msg("warn", "Kein Start-Passwort: Wer den Stick startet, sieht Video, Bilder und Fragen. Auf dem Stick selbst sind sie trotzdem verschlüsselt."),
     h("details", { style: "margin-top:12px" }, h("summary", { class: "muted" }, "Einzelwerte"),
       h("ul", {}, s.per_station.map((b, i) => h("li", {}, `${labels[i]}: ~${b.toFixed(1)} Bit`)))),
     coachTips(),
@@ -2069,12 +2069,29 @@ function viewGate() {
 function videoPlayer(paths) {
   if (!paths.length) return null;
   let k = 0;
-  const v = h("video", { src: T.core.convertFileSrc(paths[0]), controls: true, autoplay: true, playsinline: true });
+  const v = h("video", { controls: true, autoplay: true, playsinline: true });
+  const load = (j) => {
+    k = j; v.dataset.direct = "1"; v.src = T.core.convertFileSrc(paths[k]);
+  };
+  // Unter Linux kann der Videospieler das Asset-Protokoll nicht lesen: dann einmal über den Arbeitsspeicher.
+  v.addEventListener("error", async () => {
+    if (!v.dataset.direct) return;
+    delete v.dataset.direct;
+    const want = k;
+    try {
+      const blob = await (await fetch(T.core.convertFileSrc(paths[want]))).blob();
+      if (want !== k || !v.isConnected) return;
+      if (v.blobUrl) URL.revokeObjectURL(v.blobUrl);
+      v.src = v.blobUrl = URL.createObjectURL(blob);
+      v.play().catch(() => {});
+    } catch { /* bleibt beim Fehler des Videospielers */ }
+  });
+  load(0);
   if (paths.length === 1) return v;
   const label = h("span", { class: "muted small" });
   const nav = h("div", { class: "row", style: "justify-content:center" });
   const show = (j) => {
-    k = j; v.src = T.core.convertFileSrc(paths[k]); v.play().catch(() => {});
+    load(j); v.play().catch(() => {});
     label.textContent = `Video ${k + 1} von ${paths.length}`;
     nav.replaceChildren(
       h("button", { disabled: k === 0, onclick: () => show(k - 1) }, "← voriges"), label,
