@@ -80,6 +80,13 @@ nur grobe Stufen; Werte nahe einer Stufengrenze werden beim Lösen auch als Nach
 - Grenzen: Wer zweimal Unsinn eingibt, landet zweimal im selben Tresor, und das Programm ist öffentlich. Der belegte
   Speicherplatz und Änderungszeiten der Dateien sind sichtbar. Ältere Sticks öffnen sich wie bisher.
 
+## Schein-Rätsel vor dem Scheintresor (abschaltbar, `rv-riddle/src/decoy.rs`)
+
+- Passt der ganze Lösungsversuch zu keiner Ebene, folgt ein zweites Rätsel über eine erfundene Person (1 bis 8 Fragen, frei schreibbar). Jede Antwort führt zum Scheintresor. Die echte Prüfung bleibt unverändert: alles zusammen, erst am Ende.
+- Es liegt verschlüsselt im Index des Scheintresors, ist also erst nach einem Versuch lesbar. Alle 6 Tresore haben dafür ein gleich langes Feld (6 KiB), damit die Größe von `index.bin` nichts verrät.
+- Nach einer richtigen Lösung (auch nur einer Ebene) und mit dem Notfall-Code erscheint es nie. Ältere Sticks haben das Feld nicht und öffnen sich wie bisher.
+- Grenze: Wer das Programm kennt, erkennt am zweiten Rätsel, dass der erste Teil falsch war. Für den Besitzer ist es zugleich das Zeichen für einen Tippfehler.
+
 ## Kann-Stationen (`rv-riddle/src/hidden.rs`)
 
 - Jede Station ist Pflicht oder Kann (höchstens 6 Kann-Stationen, höchstens 2 davon dürfen falsch sein).

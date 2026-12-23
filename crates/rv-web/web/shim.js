@@ -373,6 +373,8 @@
         await ensurePermission(keyDir);
         if ((await target.isSameEntry(keyDir)) || (await target.resolve(keyDir)) || (await keyDir.resolve(target))) throw "Der zweite Stick muss ein anderer Ordner oder Stick sein.";
       }
+      const stage = (req.decoy && req.decoy.stage) || null;
+      if (stage) await call("check_stage", [stage]);
       const p = (step, pct) => emit("create-progress", { step, pct });
       p("Passwort verarbeiten", 0.02);
       // Start-Passwort (darf leer sein): verschlüsselt Bilder, Video, Texte.
@@ -443,7 +445,7 @@
         if (pool_total < decoy_need + areas) throw `Die gewählte Größe zum Auffüllen ist zu klein: mindestens ${(decoy_need + areas) * 4 + 4} MB.`;
       }
       cancelled = false;
-      const r = await call("build_vaults", [{ stations, optional: req.optional || [], optional_miss: req.optional_miss || 0, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images, decoy: !!req.decoy, two: req.two ? { owner: req.two.owner, sticks: !!req.two.sticks } : null, pool_total, decoy_need }]);
+      const r = await call("build_vaults", [{ stations, optional: req.optional || [], optional_miss: req.optional_miss || 0, attempts: req.attempts || null, levels: req.levels || [], intro_text: req.intro_text || "", videos, shuffle_images: !!req.shuffle_images, decoy: !!req.decoy, two: req.two ? { owner: req.two.owner, sticks: !!req.two.sticks } : null, pool_total, decoy_need, stage }]);
       p("Tresor anlegen", 0.85);
       for (const d of r.dirs) await dirAt(target, d);
       for (const f of r.files) await writePath(target, f.path, f.data);

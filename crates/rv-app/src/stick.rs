@@ -763,6 +763,8 @@ pub struct Areas {
     /// Scheintresor, falls zusätzlich zu echten Ebenen offen (Notfall-Code)
     decoy: Option<usize>,
     hidden: bool,
+    /// Schein-Rätsel, das vor dem Scheintresor kommt (nur wenn sonst nichts offen ist)
+    stage: Option<rv_riddle::decoy::Stage>,
 }
 
 #[tauri::command]
@@ -789,6 +791,11 @@ pub fn stick_areas(state: State<AppState>) -> Areas {
             .map(|(_, k)| *k)
             .collect(),
         decoy: open.iter().find(|(r, _)| real && *r == 0).map(|(_, k)| *k),
+        stage: open
+            .iter()
+            .find(|(r, _)| !real && *r == 0)
+            .and_then(|(_, k)| g[*k].as_ref())
+            .and_then(|v| rv_riddle::decoy::read_stage(v.extra())),
     }
 }
 
@@ -1352,6 +1359,13 @@ mod tests {
             imgs.push(p.display().to_string());
         }
         let key = question_keys("Ostsee", AnswerMode::Exact, thesaurus())[0].clone();
+        let stage = rv_riddle::decoy::Stage {
+            name: "Elsa".into(),
+            text: String::new(),
+            stations: vec![rv_riddle::decoy::StageStation::Question {
+                text: "Welcher Hund?".into(),
+            }],
+        };
         let req = CreateReq {
             target: stick.display().to_string(),
             title: "T".into(),
@@ -1403,6 +1417,7 @@ mod tests {
                 doc_text: "PIN 4711".into(),
                 zip_files: vec![imgs[1].clone()],
                 files: vec![imgs[2].clone()],
+                stage: Some(stage.clone()),
             }),
         };
         create_stick_blocking(app.handle(), req).unwrap();
@@ -1445,6 +1460,7 @@ mod tests {
         let a = areas();
         assert_eq!((a.areas.len(), a.decoy), (1, None));
         assert_eq!(names(a.areas[0]), vec!["b2.png", "Privat.zip"]);
+        assert_eq!(a.stage, Some(stage));
         relock();
         // Nur Ebene 1 richtig
         assert!(matches!(
@@ -1454,6 +1470,7 @@ mod tests {
         let a = areas();
         assert_eq!(a.areas.len(), 1);
         assert!(names(a.areas[0]).is_empty());
+        assert_eq!(a.stage, None);
         fs_mkdir(app.state::<AppState>(), a.areas[0], "/eins".into()).unwrap();
         relock();
         // Alles richtig: beide Ebenen, höchste zuerst

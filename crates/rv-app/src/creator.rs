@@ -557,6 +557,9 @@ pub struct DecoyReq {
     /// Dateien, die offen im Scheintresor liegen
     #[serde(default)]
     pub files: Vec<String>,
+    /// Schein-Rätsel vor dem Scheintresor
+    #[serde(default)]
+    pub stage: Option<rv_riddle::decoy::Stage>,
 }
 
 fn file_name_of(path: &str) -> String {
@@ -1192,6 +1195,9 @@ pub fn create_stick_blocking<R: Runtime>(
         Some(d) => decoy_zip(d)?,
         None => None,
     };
+    let stage_field =
+        rv_riddle::decoy::stage_field(req.decoy.as_ref().and_then(|d| d.stage.as_ref()))?;
+    let no_stage = rv_riddle::decoy::stage_field(None)?;
     let areas = req.levels.len().max(1) + usize::from(req.decoy.is_some());
     let (pool_total, decoy_need) = pool_size(&req, zip.as_ref(), areas)?;
     let riddle_dir = target.join(RIDDLE_DIR);
@@ -1318,7 +1324,21 @@ pub fn create_stick_blocking<R: Runtime>(
     for (k, slot) in slots.into_iter().enumerate() {
         let dir = level_dir(&target, k);
         let rank = slot.rank;
-        let v = Vault::create_shared(&dir, &data, slot.header, slot.master, rank).map_err(err)?;
+        // Jeder Tresor bekommt das gleich lange Feld, nur beim Scheintresor steht etwas darin.
+        let extra = if rank == Some(0) {
+            &stage_field
+        } else {
+            &no_stage
+        };
+        let v = Vault::create_shared(
+            &dir,
+            &data,
+            slot.header,
+            slot.master,
+            rank,
+            Some(extra.clone()),
+        )
+        .map_err(err)?;
         vaults.push((dir, rank, v));
     }
     if pool_total > 0 {

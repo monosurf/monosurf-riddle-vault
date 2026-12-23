@@ -265,7 +265,7 @@ const C = {
   optNeed: null,   // so viele Kann-Stationen müssen stimmen (null = alle bis auf eine)
   fillOn: false, fillGb: 4, // Stick mit gleich aussehenden Blöcken auffüllen
   levelsOn: false, // Stationen in Ebenen aufteilen; st.newLevel markiert den Beginn einer Ebene
-  decoy: { on: false, zipPassword: "", zipName: "Privat", template: "konten", docName: "", docText: null, zipFiles: [], files: [] },
+  decoy: { on: false, zipPassword: "", zipName: "Privat", template: "konten", docName: "", docText: null, zipFiles: [], files: [], stageOn: true, stageTemplate: "elsa", stage: null },
 };
 // Höchstens 5 Ebenen: Der Stick hat immer 6 gleiche Tresor-Plätze, einer bleibt für den Scheintresor.
 const MAX_LEVELS = 5;
@@ -299,6 +299,77 @@ Niemandem davon erzählen.
 ` },
   leer: { label: "kein Dokument (nur eigene Dateien)", name: "", text: () => "" },
 };
+// Vorlagen für das Schein-Rätsel. Personen frei erfunden; es gibt keine richtigen Antworten.
+const sq = (text) => ({ type: "question", text, options: ["", "", ""], many: false });
+const sc = (text, options) => ({ type: "choice", text, options, many: false });
+const STAGE_TEMPLATES = {
+  elsa: { label: "Großmutter Elsa", make: () => ({ name: "Elsa", text: "", stations: [
+    sq("Wie hieß Elsas Hund?"), sc("Was gab es bei Elsa jeden Sonntag?", ["Rouladen", "Hühnersuppe", "Apfelkuchen", "Kartoffelpuffer", "Sauerbraten", "Milchreis"]),
+    sq("Wohin ist Elsa im Sommer immer gefahren?"), sq("Was hat Elsa in der alten Keksdose aufbewahrt?")] }) },
+  jonas: { label: "Schulfreund Jonas", make: () => ({ name: "Jonas", text: "", stations: [
+    sq("Welchen Spitznamen hatte Jonas in der Klasse?"), sq("Was ist Jonas auf der Klassenfahrt verloren gegangen?"),
+    sc("Welches Instrument hat Jonas gelernt?", ["Gitarre", "Schlagzeug", "Klavier", "Trompete", "Geige", "Akkordeon"]), sq("Wo haben wir Jonas zum letzten Mal getroffen?")] }) },
+  leer: { label: "leer (alles selbst schreiben)", make: () => ({ name: "", text: "", stations: [sq("")] }) },
+};
+const MAX_STAGE = 8;
+function decoyStage() {
+  const d = C.decoy;
+  if (!d.stage) d.stage = STAGE_TEMPLATES[d.stageTemplate].make();
+  return d.stage;
+}
+const stageOptions = (q) => q.options.map((o) => o.trim()).filter(Boolean);
+function stageProblem() {
+  const d = C.decoy;
+  if (!d.on || !d.stageOn) return null;
+  const s = decoyStage();
+  if (!s.name.trim()) return "Schein-Rätsel: Der Name der Person fehlt.";
+  if (!s.stations.length) return "Schein-Rätsel: Mindestens eine Frage anlegen.";
+  const i = s.stations.findIndex((q) => !q.text.trim() || (q.type === "choice" && stageOptions(q).length < 2));
+  return i < 0 ? null : `Schein-Rätsel: Frage ${i + 1} ist unvollständig` + (s.stations[i].text.trim() ? " (mindestens 2 Antworten)." : " (Text fehlt).");
+}
+function stageReq() {
+  if (!C.decoy.stageOn) return null;
+  const s = decoyStage();
+  return { name: s.name.trim(), text: s.text.trim(), stations: s.stations.map((q) => (q.type === "choice"
+    ? { type: "choice", text: q.text.trim(), options: stageOptions(q), pick: q.many ? 0 : 1 } : { type: "question", text: q.text.trim() })) };
+}
+function stagePanel(rerender, refresh) {
+  const d = C.decoy;
+  const box = h("label", { class: "check" }, h("input", { type: "checkbox", id: "stage-on", checked: d.stageOn, onchange: (e) => { d.stageOn = e.target.checked; rerender(); } }),
+    "Schein-Rätsel davor zeigen: Nach falscher Lösung geht es scheinbar weiter, mit Fragen zu einer erfundenen Person.");
+  if (!d.stageOn) return h("div", {}, h("h3", { style: "margin-top:14px" }, "Schein-Rätsel"), box);
+  const s = decoyStage();
+  const field = (get, set, attrs) => h("input", { type: "text", value: get, ...attrs, oninput: (e) => { set(e.target.value); refresh(); } });
+  return h("div", { id: "stage-panel" }, h("h3", { style: "margin-top:14px" }, "Schein-Rätsel"), box,
+    h("p", { class: "muted small" }, "Geprüft wird wie bisher erst am Ende und alles zusammen. Im Schein-Rätsel ist jede Antwort recht, danach öffnet sich der Scheintresor."),
+    h("label", {}, "Vorlage"),
+    h("select", { style: "width:auto", id: "stage-template", onchange: (e) => { d.stageTemplate = e.target.value; d.stage = null; rerender(); } },
+      Object.entries(STAGE_TEMPLATES).map(([k, t]) => h("option", { value: k, selected: k === d.stageTemplate }, t.label))),
+    h("label", {}, "Name der erfundenen Person"),
+    field(s.name, (v) => s.name = v, { id: "stage-name", maxlength: 60 }),
+    h("label", {}, "Überleitung (leer = Standard)"),
+    field(s.text, (v) => s.text = v, { maxlength: 400, placeholder: "Der erste Teil liegt hinter dir. Beantworte jetzt noch die Fragen zu dieser Person." }),
+    s.stations.map((q, i) => h("div", { class: "panel stage-q", style: "background:var(--panel2);margin-top:10px" },
+      h("div", { class: "row spread" }, h("strong", {}, `Frage ${i + 1}`),
+        h("div", { class: "row" },
+          h("select", { style: "width:auto", onchange: (e) => { q.type = e.target.value; rerender(); } },
+            h("option", { value: "question", selected: q.type === "question" }, "Antwort eintippen"), h("option", { value: "choice", selected: q.type === "choice" }, "Antworten zur Auswahl")),
+          h("button", { class: "x", title: "entfernen", disabled: s.stations.length < 2, onclick: () => { s.stations.splice(i, 1); rerender(); } }, "×"))),
+      field(q.text, (v) => q.text = v, { maxlength: 200, placeholder: "Frage zur erfundenen Person" }),
+      q.type === "choice" ? h("div", {},
+        h("label", {}, "Antworten (leere Felder zählen nicht)"),
+        q.options.map((o, j) => field(o, (v) => q.options[j] = v, { maxlength: 60, style: "margin-bottom:4px" })),
+        h("div", { class: "row" },
+          q.options.length < MAX_CHOICES ? h("button", { class: "small", onclick: () => { q.options.push(""); rerender(); } }, "+ Antwort") : null,
+          h("label", { class: "check small" }, h("input", { type: "checkbox", checked: q.many, onchange: (e) => { q.many = e.target.checked; } }), "mehrere anklickbar"))) : null)),
+    s.stations.length < MAX_STAGE ? h("button", { style: "margin-top:8px", onclick: () => { s.stations.push(sq("")); rerender(); } }, "+ Frage") : null,
+    bubbles([
+      ["+", "Wer rät, hält den ersten Teil für gelöst und verschwendet Zeit mit einer Person, die es nicht gibt."],
+      ["+", `Dein eigenes Warnzeichen: Taucht „${s.name.trim() || "diese Person"}“ auf, hast du dich vertippt. Dann „Zurück“ und noch einmal von vorn.`],
+      ["-", "Ändere die Vorlage. Wer riddle-vault kennt, erkennt sie sonst sofort."],
+      ["-", "Wer das Programm genau kennt, weiß beim zweiten Rätsel, dass der erste Teil falsch war."],
+    ]));
+}
 function decoyDoc() {
   const d = C.decoy;
   if (d.docText == null) { const t = DECOY_TEMPLATES[d.template]; d.docName = t.name; d.docText = t.text(); }
@@ -310,9 +381,9 @@ const decoyProblem = () => {
   if (!d.on) return null;
   if (decoyZipUsed() && !d.zipPassword) return "Scheintresor: Für die ZIP-Datei fehlt ein Passwort.";
   if (!decoyZipUsed() && !d.files.length) return "Scheintresor: Er wäre leer. Ein Dokument oder eigene Dateien hinzufügen.";
-  return null;
+  return stageProblem();
 };
-const decoyReq = () => { const d = decoyDoc(); return d.on ? { zip_password: d.zipPassword, zip_name: d.zipName, doc_name: d.docName, doc_text: d.docText, zip_files: d.zipFiles, files: d.files } : null; };
+const decoyReq = () => { const d = decoyDoc(); return d.on ? { zip_password: d.zipPassword, zip_name: d.zipName, doc_name: d.docName, doc_text: d.docText, zip_files: d.zipFiles, files: d.files, stage: stageReq() } : null; };
 
 function decoyPanel() {
   const d = decoyDoc();
@@ -329,6 +400,7 @@ function decoyPanel() {
       "Scheintresor anlegen: Passen die Antworten zu keiner Ebene, öffnet sich still dieser Tresor statt einer Fehlermeldung."),
     d.on ? null : msg("info", "Ohne Scheintresor: Bei falschen Antworten erscheint eine Fehlermeldung, und man kann es noch einmal versuchen. Begrenzt du im Schritt „Schreiben“ die Versuche, wird danach gesperrt; öffnen geht dann nur noch mit dem Notfall-Code."),
     d.on ? h("div", {},
+      stagePanel(rerender, refresh),
       h("h3", { style: "margin-top:14px" }, "Köder-Dokument (in einer ZIP mit Passwort)"),
       h("label", {}, "Vorlage"),
       h("select", { style: "width:auto", onchange: (e) => { d.template = e.target.value; d.docText = null; rerender(); } },
@@ -350,7 +422,7 @@ function decoyPanel() {
         ["+", "Leg ein paar glaubwürdige Dateien dazu (Fotos, Unterlagen). Ein Tresor mit nur einer Datei fällt auf."],
         d.zipPassword && d.zipPassword.length < 8 ? ["-", "Kurzes ZIP-Passwort: in Minuten geknackt, dann fliegt der Köder auf."] : ["+", "AES-verschlüsselt: Zum Öffnen braucht man 7-Zip, der Windows-Explorer kann das nicht."],
         ["-", "Wer zweimal Unsinn eingibt, landet zweimal hier. Gegen Kenner des Programms hilft der Scheintresor nicht."],
-        ["-", "Vertippst du dich selbst, landest du ohne Fehlermeldung hier. Deine echten Dateien sind dann nur nicht sichtbar."],
+        ["-", "Vertippst du dich selbst, landest du ohne Fehlermeldung hier (mit Schein-Rätsel: erst dort). Deine echten Dateien sind dann nur nicht sichtbar."],
       ])) : null);
 }
 
@@ -362,6 +434,7 @@ function viewDecoy() {
 // ---------- Erklär-Blasen für Fachbegriffe ----------
 const GLOSSARY = [
   [/Scheintresor[a-z]*/, "Ein zweiter, harmloser Tresor. Er öffnet sich, wenn die Antworten falsch sind, damit ein Fremder glaubt, er sei am Ziel."],
+  [/Schein-Rätsel[a-z]*/, "Ein zweites Rätsel über eine erfundene Person. Es erscheint nur, wenn das echte Rätsel falsch gelöst wurde, und endet immer im Scheintresor."],
   [/Köder-Dokument[a-z]*/, "Eine erfundene Datei im Scheintresor, die wichtig aussieht."],
   [/Notfall-Code[a-z]*/, "Ein langer Code, der den Stick ohne Rätsel öffnet. Ausdrucken und getrennt vom Stick aufbewahren."],
   [/Start-Passwort[a-z]*/, "Wird abgefragt, bevor Video, Bilder und Fragen erscheinen. Darf leer bleiben."],
@@ -1815,7 +1888,7 @@ async function viewWrite() {
       h("li", {}, C.videos.length ? `Intro mit ${C.videos.length === 1 ? "einem Video" : C.videos.length + " Videos"} (verschlüsselt)` : "Intro ohne Video"),
       C.two.on ? h("li", {}, C.two.sticks ? "Zu zweit öffnen mit zwei Sticks" : "Zu zweit öffnen mit einem Stick") : null,
       C.password.trim() ? h("li", {}, "Start-Passwort gesetzt") : h("li", { style: "color:var(--bad)" }, "Start-Passwort leer — Fragen, Titel und Aufbau sind für jeden lesbar"),
-      h("li", {}, decoyDoc().on ? "Mit Scheintresor" : "Ohne Scheintresor (falsche Antworten: Fehlermeldung)")),
+      h("li", {}, decoyDoc().on ? "Mit Scheintresor" + (C.decoy.stageOn ? ` und Schein-Rätsel („${decoyStage().name.trim()}“)` : "") : "Ohne Scheintresor (falsche Antworten: Fehlermeldung)")),
     h("div", { class: "panel", style: "background:var(--panel2)" },
       h("h3", {}, "Versuche"),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: C.limitOn, onchange: (e) => { C.limitOn = e.target.checked; renderCreator(); } }), "Anzahl der Versuche begrenzen"),
@@ -1881,16 +1954,39 @@ async function refreshLevels() {
 }
 async function showOpened() {
   if (S.hidden) { S.areas = await invoke("stick_areas"); S.decoyView = false; } else await refreshLevels();
+  if (S.hidden && S.areas.stage && !S.stage) return startStage(S.areas.stage);
   S.phase = "files"; S.cwd = "/"; S.sel.clear();
+}
+// Schein-Rätsel: gleiche Oberfläche wie das echte, aber es wird nichts geprüft. Danach kommt der Scheintresor.
+function startStage(stage) {
+  S.stage = stage;
+  S.stations = stage.stations.map((st) => ({ hint: "", ...st }));
+  S.order = S.stations.map((st) => (st.type === "choice" ? shuffled(st.options.length) : null));
+  S.levels = [S.stations.length]; S.level = 0; S.two = null;
+  resetInputs();
+  S.handover = true; S.unlockMsg = null; S.phase = "riddle";
+}
+// Läuft so lange und so schrittweise wie die echte Prüfung davor.
+async function playCheck() {
+  const n = Math.max(1, S.checkSteps || 1), ms = Math.min(60000, Math.max(1500, S.checkMs || 0));
+  for (let i = 1; i <= n; i++) { await new Promise((ok) => setTimeout(ok, ms / n)); showCheck({ done: i, total: n }); }
 }
 function startLevel(k) { S.level = k; S.cur = levelRange()[0]; S.unlockMsg = null; S.phase = "riddle"; renderStick(); }
 
 async function startStick() {
+  S.stage = null; S.unlockMsg = null;
   S.error = null; S.stations = null; S.intro = null;
   // Zuerst immer das Start-Passwort (neue Sticks). Alte Sticks ohne Passwort gehen direkt weiter.
   S.gate = await invoke("stick_gate").catch(() => ({ sealed: false, open: false, title: "" }));
   if (S.gate.sealed && !S.gate.open) { S.phase = "gate"; S.gateMsg = null; return renderStick(); }
   await loadStickContent();
+}
+
+// Zufällige Reihenfolge der Zahlen 0..n-1
+function shuffled(n) {
+  const o = Array.from({ length: n }, (_, i) => i);
+  for (let i = n - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; }
+  return o;
 }
 
 // Alle Antworten leeren und wieder bei Person 1 anfangen.
@@ -1916,13 +2012,13 @@ async function loadStickContent() {
   const view = await invoke("stick_riddle").catch((e) => { S.error = errText(e); return { stations: [], levels: [0] }; });
   S.stations = view.stations; S.levels = view.levels; S.hidden = !!view.hidden;
   S.two = view.two || null;
+  S.stage = null;
   // Bei jedem Start neue Reihenfolge der Bilder (falls beim Erstellen gewählt).
   S.order = S.stations.map((st) => {
-    if (st.type === "match") { const o = st.right.map((_, i) => i); for (let i = o.length - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; } return o; }
+    if (st.type === "match") return shuffled(st.right.length);
     if (st.type !== "image_sequence" && st.type !== "choice") return null;
-    const o = (st.images || st.options).map((_, i) => i);
-    if (view.shuffle || st.type === "choice") for (let i = o.length - 1; i > 0; i--) { const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1); [o[i], o[j]] = [o[j], o[i]]; }
-    return o;
+    const n = (st.images || st.options).length;
+    return view.shuffle || st.type === "choice" ? shuffled(n) : Array.from({ length: n }, (_, i) => i);
   });
   await refreshLevels();
   const note = document.getElementById("levelnote");
@@ -2161,6 +2257,9 @@ async function viewRiddle() {
   if (S.error) return h("div", { class: "wrap" }, msg("err", S.error));
   const [from] = levelRange();
   const multi = S.levels.length > 1;
+  if (S.handover && S.stage) return shell("riddle", h("div", { class: "panel hero-text", style: "text-align:center" }, cube(),
+    h("h2", {}, `Weiter geht es mit ${S.stage.name}`), h("p", { class: "muted" }, S.stage.text || "Der erste Teil liegt hinter dir. Beantworte jetzt noch die Fragen zu dieser Person."),
+    h("button", { class: "primary", onclick: () => { S.handover = false; renderStick(); } }, "Weiter")));
   if (S.handover) return shell("riddle", h("div", { class: "panel hero-text", style: "text-align:center" }, cube(),
     h("h2", {}, "Jetzt ist Person 2 dran"), h("p", { class: "muted" }, "Gib das Gerät weiter. Die Antworten von Person 1 werden nicht angezeigt."),
     h("button", { class: "primary", onclick: () => { S.handover = false; renderStick(); } }, "Ich bin Person 2")));
@@ -2176,7 +2275,7 @@ async function viewRiddle() {
   return h("div", {}, shell("riddle", h("div", {},
     h("div", { class: "panel hero" }, cube(),
       h("div", {},
-        h("h2", {}, S.two ? `Person ${S.turn}: Löse deinen Teil` : "Löse das Rätsel"),
+        h("h2", {}, S.stage ? `${S.stage.name}: Löse den zweiten Teil` : S.two ? `Person ${S.turn}: Löse deinen Teil` : "Löse das Rätsel"),
         h("p", { class: "muted" }, (multi ? `Ebene ${S.level + 1} von ${S.levels.length} · ` : "") + "Klicke eine Kachel an. Ob alles stimmt, zeigt sich erst am Ende."),
         h("div", { class: "progress" }, h("div", { style: `width:${list.length ? done / list.length * 100 : 0}%` })),
         h("p", { class: "muted small" }, `${done} von ${list.length} beantwortet`),
@@ -2185,7 +2284,10 @@ async function viewRiddle() {
         S.busy ? h("div", {}, h("p", { id: "ustep" }, "Prüfe das Rätsel …"), h("div", { class: "progress" }, h("div", { id: "ubar", style: "width:5%" }))) : null,
         S.unlockMsg ? S.unlockMsg : null,
         h("div", { class: "row spread" },
-          h("button", { disabled: S.busy, onclick: () => { resetInputs(); S.phase = S.open.some(Boolean) ? "files" : "intro"; S.unlockMsg = null; renderStick(); } }, "← Zurück"),
+          h("button", { disabled: S.busy, onclick: async () => {
+            // Aus dem Schein-Rätsel heraus: alles schließen und ganz von vorn.
+            if (S.stage) { await invoke("stick_lock").catch(() => {}); return startStick(); }
+            resetInputs(); S.phase = S.open.some(Boolean) ? "files" : "intro"; S.unlockMsg = null; renderStick(); } }, "← Zurück"),
           h("button", { class: "primary unlock", disabled: !ready, onclick: () => {
             if (first) { S.turn = 2; S.handover = true; S.unlockMsg = null; return renderStick(); }
             doUnlock();
@@ -2201,6 +2303,8 @@ async function viewRiddle() {
 
 async function doUnlock() {
   S.busy = true; S.unlockMsg = null; renderStick();
+  if (S.stage) { await playCheck(); S.busy = false; resetInputs(); await showOpened(); return renderStick(); }
+  const began = Date.now(); S.checkSteps = 1;
   try {
     const [from, to] = levelRange();
     const inputs = S.inputs.slice(from, to).map((i) =>
@@ -2211,7 +2315,7 @@ async function doUnlock() {
       i.type === "melody" ? { type: "melody", intervals: intervalsOf(i.rec.notes || []) } :
       i.type === "rhythm" ? { type: "rhythm", iois: ioisOf(i.rec.taps || []) } : i);
     const r = await invoke("stick_unlock", { level: S.level, inputs, second: S.second });
-    S.busy = false;
+    S.busy = false; S.checkMs = Date.now() - began;
     if (r.result === "unlocked") { resetInputs(); S.fsLevel = S.level; await showOpened(); }
     else if (r.result === "too_many") S.unlockMsg = msg("warn", "Deine Antworten enthalten zu viele Wörter. Bitte die Antworten kürzer fassen und erneut versuchen.");
     else {
@@ -2225,11 +2329,12 @@ async function doUnlock() {
   } catch (e) { S.busy = false; S.unlockMsg = msg("err", errText(e)); }
   renderStick();
 }
-listen("unlock-progress", (p) => {
+function showCheck(p) {
   const b = document.getElementById("ubar"), s = document.getElementById("ustep");
   if (b) b.style.width = Math.max(5, p.done / p.total * 100) + "%";
   if (s) s.textContent = `Prüfe Kombination ${p.done} von ${p.total} …`;
-});
+}
+listen("unlock-progress", (p) => { S.checkSteps = p.total; showCheck(p); });
 
 function viewRecovery() {
   const inp = h("input", { type: "text", placeholder: "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX", style: "font-family:monospace;font-size:18px" });
