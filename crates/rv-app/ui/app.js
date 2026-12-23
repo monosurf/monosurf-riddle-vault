@@ -660,7 +660,8 @@ function passwordBubbles() {
     ? bubbles([["+", "Video, Bilder, Fragen und Hinweise sieht nur, wer das Passwort kennt."],
         ["+", "Das Passwort ist zusätzlich zum Rätsel nötig: Wer alle Antworten kennt, kommt ohne Passwort trotzdem nicht hinein."],
         ["-", "Passwort vergessen = Rätsel unlösbar. Dann hilft nur noch der Notfall-Code."]])
-    : bubbles([["-", "Ohne Passwort: Auf dem Stick sind Video und Bilder zwar verschlüsselt (im Explorer nicht zu öffnen), aber jeder, der Start.html öffnet und nur Enter drückt, sieht sie."],
+    : bubbles([["-", "Ohne Passwort kann jeder, der den Stick findet, die Fragen, den Titel und den Aufbau (z. B. „zu zweit“) lesen – ganz ohne das Rätsel zu lösen. Genau das ließ sich im Sicherheitstest nachweisen."],
+        ["-", "Video und Bilder sind zwar verschlüsselt (im Explorer nicht zu öffnen), aber jeder, der Start.html öffnet und nur Enter drückt, sieht sie."],
         ["+", "Die Passwortabfrage erscheint trotzdem – Fremde wissen nicht, dass es leer ist."]]);
 }
 
@@ -1886,7 +1887,7 @@ async function viewWrite() {
       h("li", {}, `${C.stations.length} Stationen` + (levelEnds().length ? `, ${levelEnds().length} Ebenen` : "")),
       h("li", {}, C.videos.length ? `Intro mit ${C.videos.length === 1 ? "einem Video" : C.videos.length + " Videos"} (verschlüsselt)` : "Intro ohne Video"),
       C.two.on ? h("li", {}, C.two.sticks ? "Zu zweit öffnen mit zwei Sticks" : "Zu zweit öffnen mit einem Stick") : null,
-      h("li", {}, C.password.trim() ? "Start-Passwort gesetzt" : "Start-Passwort leer (wird trotzdem abgefragt)"),
+      C.password.trim() ? h("li", {}, "Start-Passwort gesetzt") : h("li", { style: "color:var(--bad)" }, "Start-Passwort leer — Fragen, Titel und Aufbau sind für jeden lesbar"),
       h("li", {}, decoyDoc().on ? "Mit Scheintresor" + (C.decoy.stageOn ? ` und Schein-Rätsel („${decoyStage().name.trim()}“)` : "") : "Ohne Scheintresor (falsche Antworten: Fehlermeldung)")),
     h("div", { class: "panel", style: "background:var(--panel2)" },
       h("h3", {}, "Versuche"),
@@ -1907,6 +1908,13 @@ async function viewWrite() {
       h("button", { onclick: () => { C.step--; renderCreator(); } }, "← Zurück"),
       h("button", { class: "primary", disabled: problems.length > 0, onclick: async () => {
         if (C.limitOn && !(C.limitMax >= 1 && C.limitMax <= 999)) { C.error = "Bitte eine Versuchsanzahl zwischen 1 und 999 eintragen."; return renderCreator(); }
+        if (!C.password.trim()) {
+          const go = await modal("Ohne Start-Passwort schreiben?", h("div", {},
+            h("p", {}, "Ohne Start-Passwort kann jeder, der den Stick findet, die Fragen, den Titel und den Aufbau lesen – ganz ohne das Rätsel zu lösen. Die eigentlichen Daten bleiben verschlüsselt."),
+            h("p", {}, "Für wertvolle Inhalte lieber ein Passwort setzen.")),
+            [{ label: "Passwort setzen", cls: "primary", value: () => "set" }, { label: "Trotzdem ohne Passwort", cls: "danger", value: () => "go" }]);
+          if (go !== "go") { C.step = 1; return renderCreator(); }
+        }
         C.creating = true; C.error = null; renderCreator();
         try {
           C.result = await invoke("create_stick", { req: {
